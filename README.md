@@ -1,8 +1,8 @@
 <p align="left">
-  <img src="public/logo.svg" alt="Google Workspace Open Admin" width="80" />
+  <img src="public/logo.svg" alt="Fondor Open Admin" width="80" />
 </p>
 
-<h1 align="left">Google Workspace Open Admin</h1>
+<h1 align="left">Fondor Open Admin for Google Workspace</h1>
 
 <p align="left">
   <strong>If you grew up on <a href="https://github.com/GAM-team/GAM">GAM</a>, this is what comes next.</strong><br/>
@@ -14,6 +14,8 @@ For years, [GAM](https://github.com/GAM-team/GAM) was *the* tool every Workspace
 This project takes `gws` and wraps it in a clean web UI with AI superpowers. Instead of memorizing command flags or digging through the Admin Console, just type what you need in plain English, paste a bulk list, or click through the forms. It's GAM for the AI era.
 
 > **Just want to use it on Windows?** [Download `OpenAdmin-win-x64.exe`](https://github.com/Michael-Civitillo/google-workspace-ai-toolbox/releases/latest/download/OpenAdmin-win-x64.exe) and double-click it. Nothing to install, no command line. [Step by step ↓](#single-file-download-and-run)
+
+> **Renamed.** This is the app previously called *Google Workspace Open Admin*. Only the name changed: an existing install keeps its data, settings and download names.
 
 ![Dashboard](docs/screenshots/dashboard.png)
 

@@ -1,6 +1,6 @@
 # Packaging: the single-file build
 
-This folder turns Open Admin into one executable a Workspace admin can
+This folder turns Fondor Open Admin into one executable a Workspace admin can
 download and double-click. No Node.js, no `npm install`, no `gws` CLI on the
 target machine — the runtime and the whole application are inside the file.
 

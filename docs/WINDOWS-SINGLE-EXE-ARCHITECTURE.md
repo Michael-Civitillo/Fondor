@@ -7,7 +7,7 @@
 > records where the built thing differs from this plan**; where they disagree,
 > the code and `packaging/README.md` are right.
 
-**Decision: yes, Google Workspace Open Admin can ship as one `.exe`.** Build the Next.js app in `standalone` mode, zip the output, embed the zip as an asset in a Node.js *single executable application* (SEA), and let a small launcher script inside that executable extract the app to the user's profile on first run, start the Next.js server in-process, and open the browser. The user downloads one file (about 100 MB), double-clicks it, and lands on `http://localhost:3000`.
+**Decision: yes, Fondor Open Admin can ship as one `.exe`.** Build the Next.js app in `standalone` mode, zip the output, embed the zip as an asset in a Node.js *single executable application* (SEA), and let a small launcher script inside that executable extract the app to the user's profile on first run, start the Next.js server in-process, and open the browser. The user downloads one file (about 100 MB), double-clicks it, and lands on `http://localhost:3000`.
 
 This document is the build spec. It records what was measured in a spike against the current `main`, the constraints in the codebase that the packaging must respect, the design, the exact code and pipeline changes, and the acceptance tests. It is written so an implementer can execute it without re-deriving anything.
 
@@ -390,9 +390,9 @@ rcedit(process.argv[1], {
   'file-version': process.argv[2] + '.0',
   'product-version': process.argv[2] + '.0',
   'version-string': {
-    ProductName: 'Google Workspace Open Admin',
-    FileDescription: 'Google Workspace Open Admin (single-file build)',
-    CompanyName: 'Google Workspace Open Admin contributors',
+    ProductName: 'Fondor Open Admin',
+    FileDescription: 'Fondor Open Admin for Google Workspace (single-file build)',
+    CompanyName: 'Fondor Open Admin contributors',
     LegalCopyright: 'MIT License',
     OriginalFilename: 'OpenAdmin-win-x64.exe',
   },
@@ -480,7 +480,7 @@ Optional `KEY=VALUE` lines (comments with `#`, no quoting rules beyond trimming)
 ### 8.5 Console output (first run)
 
 ```
-Google Workspace Open Admin 0.2.0 (single-file build, Node 22.22.2)
+Fondor Open Admin 0.2.0 (single-file build, Node 22.22.2)
 Data folder: C:\Users\me\AppData\Local\GoogleWorkspaceOpenAdmin\data
 First run: choose the admin password for the web UI (12+ characters).
 Password: ************

@@ -1,6 +1,6 @@
 # Deploying behind Cloudflare
 
-How to give a team a URL like `https://admin.example.com` for Open Admin, with
+How to give a team a URL like `https://admin.example.com` for Fondor Open Admin, with
 Cloudflare handling TLS, the front door and the guest list — without opening a
 single inbound port on the machine that runs it.
 
