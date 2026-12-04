@@ -39,7 +39,7 @@ export function SessionIdentity() {
     ? session?.email ?? session?.name ?? "Signed in"
     : "Signed in";
   const secondary = !session
-    ? "Open Admin"
+    ? "Fondor Open Admin"
     : isSso
       ? session.name && session.email
         ? session.name

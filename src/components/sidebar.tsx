@@ -148,10 +148,10 @@ export function Sidebar() {
         </span>
         <span className="min-w-0 leading-tight">
           <span className="block truncate text-[13px] font-semibold tracking-tight">
-            Open Admin
+            Fondor Open Admin
           </span>
           <span className="block truncate text-[11px] text-muted-foreground">
-            Google Workspace
+            for Google Workspace
           </span>
         </span>
       </Link>

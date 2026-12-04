@@ -15,7 +15,7 @@ import {
 import path from "path";
 
 /**
- * Shared machinery for the toolbox's small on-disk JSON stores
+ * Shared machinery for Open Admin's small on-disk JSON stores
  * (tenants.json, app-config.json): corruption-safe reads, atomic
  * tmp-file + fsync + rename writes, and a per-file in-process write mutex.
  *

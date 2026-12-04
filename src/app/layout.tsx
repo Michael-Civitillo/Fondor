@@ -21,7 +21,7 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Google Workspace Open Admin",
+  title: "Fondor Open Admin for Google Workspace",
   description: "Modern web UI for day-to-day Google Workspace admin tasks",
 };
 

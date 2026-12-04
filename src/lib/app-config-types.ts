@@ -20,7 +20,11 @@ export interface AppConfig {
   updateCheck: boolean;
 }
 
-/** Marker + version for the portable export bundle. */
+/**
+ * Marker + version for the portable export bundle. The marker keeps an early
+ * name of the app on purpose: it is written into every exported file, and
+ * changing it would make the backups people already hold un-importable.
+ */
 export const CONFIG_BUNDLE_KIND = "gws-toolbox-config";
 export const CONFIG_BUNDLE_VERSION = 1;
 

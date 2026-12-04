@@ -1,4 +1,4 @@
-# Google Workspace Open Admin behind a Cloudflare Tunnel.
+# Fondor Open Admin for Google Workspace behind a Cloudflare Tunnel.
 #
 #   cp .env.example .env     # then fill it in
 #   docker compose up -d --build

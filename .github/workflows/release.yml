@@ -367,7 +367,7 @@ jobs:
           # tag doesn't exist yet and is created at the commit that was built.
           tag_name: ${{ needs.linux.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: Open Admin ${{ needs.linux.outputs.tag }}
+          name: Fondor Open Admin ${{ needs.linux.outputs.tag }}
           files: dist/*
           fail_on_unmatched_files: true
           body_path: notes.md

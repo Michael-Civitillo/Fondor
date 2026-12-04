@@ -43,9 +43,9 @@ versionInfo.setProductVersion(major, minor, patch, 0, 1033);
 versionInfo.setStringValues(
   { lang: 1033, codepage: 1200 },
   {
-    ProductName: "Google Workspace Open Admin",
-    FileDescription: "Google Workspace Open Admin (single-file build)",
-    CompanyName: "Google Workspace Open Admin contributors",
+    ProductName: "Fondor Open Admin",
+    FileDescription: "Fondor Open Admin for Google Workspace (single-file build)",
+    CompanyName: "Fondor Open Admin contributors",
     LegalCopyright: "MIT License",
     OriginalFilename: "OpenAdmin-win-x64.exe",
     InternalName: "OpenAdmin",

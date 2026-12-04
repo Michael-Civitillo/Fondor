@@ -20,6 +20,8 @@ import { resolveSessionSecret } from "./session-secret";
 // a container on a LAN. Being able to sign in at all beats the prefix's
 // guarantee (no other host on the registrable domain can overwrite the cookie),
 // which SameSite=Strict plus the proxy's Origin check already largely cover.
+// The name is from an early name of the app and is kept: nobody sees it, and
+// changing it would sign everyone out on upgrade.
 const COOKIE_NAME = "gws_toolbox_session";
 const SESSION_TTL_SECONDS = 60 * 60 * 12; // 12 hours
 const TEXT_ENCODER = new TextEncoder();

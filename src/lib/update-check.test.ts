@@ -8,13 +8,16 @@ import {
   fetchLatestRelease,
   isNewer,
   latestRelease,
+  LEGACY_REPOSITORY,
   parseVersion,
   RELEASES_PAGE,
   REPOSITORY,
   UPDATE_CHECK_RETRY_MS,
   UPDATE_CHECK_TTL_MS,
-  updateCheckUrl,
+  updateCheckUrls,
 } from "./update-check";
+
+const api = (repository: string) => `https://api.github.com/repos/${repository}/releases/latest`;
 
 const release = (tag: string, html = `https://github.com/${REPOSITORY}/releases/tag/${tag}`) =>
   new Response(JSON.stringify({ tag_name: tag, html_url: html, body: "notes" }), {
@@ -84,7 +87,7 @@ describe("fetchLatestRelease", () => {
     const { seen, fetchImpl } = server(() => release("v0.4.0"));
     await fetchLatestRelease({ currentVersion: "0.3.0", fetchImpl });
     assert.equal(seen.length, 1);
-    assert.equal(seen[0].url, `https://api.github.com/repos/${REPOSITORY}/releases/latest`);
+    assert.equal(seen[0].url, api(REPOSITORY));
     assert.equal(seen[0].init.method, "GET");
     assert.equal(seen[0].init.body, undefined);
     assert.deepEqual(seen[0].init.headers, {
@@ -93,6 +96,65 @@ describe("fetchLatestRelease", () => {
     });
     // Following a redirect could take the request, or the link shown, elsewhere.
     assert.equal(seen[0].init.redirect, "error");
+  });
+
+  it("asks the repository's old name when the new one does not exist yet", async () => {
+    const legacyPage = `https://github.com/${LEGACY_REPOSITORY}/releases/tag/v0.4.0`;
+    const seen: Seen[] = [];
+    const fetchImpl = async (url: string, init: RequestInit) => {
+      seen.push({ url, init });
+      return url === api(REPOSITORY)
+        ? new Response("{}", { status: 404 })
+        : release("v0.4.0", legacyPage);
+    };
+    const result = await fetchLatestRelease({ currentVersion: "0.3.0", fetchImpl });
+    assert.deepEqual(seen.map((s) => s.url), [api(REPOSITORY), api(LEGACY_REPOSITORY)]);
+    // The second request is as plain as the first.
+    assert.deepEqual(seen[1].init.headers, seen[0].init.headers);
+    assert.equal(seen[1].init.redirect, "error");
+    assert.equal(result.latest, "0.4.0");
+    assert.equal(result.updateAvailable, true);
+    assert.equal(result.url, legacyPage);
+    assert.equal(result.error, null);
+  });
+
+  it("moves on to the old name only for a 404", async () => {
+    for (const status of [403, 429, 500]) {
+      const { seen, fetchImpl } = server(() => new Response("{}", { status }));
+      const result = await fetchLatestRelease({ currentVersion: "0.3.0", fetchImpl });
+      assert.equal(seen.length, 1, String(status));
+      assert.notEqual(result.error, null);
+    }
+    const { seen, fetchImpl } = server(() => Promise.reject(new Error("redirect mode is set to error")));
+    await fetchLatestRelease({ currentVersion: "0.3.0", fetchImpl });
+    assert.equal(seen.length, 1);
+  });
+
+  it("says no release was found when neither name has one", async () => {
+    const { seen, fetchImpl } = server(() => new Response("{}", { status: 404 }));
+    const result = await fetchLatestRelease({ currentVersion: "0.3.0", fetchImpl });
+    assert.equal(seen.length, 2);
+    assert.match(result.error ?? "", /No published release/);
+  });
+
+  it("asks a configured mirror alone, even when it has nothing", async () => {
+    const { seen, fetchImpl } = server(() => new Response("{}", { status: 404 }));
+    const result = await fetchLatestRelease({
+      currentVersion: "0.3.0",
+      url: "https://mirror.internal/open-admin/latest.json",
+      fetchImpl,
+    });
+    assert.deepEqual(seen.map((s) => s.url), ["https://mirror.internal/open-admin/latest.json"]);
+    assert.match(result.error ?? "", /No published release/);
+  });
+
+  it("links to the release under either of the repository's names", async () => {
+    for (const repository of [REPOSITORY, LEGACY_REPOSITORY]) {
+      const page = `https://github.com/${repository}/releases/tag/v0.4.0`;
+      const { fetchImpl } = server(() => release("v0.4.0", page));
+      const result = await fetchLatestRelease({ currentVersion: "0.3.0", fetchImpl });
+      assert.equal(result.url, page);
+    }
   });
 
   it("never passes on a link that isn't this project's release page", async () => {
@@ -189,21 +251,20 @@ describe("latestRelease", () => {
   });
 });
 
-describe("updateCheckUrl", () => {
-  it("is GitHub's unless a mirror is configured", () => {
-    assert.equal(updateCheckUrl({}), `https://api.github.com/repos/${REPOSITORY}/releases/latest`);
-    assert.equal(
-      updateCheckUrl({ OPEN_ADMIN_UPDATE_URL: " https://mirror.internal/open-admin/latest.json " }),
-      "https://mirror.internal/open-admin/latest.json"
+describe("updateCheckUrls", () => {
+  const github = [api(REPOSITORY), api(LEGACY_REPOSITORY)];
+
+  it("is GitHub's, new name first, unless a mirror is configured", () => {
+    assert.deepEqual(updateCheckUrls({}), github);
+    assert.deepEqual(
+      updateCheckUrls({ OPEN_ADMIN_UPDATE_URL: " https://mirror.internal/open-admin/latest.json " }),
+      ["https://mirror.internal/open-admin/latest.json"]
     );
   });
 
   it("ignores a setting that isn't a web address", () => {
     for (const bad of ["", "   ", "file:///etc/passwd", "mirror.internal/latest"]) {
-      assert.equal(
-        updateCheckUrl({ OPEN_ADMIN_UPDATE_URL: bad }),
-        `https://api.github.com/repos/${REPOSITORY}/releases/latest`
-      );
+      assert.deepEqual(updateCheckUrls({ OPEN_ADMIN_UPDATE_URL: bad }), github);
     }
   });
 });

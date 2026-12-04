@@ -128,7 +128,7 @@ export function parseArgs(argv: string[]): ParseResult {
 }
 
 export function usage(exeName: string): string {
-  return `Google Workspace Open Admin — single-file desktop build
+  return `Fondor Open Admin for Google Workspace — single-file desktop build
 
 Usage: ${exeName} [options]
 

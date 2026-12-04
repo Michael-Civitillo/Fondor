@@ -114,7 +114,7 @@ function LoginInner() {
           <span className="rgb-glow rounded-xl" style={logoGlow}>
             <Image
               src="/logo.svg"
-              alt="Open Admin"
+              alt="Fondor Open Admin"
               width={48}
               height={48}
               className="relative block rounded-xl"
@@ -122,7 +122,7 @@ function LoginInner() {
             />
           </span>
           <h1 className="mt-4 text-xl font-semibold tracking-tight">
-            Sign in to Open Admin
+            Sign in to Fondor Open Admin
           </h1>
           <p className="mt-1 max-w-xs text-sm text-pretty text-muted-foreground">
             {subtitle}
@@ -208,7 +208,7 @@ function LoginInner() {
         </Card>
 
         <p className="mt-6 text-center text-xs text-muted-foreground">
-          Google Workspace Open Admin
+          Fondor Open Admin for Google Workspace
         </p>
       </div>
     </div>

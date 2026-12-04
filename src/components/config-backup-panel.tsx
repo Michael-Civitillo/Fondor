@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 
 /**
- * Export / import of the whole toolbox configuration (SSO settings + tenant
+ * Export / import of the whole Open Admin configuration (SSO settings + tenant
  * list) as a portable JSON bundle, for moving the app to another server.
  * Import is replace-not-merge and destructive, so it runs through the
  * standard typed-confirmation dialog.
@@ -140,7 +140,7 @@ export function ConfigBackupPanel() {
     setImportError(null);
     if (!file) return;
     if (file.size > 8 * 1024 * 1024) {
-      setParseError("File is larger than 8 MB — that is not a toolbox config bundle.");
+      setParseError("File is larger than 8 MB — that is not an Open Admin config bundle.");
       return;
     }
     const reader = new FileReader();
@@ -149,7 +149,7 @@ export function ConfigBackupPanel() {
         const parsed = JSON.parse(String(reader.result));
         if (!parsed || typeof parsed !== "object" || parsed.kind !== CONFIG_BUNDLE_KIND) {
           setParseError(
-            "This file is not a toolbox configuration bundle (expected an export from App Settings)."
+            "This file is not an Open Admin configuration bundle (expected an export from App Settings)."
           );
           return;
         }
@@ -271,7 +271,7 @@ export function ConfigBackupPanel() {
       a.href = url;
       a.download =
         match?.[1] ??
-        `gws-toolbox-config-${new Date().toISOString().slice(0, 10)}.json`;
+        `open-admin-config-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(a);
       a.click();
       a.remove();

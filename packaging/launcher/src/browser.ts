@@ -65,9 +65,9 @@ export function redirectPage(url: string): string {
     '<html lang="en"><head><meta charset="utf-8">',
     '<meta name="referrer" content="no-referrer">',
     `<meta http-equiv="refresh" content="0;url=${attr}">`,
-    "<title>Opening Open Admin</title>",
+    "<title>Opening Fondor Open Admin</title>",
     `<script>location.replace(${script});</script>`,
-    `</head><body><p>Opening <a href="${attr}">Open Admin</a> ...</p></body></html>`,
+    `</head><body><p>Opening <a href="${attr}">Fondor Open Admin</a> ...</p></body></html>`,
     "",
   ].join("\n");
 }

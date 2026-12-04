@@ -66,7 +66,7 @@ export async function POST(req: NextRequest) {
 
   if (body.kind !== CONFIG_BUNDLE_KIND) {
     return NextResponse.json(
-      { error: "Not a toolbox configuration bundle (missing kind marker)" },
+      { error: "Not an Open Admin configuration bundle (missing kind marker)" },
       { status: 400 }
     );
   }

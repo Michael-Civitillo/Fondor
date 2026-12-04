@@ -96,7 +96,7 @@ async function respondWithBundle(req: NextRequest, includeSecrets: boolean) {
       status: 200,
       headers: {
         "Content-Type": "application/json",
-        "Content-Disposition": `attachment; filename="gws-toolbox-config-${stamp}.json"`,
+        "Content-Disposition": `attachment; filename="open-admin-config-${stamp}.json"`,
         "Cache-Control": "no-store",
       },
     });

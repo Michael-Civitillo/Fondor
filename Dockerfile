@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Google Workspace Open Admin, built from Next.js' standalone output.
+# Fondor Open Admin for Google Workspace, built from Next.js' standalone output.
 #
 #   docker build -t open-admin .
 #   docker run -d --name open-admin -p 3000:3000 -v open-admin-data:/data \

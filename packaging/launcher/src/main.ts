@@ -87,7 +87,7 @@ function extractVerifiedPayload(appDir: string): ExtractResult {
   return ensureExtracted(payload, appDir);
 }
 
-const APP_TITLE = "Google Workspace Open Admin";
+const APP_TITLE = "Fondor Open Admin";
 const DEFAULT_HOST = "127.0.0.1";
 const READY_TIMEOUT_MS = 60_000;
 

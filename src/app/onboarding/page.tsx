@@ -588,7 +588,7 @@ function WelcomeStep({
             <Sparkles className="h-5 w-5 text-primary" />
           </div>
           <div>
-            <CardTitle>Welcome to Open Admin</CardTitle>
+            <CardTitle>Welcome to Fondor Open Admin</CardTitle>
             <CardDescription>
               We&apos;ll get you connected to Google Workspace in about 10 minutes.
             </CardDescription>
