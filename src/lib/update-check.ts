@@ -12,27 +12,9 @@
  * signed in: a fixed address and a generic User-Agent.
  */
 
-/**
- * The project's repository is being renamed. REPOSITORY is the name it is
- * getting; LEGACY_REPOSITORY is the one it has had since 0.1.0.
- *
- * Before the rename GitHub's API knows only the old name and answers 404 for
- * the new one. After it, the API answers the new name and redirects the old
- * one, which this check refuses to follow. So the new name is asked first and
- * the old one only on a 404: that works on both sides of the rename, whenever
- * it happens.
- */
-export const REPOSITORY = "Michael-Civitillo/fondor-open-admin";
-export const LEGACY_REPOSITORY = "Michael-Civitillo/google-workspace-ai-toolbox";
-const REPOSITORIES = [REPOSITORY, LEGACY_REPOSITORY];
-/**
- * The link shown when the answer has no better one. The old name on purpose:
- * github.com forwards a browser from it after the rename, and the new name
- * leads nowhere before it.
- */
-export const RELEASES_PAGE = `https://github.com/${LEGACY_REPOSITORY}/releases/latest`;
-const latestReleaseApi = (repository: string) =>
-  `https://api.github.com/repos/${repository}/releases/latest`;
+export const REPOSITORY = "Michael-Civitillo/Fondor";
+export const RELEASES_PAGE = `https://github.com/${REPOSITORY}/releases/latest`;
+const LATEST_RELEASE_API = `https://api.github.com/repos/${REPOSITORY}/releases/latest`;
 
 /** How long an answer is reused before GitHub is asked again. */
 export const UPDATE_CHECK_TTL_MS = 12 * 60 * 60 * 1000;
@@ -73,38 +55,23 @@ export function runningVersion(): string {
 }
 
 /**
- * Where to ask, in order: the next address is tried only when the one before
- * it answers 404. OPEN_ADMIN_UPDATE_URL replaces GitHub's addresses with one
- * of the operator's own, for an organisation that mirrors releases internally
- * (and for the tests). It must answer in the same shape:
- * { "tag_name": "v1.2.3", "html_url": "..." }.
+ * Where to ask. OPEN_ADMIN_UPDATE_URL replaces GitHub's address, for an
+ * organisation that mirrors releases internally (and for the tests). It must
+ * answer in the same shape: { "tag_name": "v1.2.3", "html_url": "..." }.
  */
-export function updateCheckUrls(
+export function updateCheckUrl(
   env: Record<string, string | undefined> = process.env
-): string[] {
+): string {
   const override = env.OPEN_ADMIN_UPDATE_URL?.trim();
-  if (override && /^https?:\/\//i.test(override)) return [override];
-  return REPOSITORIES.map(latestReleaseApi);
-}
-
-/** Is `url` one of this project's own release pages, under either name? */
-function isOwnReleasePage(url: unknown): url is string {
-  return (
-    typeof url === "string" &&
-    REPOSITORIES.some((repository) =>
-      url.startsWith(`https://github.com/${repository}/releases/`)
-    ) &&
-    !/[\s"'<>\\]/.test(url) &&
-    url.length < 300
-  );
+  if (override && /^https?:\/\//i.test(override)) return override;
+  return LATEST_RELEASE_API;
 }
 
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
 /**
- * Ask once: the first address, and the next only if that one answers 404.
- * Never throws: a failure is a result with `error` set, because "could not
- * check" is something to show, not something to crash a page on.
+ * Ask once. Never throws: a failure is a result with `error` set, because
+ * "could not check" is something to show, not something to crash a page on.
  */
 export async function fetchLatestRelease(opts: {
   currentVersion: string;
@@ -123,65 +90,62 @@ export async function fetchLatestRelease(opts: {
   const current = parseVersion(opts.currentVersion);
   if (!current) return fail(`This build has no usable version number ("${opts.currentVersion}").`);
 
-  /** Ask one address. Null means it answered 404: the next one may know. */
-  const ask = async (url: string): Promise<UpdateCheckResult | null> => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-    try {
-      const res = await (opts.fetchImpl ?? fetch)(url, {
-        method: "GET",
-        headers: {
-          accept: "application/vnd.github+json",
-          // GitHub requires one. Deliberately generic: it says nothing about
-          // who is asking or which version they run.
-          "user-agent": "open-admin-update-check",
-        },
-        redirect: "error",
-        signal: controller.signal,
-        cache: "no-store",
-      });
-      if (res.status === 404) return null;
-      if (res.status === 403 || res.status === 429) {
-        return fail("GitHub is limiting requests from this network. It will be tried again later.");
-      }
-      if (!res.ok) return fail(`The release server answered ${res.status}.`);
-      const text = await res.text();
-      if (text.length > MAX_RESPONSE_CHARS) return fail("The release server's answer was too large.");
-      let body: unknown;
-      try {
-        body = JSON.parse(text);
-      } catch {
-        return fail("The release server's answer could not be read.");
-      }
-      const release = (body ?? {}) as { tag_name?: unknown; html_url?: unknown };
-      const latest = parseVersion(release.tag_name);
-      if (!latest) return fail("The newest release has no usable version number.");
-      // The link is shown to an admin and clicked. Only ever this project's
-      // release pages; anything else in the answer is replaced by the fixed one.
-      const page = isOwnReleasePage(release.html_url) ? release.html_url : RELEASES_PAGE;
-      return {
-        latest: latest.join("."),
-        updateAvailable: isNewer(latest, current),
-        url: page,
-        checkedAt,
-        error: null,
-      };
-    } catch (e) {
-      return fail(
-        controller.signal.aborted
-          ? "The release server did not answer in time."
-          : `The release server could not be reached${e instanceof Error && e.message ? `: ${e.message.slice(0, 120)}` : "."}`
-      );
-    } finally {
-      clearTimeout(timer);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  try {
+    const res = await (opts.fetchImpl ?? fetch)(opts.url ?? updateCheckUrl(), {
+      method: "GET",
+      headers: {
+        accept: "application/vnd.github+json",
+        // GitHub requires one. Deliberately generic: it says nothing about
+        // who is asking or which version they run.
+        "user-agent": "open-admin-update-check",
+      },
+      redirect: "error",
+      signal: controller.signal,
+      cache: "no-store",
+    });
+    if (res.status === 404) return fail("No published release was found.");
+    if (res.status === 403 || res.status === 429) {
+      return fail("GitHub is limiting requests from this network. It will be tried again later.");
     }
-  };
-
-  for (const url of opts.url ? [opts.url] : updateCheckUrls()) {
-    const result = await ask(url);
-    if (result) return result;
+    if (!res.ok) return fail(`The release server answered ${res.status}.`);
+    const text = await res.text();
+    if (text.length > MAX_RESPONSE_CHARS) return fail("The release server's answer was too large.");
+    let body: unknown;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      return fail("The release server's answer could not be read.");
+    }
+    const release = (body ?? {}) as { tag_name?: unknown; html_url?: unknown };
+    const latest = parseVersion(release.tag_name);
+    if (!latest) return fail("The newest release has no usable version number.");
+    // The link is shown to an admin and clicked. Only ever this project's
+    // release pages; anything else in the answer is replaced by the fixed one.
+    const page =
+      typeof release.html_url === "string" &&
+      release.html_url.startsWith(`https://github.com/${REPOSITORY}/releases/`) &&
+      !/[\s"'<>\\]/.test(release.html_url) &&
+      release.html_url.length < 300
+        ? release.html_url
+        : RELEASES_PAGE;
+    return {
+      latest: latest.join("."),
+      updateAvailable: isNewer(latest, current),
+      url: page,
+      checkedAt,
+      error: null,
+    };
+  } catch (e) {
+    return fail(
+      controller.signal.aborted
+        ? "The release server did not answer in time."
+        : `The release server could not be reached${e instanceof Error && e.message ? `: ${e.message.slice(0, 120)}` : "."}`
+    );
+  } finally {
+    clearTimeout(timer);
   }
-  return fail("No published release was found.");
 }
 
 let cached: UpdateCheckResult | null = null;

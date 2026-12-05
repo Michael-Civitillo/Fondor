@@ -1029,7 +1029,7 @@ try {
 
   // ------------------------------------------------------------------- Updates
   console.log("\nUpdate notice");
-  const RELEASES = "https://github.com/Michael-Civitillo/google-workspace-ai-toolbox/releases/latest";
+  const RELEASES = "https://github.com/Michael-Civitillo/Fondor/releases/latest";
   const builtVersion = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf-8")).version;
   const appConfig = () => JSON.parse(fs.readFileSync(path.join(workDir, "root", "data", "app-config.json"), "utf-8"));
   eq("until it is switched on, nobody is asked about releases", (await control("/__releasehits")).length, 0);

@@ -67,8 +67,8 @@ Pick one. All three end with Open Admin listening on port 3000 on the machine.
 way in is the tunnel.
 
 ```bash
-git clone https://github.com/Michael-Civitillo/google-workspace-ai-toolbox.git
-cd google-workspace-ai-toolbox/deploy/cloudflare-tunnel
+git clone https://github.com/Michael-Civitillo/Fondor.git
+cd Fondor/deploy/cloudflare-tunnel
 cp .env.example .env
 ```
 

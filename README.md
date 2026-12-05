@@ -13,7 +13,7 @@ For years, [GAM](https://github.com/GAM-team/GAM) was *the* tool every Workspace
 
 This project takes `gws` and wraps it in a clean web UI with AI superpowers. Instead of memorizing command flags or digging through the Admin Console, just type what you need in plain English, paste a bulk list, or click through the forms. It's GAM for the AI era.
 
-> **Just want to use it on Windows?** [Download `OpenAdmin-win-x64.exe`](https://github.com/Michael-Civitillo/google-workspace-ai-toolbox/releases/latest/download/OpenAdmin-win-x64.exe) and double-click it. Nothing to install, no command line. [Step by step ↓](#single-file-download-and-run)
+> **Just want to use it on Windows?** [Download `OpenAdmin-win-x64.exe`](https://github.com/Michael-Civitillo/Fondor/releases/latest/download/OpenAdmin-win-x64.exe) and double-click it. Nothing to install, no command line. [Step by step ↓](#single-file-download-and-run)
 
 > **Renamed.** This is the app previously called *Google Workspace Open Admin*. Only the name changed: an existing install keeps its data, settings and download names.
 
@@ -171,11 +171,11 @@ Your configuration moves between all of them: **App Settings → Configuration b
 
 ### Single file: download and run
 
-Grab the file for your OS from the [latest release](https://github.com/Michael-Civitillo/google-workspace-ai-toolbox/releases/latest). Each has a `.sha256` next to it if you want to verify the download.
+Grab the file for your OS from the [latest release](https://github.com/Michael-Civitillo/Fondor/releases/latest). Each has a `.sha256` next to it if you want to verify the download.
 
 **Windows**
 
-1. Download [`OpenAdmin-win-x64.exe`](https://github.com/Michael-Civitillo/google-workspace-ai-toolbox/releases/latest/download/OpenAdmin-win-x64.exe). If your browser holds it back as "not commonly downloaded", choose **Keep**.
+1. Download [`OpenAdmin-win-x64.exe`](https://github.com/Michael-Civitillo/Fondor/releases/latest/download/OpenAdmin-win-x64.exe). If your browser holds it back as "not commonly downloaded", choose **Keep**.
 2. Double-click it. Nothing is installed and you don't need administrator rights. If Windows shows "Windows protected your PC", click **More info → Run anyway** — the file isn't code-signed yet, so Windows doesn't recognise it.
 3. A console window opens and, a few seconds later, so does your browser, already signed in. There is no password to choose.
 
@@ -283,8 +283,8 @@ gws auth setup
 gws auth login -s gmail,calendar
 
 # Then run this thing
-git clone https://github.com/Michael-Civitillo/google-workspace-ai-toolbox.git
-cd google-workspace-ai-toolbox
+git clone https://github.com/Michael-Civitillo/Fondor.git
+cd Fondor
 npm install
 
 # Required: set the password gate before starting the server
@@ -309,8 +309,8 @@ gws auth setup    # needs gcloud (winget install Google.CloudSDK)
 gws auth login -s gmail,calendar
 
 # Clone and install
-git clone https://github.com/Michael-Civitillo/google-workspace-ai-toolbox.git
-cd google-workspace-ai-toolbox
+git clone https://github.com/Michael-Civitillo/Fondor.git
+cd Fondor
 npm install
 
 # Required: password gate (current PowerShell session only)
