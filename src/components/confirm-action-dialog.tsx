@@ -162,7 +162,9 @@ export function ConfirmActionDialog({
             <p className="text-[11px] uppercase tracking-wide text-muted-foreground">
               What will change
             </p>
-            <ul className="space-y-1.5">
+            {/* A long list scrolls here, not the dialog: the warning, the
+                phrase to type and the buttons below stay where they are. */}
+            <ul className="scrollbar-thin max-h-[38dvh] space-y-1.5 overflow-y-auto">
               {changes.map((row, i) => (
                 <li
                   key={i}
@@ -181,7 +183,13 @@ export function ConfirmActionDialog({
                     </p>
                   )}
                   <p className={row.emphasis ? "text-danger-fg" : ""}>
-                    <span className="opacity-60">to</span>{" "}
+                    {/* "to" only answers a "from": a row that states a fact
+                        ("Mailbox owner") is not going anywhere. */}
+                    {row.before !== undefined && row.before !== null && (
+                      <>
+                        <span className="opacity-60">to</span>{" "}
+                      </>
+                    )}
                     <code className="font-mono">{row.after}</code>
                   </p>
                 </li>

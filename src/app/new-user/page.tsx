@@ -429,7 +429,7 @@ export default function NewUser() {
             </CardHeader>
             <CardContent className="space-y-5">
               {created && (
-                <Alert variant="success" data-testid="new-user-result">
+                <Alert variant="success" role="status" data-testid="new-user-result">
                   <CheckCircle2 />
                   <AlertTitle className="break-all">
                     {created.primaryEmail} was created
@@ -677,7 +677,7 @@ export default function NewUser() {
             </CardHeader>
             <CardContent className="space-y-4">
               {resetResult && (
-                <Alert variant="success" data-testid="password-reset-result">
+                <Alert variant="success" role="status" data-testid="password-reset-result">
                   <CheckCircle2 />
                   <AlertTitle className="break-all">
                     Password reset for {resetResult.primaryEmail}

@@ -8,12 +8,16 @@ import { cn } from "@/lib/utils";
 export function EmptyState({
   children,
   className,
+  ...props
 }: {
   children: ReactNode;
   className?: string;
-}) {
+} & Omit<React.ComponentProps<"p">, "children" | "className">) {
   return (
-    <p className={cn("py-8 text-center text-sm text-muted-foreground", className)}>
+    <p
+      className={cn("py-8 text-center text-sm text-muted-foreground", className)}
+      {...props}
+    >
       {children}
     </p>
   );
