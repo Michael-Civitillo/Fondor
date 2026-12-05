@@ -1,10 +1,10 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
+import Link from "next/link";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
@@ -21,7 +21,8 @@ import {
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
-import { PageHeader } from "@/components/page-header";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { EmptyState } from "@/components/empty-state";
 import { FeedbackAlert } from "@/components/feedback-alert";
 import {
   Globe,
@@ -29,8 +30,6 @@ import {
   Search,
   ArrowRight,
   AlertTriangle,
-  User,
-  Mail,
 } from "lucide-react";
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
@@ -122,7 +121,7 @@ export default function DomainChange() {
         }
       })
       .catch(() => {
-        if (!cancelled) setDomainsError("Failed to connect to the API");
+        if (!cancelled) setDomainsError("Could not reach the server.");
       })
       .finally(() => {
         if (!cancelled) setLoadingDomains(false);
@@ -166,7 +165,7 @@ export default function DomainChange() {
       }
     } catch {
       if (seq === lookupSeqRef.current) {
-        setMessage({ type: "error", text: "Failed to connect to the API" });
+        setMessage({ type: "error", text: "Could not reach the server." });
       }
     } finally {
       if (seq === lookupSeqRef.current) setLookingUp(false);
@@ -210,7 +209,7 @@ export default function DomainChange() {
         const verified = result.data?.verifiedNewPrimary;
         setMessage({
           type: "success",
-          text: `Done. Google now reports primary email as ${verified}. The old address is kept as an alias.`,
+          text: `Google now reports the primary email as ${verified}. The old address is kept as an alias.`,
         });
         setUser({
           ...user,
@@ -223,7 +222,7 @@ export default function DomainChange() {
       }
     } catch {
       if (!isCurrent()) return;
-      setChangeError("Failed to connect to the API");
+      setChangeError("Could not reach the server.");
     } finally {
       if (isCurrent()) setChanging(false);
     }
@@ -238,286 +237,245 @@ export default function DomainChange() {
     (d) => d.domainName !== currentDomain && d.verified && !d.isAlias
   );
 
+  // The same line wherever the domain list is still on its way.
+  const loadingDomainsLine = (
+    <p className="flex items-center gap-2 text-sm text-muted-foreground">
+      <Loader2 className="size-4 animate-spin" />
+      Loading domains…
+    </p>
+  );
+
   return (
     <>
       <PageHeader
-        title="Change Primary Domain"
-        description="Switch a user's primary email address to a different domain in your tenant. The old address is kept as an alias."
+        title="Domain Change"
+        description="Move a user's primary email address to another of your domains, keeping the old address as an alias."
       />
 
-      <FeedbackAlert message={message} className="mb-6" />
+      <PageBody>
+        <FeedbackAlert message={message} />
+        <FeedbackAlert
+          message={
+            domainsError
+              ? {
+                  type: "error",
+                  text: `Could not load this tenant's domains: ${domainsError}`,
+                }
+              : null
+          }
+        />
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <Card className="lg:col-span-2">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <Globe className="h-5 w-5" />
-              Change User Domain
-            </CardTitle>
-            <CardDescription>
-              Look up a user, pick the new domain, and swap it.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-6">
-            <div className="space-y-2">
-              <Label htmlFor="email">User Email</Label>
-              <div className="flex gap-2">
-                <Input
-                  id="email"
-                  placeholder="jane@currentdomain.com"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  onKeyDown={(e) =>
-                    e.key === "Enter" && !lookingUp && lookupUser()
-                  }
-                />
-                <Button
-                  variant="secondary"
-                  onClick={lookupUser}
-                  disabled={!email || lookingUp}
-                >
-                  {lookingUp ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Search className="h-4 w-4" />
-                  )}
-                </Button>
-              </div>
-            </div>
-
-            {user && (
-              <>
-                <div className="p-4 rounded-lg border bg-muted/30 space-y-3">
-                  <div className="flex items-center gap-3">
-                    <div className="h-10 w-10 rounded-full bg-info/10 flex items-center justify-center">
-                      <User className="h-5 w-5 text-info" />
-                    </div>
-                    <div>
-                      <p className="font-medium">{user.name.fullName}</p>
-                      <p className="text-sm text-muted-foreground">
-                        {user.primaryEmail}
-                      </p>
-                    </div>
-                    <div className="ml-auto flex gap-2">
-                      {user.isAdmin && (
-                        <Badge
-                          variant="outline"
-                          className="border-primary/20 bg-primary/10 text-primary"
-                        >
-                          Admin
-                        </Badge>
-                      )}
-                      {user.suspended && (
-                        <Badge
-                          variant="outline"
-                          className="border-danger/25 bg-danger/10 text-danger-fg"
-                        >
-                          Suspended
-                        </Badge>
-                      )}
-                      <Badge variant="outline">{user.orgUnitPath}</Badge>
-                    </div>
-                  </div>
-
-                  {user.emails && user.emails.length > 1 && (
-                    <div className="pt-2">
-                      <p className="text-xs font-medium text-muted-foreground mb-1.5">
-                        All email addresses
-                      </p>
-                      <div className="flex flex-wrap gap-1.5">
-                        {user.emails.map((e, i) => (
-                          <Badge
-                            key={i}
-                            variant="outline"
-                            className={
-                              e.primary
-                                ? "border-info/25 bg-info/10 text-info-fg"
-                                : ""
-                            }
-                          >
-                            <Mail className="h-3 w-3 mr-1" />
-                            {e.address}
-                            {e.primary && " (primary)"}
-                          </Badge>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+          <Card className="lg:col-span-2">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Globe />
+                Change a user&apos;s domain
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-6">
+              <div className="space-y-2">
+                <Label htmlFor="email">User email</Label>
+                <div className="flex gap-2">
+                  <Input
+                    id="email"
+                    placeholder="jane@currentdomain.com"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    onKeyDown={(e) =>
+                      e.key === "Enter" && !lookingUp && lookupUser()
+                    }
+                  />
+                  <Button
+                    variant="secondary"
+                    onClick={lookupUser}
+                    disabled={!email || lookingUp}
+                  >
+                    {lookingUp ? <Loader2 className="animate-spin" /> : <Search />}
+                    Look up
+                  </Button>
                 </div>
+              </div>
 
-                <Separator />
-
-                <div className="space-y-4">
-                  <div className="space-y-2">
-                    <Label>New Domain</Label>
-                    {loadingDomains ? (
-                      <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                        Loading domains...
+              {user && (
+                <>
+                  <div className="space-y-3 rounded-lg border bg-muted/30 p-4">
+                    <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
+                      <div className="min-w-0">
+                        <p className="font-medium">{user.name.fullName}</p>
+                        <p className="text-sm break-all text-muted-foreground">
+                          {user.primaryEmail}
+                          {/* The root organisational unit is "/": nothing to show. */}
+                          {user.orgUnitPath && user.orgUnitPath !== "/"
+                            ? ` · ${user.orgUnitPath}`
+                            : ""}
+                        </p>
                       </div>
-                    ) : domainsError ? (
-                      <p className="text-sm text-danger-fg">
-                        Couldn&apos;t load this tenant&apos;s domains:{" "}
-                        {domainsError}
-                      </p>
-                    ) : availableDomains.length === 0 ? (
-                      <p className="text-sm text-muted-foreground">
-                        No other verified domains found in your tenant.
-                      </p>
-                    ) : (
-                      <Select
-                        value={selectedDomain}
-                        onValueChange={(v) => v && setSelectedDomain(v)}
-                      >
-                        <SelectTrigger>
-                          <SelectValue placeholder="Pick a domain..." />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {availableDomains.map((d) => (
-                            <SelectItem
-                              key={d.domainName}
-                              value={d.domainName}
-                            >
-                              {d.domainName}
-                              {d.isPrimary ? " (tenant primary)" : ""}
-                            </SelectItem>
+                      {(user.isAdmin || user.suspended) && (
+                        <div className="flex gap-2">
+                          {user.isAdmin && <Badge variant="info">Admin</Badge>}
+                          {user.suspended && (
+                            <Badge variant="destructive">Suspended</Badge>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {user.emails && user.emails.length > 1 && (
+                      <div>
+                        <p className="text-xs font-medium text-muted-foreground">
+                          All email addresses
+                        </p>
+                        <ul className="mt-1 space-y-0.5 text-sm">
+                          {user.emails.map((e, i) => (
+                            <li key={i} className="break-all">
+                              {e.address}
+                              {e.primary && (
+                                <span className="text-muted-foreground"> (primary)</span>
+                              )}
+                            </li>
                           ))}
-                        </SelectContent>
-                      </Select>
+                        </ul>
+                      </div>
                     )}
                   </div>
 
+                  <Separator />
+
+                  <div className="space-y-4">
+                    <div className="space-y-2">
+                      <Label>New domain</Label>
+                      {loadingDomains ? (
+                        loadingDomainsLine
+                      ) : domainsError ? (
+                        <p className="text-sm text-muted-foreground">
+                          No domains to choose from.
+                        </p>
+                      ) : availableDomains.length === 0 ? (
+                        <p className="text-sm text-muted-foreground">
+                          This tenant has no other verified domain to move to.
+                        </p>
+                      ) : (
+                        <Select
+                          value={selectedDomain}
+                          onValueChange={(v) => v && setSelectedDomain(v)}
+                        >
+                          <SelectTrigger>
+                            <SelectValue placeholder="Pick a domain…" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {availableDomains.map((d) => (
+                              <SelectItem
+                                key={d.domainName}
+                                value={d.domainName}
+                              >
+                                {d.domainName}
+                                {d.isPrimary ? " (tenant primary)" : ""}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      )}
+                    </div>
+
+                    <div className="space-y-2">
+                      <Label htmlFor="newUsername">
+                        Username{" "}
+                        <span className="font-normal text-muted-foreground">
+                          (optional)
+                        </span>
+                      </Label>
+                      <Input
+                        id="newUsername"
+                        value={newUsername}
+                        onChange={(e) => setNewUsername(e.target.value)}
+                        placeholder={user.primaryEmail.split("@")[0]}
+                      />
+                    </div>
+
+                    {selectedDomain && (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border-2 border-dashed p-4">
+                        <span className="text-sm font-medium break-all text-muted-foreground">
+                          {user.primaryEmail}
+                        </span>
+                        <ArrowRight aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+                        <span className="text-sm font-semibold break-all">
+                          {previewEmail}
+                        </span>
+                      </div>
+                    )}
+
+                    <Alert variant="warning">
+                      <AlertTriangle />
+                      <AlertDescription>
+                        This cannot be undone from here. To reverse it, use the
+                        Admin console.
+                      </AlertDescription>
+                    </Alert>
+
+                    <Button
+                      onClick={() => {
+                        setMessage(null);
+                        setChangeError(null);
+                        setConfirmOpen(true);
+                      }}
+                      disabled={!selectedDomain}
+                    >
+                      <Globe />
+                      Review &amp; change primary email
+                    </Button>
+                  </div>
+                </>
+              )}
+            </CardContent>
+          </Card>
+
+          {/* A list that failed to load is the banner above, not an empty card. */}
+          {!domainsError && (
+            <Card className="self-start">
+              <CardHeader>
+                <CardTitle>Your domains</CardTitle>
+              </CardHeader>
+              <CardContent>
+                {loadingDomains ? (
+                  loadingDomainsLine
+                ) : domains.length === 0 ? (
+                  <EmptyState>
+                    No domains found. Check the Admin SDK on the{" "}
+                    <Link href="/setup" className="underline underline-offset-2">
+                      Setup page
+                    </Link>
+                    .
+                  </EmptyState>
+                ) : (
                   <div className="space-y-2">
-                    <Label htmlFor="newUsername">
-                      Username{" "}
-                      <span className="text-muted-foreground font-normal">
-                        (optional — change if needed)
-                      </span>
-                    </Label>
-                    <Input
-                      id="newUsername"
-                      value={newUsername}
-                      onChange={(e) => setNewUsername(e.target.value)}
-                      placeholder={user.primaryEmail.split("@")[0]}
-                    />
-                  </div>
-
-                  {selectedDomain && (
-                    <div className="flex items-center gap-3 p-4 rounded-lg border-2 border-dashed">
-                      <span className="text-sm font-medium text-muted-foreground">
-                        {user.primaryEmail}
-                      </span>
-                      <ArrowRight className="h-4 w-4 text-muted-foreground" />
-                      <span className="text-sm font-semibold">
-                        {previewEmail}
-                      </span>
-                    </div>
-                  )}
-
-                  <Alert variant="warning">
-                    <AlertTriangle className="h-4 w-4 text-warning" />
-                    <AlertDescription>
-                      The user&apos;s old email address will automatically
-                      become an alias, so they&apos;ll still receive mail at
-                      their previous address. They&apos;ll need to sign in with
-                      the new address going forward.{" "}
-                      <strong>This action is irreversible from this tool</strong>{" "}
-                      — undo through the Google Admin Console only.
-                    </AlertDescription>
-                  </Alert>
-
-                  <Button
-                    className="w-full"
-                    size="lg"
-                    onClick={() => {
-                      setMessage(null);
-                      setChangeError(null);
-                      setConfirmOpen(true);
-                    }}
-                    disabled={!selectedDomain}
-                  >
-                    <Globe className="mr-2 h-4 w-4" />
-                    Review &amp; Change Primary Domain
-                  </Button>
-                </div>
-              </>
-            )}
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle>Your Domains</CardTitle>
-            <CardDescription>
-              {loadingDomains
-                ? "Loading..."
-                : domainsError
-                  ? "Couldn't load the domains"
-                  : `${domains.length} domain${domains.length !== 1 ? "s" : ""} in your tenant`}
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            {loadingDomains ? (
-              <div className="flex justify-center py-8">
-                <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
-              </div>
-            ) : domainsError ? (
-              <div className="text-center py-8 text-danger-fg text-sm">
-                {domainsError}
-              </div>
-            ) : domains.length === 0 ? (
-              <div className="text-center py-8 text-muted-foreground text-sm">
-                No domains found. Make sure the Admin SDK is configured in the
-                Setup page.
-              </div>
-            ) : (
-              <div className="space-y-2">
-                {domains.map((d) => (
-                  <div
-                    key={d.domainName}
-                    className="flex items-center justify-between p-3 rounded-lg border bg-muted/30"
-                  >
-                    <div className="flex items-center gap-2">
-                      <Globe className="h-4 w-4 text-muted-foreground" />
-                      <span className="text-sm font-medium">
-                        {d.domainName}
-                      </span>
-                    </div>
-                    <div className="flex gap-1.5">
-                      {d.isAlias && (
-                        <Badge
-                          variant="outline"
-                          className="border-border bg-muted text-muted-foreground text-xs"
-                        >
-                          Alias
-                        </Badge>
-                      )}
-                      {d.isPrimary && (
-                        <Badge
-                          variant="outline"
-                          className="border-info/25 bg-info/10 text-info-fg text-xs"
-                        >
-                          Primary
-                        </Badge>
-                      )}
-                      <Badge
-                        variant="outline"
-                        className={
-                          d.verified
-                            ? "border-success/25 bg-success/10 text-success-fg text-xs"
-                            : "border-border bg-muted text-muted-foreground text-xs"
-                        }
+                    {domains.map((d) => (
+                      <div
+                        key={d.domainName}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/30 p-3"
                       >
-                        {d.verified ? "Verified" : "Unverified"}
-                      </Badge>
-                    </div>
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Globe aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+                          <span className="text-sm font-medium break-all">
+                            {d.domainName}
+                          </span>
+                        </div>
+                        <div className="flex gap-1.5">
+                          {d.isAlias && <Badge variant="secondary">Alias</Badge>}
+                          {d.isPrimary && <Badge variant="info">Primary</Badge>}
+                          <Badge variant={d.verified ? "success" : "secondary"}>
+                            {d.verified ? "Verified" : "Unverified"}
+                          </Badge>
+                        </div>
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
+                )}
+              </CardContent>
+            </Card>
+          )}
+        </div>
+      </PageBody>
 
       {user && selectedDomain && (
         <ConfirmActionDialog
@@ -528,7 +486,7 @@ export default function DomainChange() {
             setConfirmOpen(o);
           }}
           title="Change primary email"
-          summary="This will swap the user's primary email to the new domain. The old address becomes an alias."
+          summary="The user's primary email moves to the new domain. The old address becomes an alias."
           tenant={tenant ? { name: tenant.name, adminEmail: tenant.adminEmail } : null}
           severity="high"
           confirmPhrase={user.primaryEmail}
@@ -553,8 +511,8 @@ export default function DomainChange() {
           ]}
           warnings={
             <>
-              Irreversible from this tool. If wrong, undo via the Google Admin
-              Console. Make sure the user is not the admin Open Admin is
+              This cannot be undone from here. To reverse it, use the Admin
+              console. Make sure the user is not the admin Open Admin is
               impersonating.
             </>
           }

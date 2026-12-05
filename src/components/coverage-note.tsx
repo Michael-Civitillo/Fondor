@@ -1,7 +1,7 @@
 "use client";
 
 import { AlertTriangle } from "lucide-react";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 
 /**
  * What an AI report could not cover, as the server worked it out: sections
@@ -38,10 +38,10 @@ export function CoverageNote({ gaps }: { gaps: Coverage | null }) {
   if (!gaps) return null;
   return (
     <Alert variant="warning" data-testid="ai-coverage-note">
-      <AlertTriangle className="h-4 w-4 text-warning" />
+      <AlertTriangle />
+      <AlertTitle>This report does not cover everything.</AlertTitle>
       <AlertDescription>
-        <p className="font-medium">This report does not cover everything.</p>
-        <ul className="mt-1 list-disc list-inside space-y-0.5 text-xs">
+        <ul className="list-inside list-disc space-y-0.5 text-xs">
           {gaps.unavailable.map((u) => (
             <li key={`u:${u.section}`}>
               {u.section}: could not be read ({u.error})

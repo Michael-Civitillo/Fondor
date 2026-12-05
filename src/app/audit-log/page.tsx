@@ -19,10 +19,22 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { PageHeader } from "@/components/page-header";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { EmptyState } from "@/components/empty-state";
 import { FeedbackAlert } from "@/components/feedback-alert";
-import { ScrollText, Loader2, Search, Download, X } from "lucide-react";
+import { MoreInfo } from "@/components/more-info";
+import {
+  ArrowDown,
+  ChevronRight,
+  Download,
+  Loader2,
+  RotateCcw,
+  ScrollText,
+  Search,
+  X,
+} from "lucide-react";
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
+import { cn } from "@/lib/utils";
 
 interface AuditLogEntry {
   ts?: string;
@@ -59,6 +71,15 @@ const TARGET_ENTRIES_PER_CLICK = 200;
 
 /** Why the last search stopped before reaching the end of the log. */
 type StopReason = "budget" | "cancelled" | "failed";
+
+/** The log's outcome values, in the words the Outcome filter uses. */
+const OUTCOMES: Record<
+  string,
+  { label: string; variant: "success" | "destructive" }
+> = {
+  success: { label: "Success", variant: "success" },
+  error: { label: "Error", variant: "destructive" },
+};
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -281,7 +302,7 @@ export default function AuditLog() {
           stopped = "failed";
           setMessage({
             type: "error",
-            text: result.error || "Failed to read the audit log",
+            text: result.error || "Could not read the audit log.",
           });
           break;
         }
@@ -326,7 +347,7 @@ export default function AuditLog() {
         stopped = "cancelled";
       } else {
         stopped = "failed";
-        setMessage({ type: "error", text: "Failed to connect to the API" });
+        setMessage({ type: "error", text: "Could not reach the server." });
       }
     }
     if (!isLatest()) return;
@@ -357,10 +378,10 @@ export default function AuditLog() {
     );
   };
 
+  // How far back the search has read: as a date when the log gave one,
+  // otherwise as how much of the log it has been through.
   const oldestLabel = formatWhen(oldestTs);
-  const howFar = `${formatBytes(scannedBytes)} of the log${
-    oldestLabel ? `, back to ${oldestLabel}` : ""
-  }`;
+  const readSoFar = `${formatBytes(scannedBytes)} of the log`;
   const stoppedNote =
     stopReason === "cancelled"
       ? "Search cancelled. "
@@ -368,16 +389,19 @@ export default function AuditLog() {
         ? "Search stopped on an error. "
         : "";
 
-  let entriesSummary: string;
-  if (loading && entries.length === 0) {
-    entriesSummary = pagesRead > 0 ? `Searching… read ${howFar}` : "Searching…";
-  } else if (entries.length > 0) {
+  // One line says where the list stands: under the title while there are
+  // entries to show, in their place while there are none.
+  let loadedSummary = "";
+  let emptyMessage = "";
+  if (entries.length > 0) {
     const loaded = `${entries.length.toLocaleString()} entr${entries.length === 1 ? "y" : "ies"} loaded`;
     const extent = done
       ? reachedFromBound
-        ? " — searched back to the From date"
-        : " — reached the oldest entry the log keeps"
-      : ` — searched ${howFar} so far`;
+        ? ", searched back to the From date"
+        : ", back to the oldest entry the log keeps"
+      : oldestLabel
+        ? `, searched back to ${oldestLabel} so far`
+        : `, searched ${readSoFar} so far`;
     const stopped =
       done || loading
         ? ""
@@ -390,216 +414,256 @@ export default function AuditLog() {
       skippedLines > 0
         ? ` · ${skippedLines} unreadable line${skippedLines === 1 ? "" : "s"} skipped`
         : "";
-    entriesSummary = `${loaded}${extent}${stopped}${skipped}`;
+    loadedSummary = `${loaded}${extent}${stopped}${skipped}`;
+  } else if (loading) {
+    emptyMessage =
+      pagesRead === 0
+        ? "Searching…"
+        : oldestLabel
+          ? `Searching… back to ${oldestLabel} so far.`
+          : `Searching… read ${readSoFar} so far.`;
   } else if (searched && done) {
-    entriesSummary = "No entries matched the filters";
+    emptyMessage = "No entries matched the filters.";
   } else if (searched && pagesRead > 0) {
-    entriesSummary = `${stoppedNote}No matches in the newest ${howFar}. Load older entries to keep searching.`;
+    emptyMessage = `${stoppedNote}${
+      oldestLabel
+        ? `No matches back to ${oldestLabel}.`
+        : `No matches in the newest ${readSoFar}.`
+    } Load older entries to keep searching.`;
   } else if (searched) {
-    entriesSummary = `${stoppedNote}Nothing has been read yet — try again.`;
+    emptyMessage = `${stoppedNote}Nothing has been read yet. Try again.`;
   } else {
-    entriesSummary = "Run a search to load audit entries";
+    emptyMessage = "Search to see the log.";
   }
+
+  const searchOnEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter" && !loading) void fetchEntries(true);
+  };
 
   return (
     <>
       <PageHeader
         title="Audit Log"
-        description="Every change this tool has made, newest first, from the live log and its rotated archives. Secrets are redacted before entries are written."
+        description="Every change made through Open Admin, newest first."
       />
 
-      <FeedbackAlert message={message} className="mb-6" />
+      <PageBody>
+        <FeedbackAlert message={message} />
 
-      <Card className="mb-6">
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <ScrollText className="h-5 w-5" />
-            Filters
-          </CardTitle>
-          <CardDescription>
-            All filters are optional — search with none to browse the full log.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            <div className="space-y-2">
-              <Label htmlFor="action-filter">Action contains</Label>
-              <Input
-                id="action-filter"
-                placeholder="e.g. offboarding or member_add"
-                value={actionFilter}
-                onChange={(e) => setActionFilter(e.target.value)}
-              />
-            </div>
-            <div className="space-y-2">
-              <Label>Outcome</Label>
-              <Select
-                value={outcomeFilter}
-                onValueChange={(v) => v && setOutcomeFilter(v)}
-                items={{ any: "Any outcome", success: "Success", error: "Error" }}
-              >
-                <SelectTrigger className="w-full" aria-label="Outcome filter">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="any">Any outcome</SelectItem>
-                  <SelectItem value="success">Success</SelectItem>
-                  <SelectItem value="error">Error</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="space-y-2">
-              <Label>Tenant</Label>
-              <Select
-                value={tenantScope}
-                onValueChange={(v) => v && setTenantScope(v)}
-                items={{
-                  all: "All tenants",
-                  current: tenant ? `Current (${tenant.name})` : "Current tenant",
-                }}
-              >
-                <SelectTrigger className="w-full" aria-label="Tenant filter">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">All tenants</SelectItem>
-                  <SelectItem value="current" disabled={!tenantId}>
-                    {tenant ? `Current (${tenant.name})` : "Current tenant"}
-                  </SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="from-date">From</Label>
-              <Input
-                id="from-date"
-                type="date"
-                value={fromDate}
-                onChange={(e) => setFromDate(e.target.value)}
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="to-date">To</Label>
-              <Input
-                id="to-date"
-                type="date"
-                value={toDate}
-                onChange={(e) => setToDate(e.target.value)}
-              />
-            </div>
-          </div>
-          <div className="flex gap-2">
-            <Button onClick={() => fetchEntries(true)} disabled={loading}>
-              {loading ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Search className="h-4 w-4" />
-              )}
-              Search
-            </Button>
-            {loading && (
-              <Button variant="outline" onClick={cancelFetch}>
-                <X className="h-4 w-4" />
-                Cancel
-              </Button>
-            )}
-            <Button
-              variant="secondary"
-              onClick={exportCsv}
-              disabled={entries.length === 0}
-            >
-              <Download className="h-4 w-4" />
-              {done || entries.length === 0
-                ? "Export CSV"
-                : "Export CSV (loaded so far)"}
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Entries</CardTitle>
-          <CardDescription>{entriesSummary}</CardDescription>
-        </CardHeader>
-        <CardContent>
-          {restartedNote && (
-            <p className="mb-3 text-xs text-muted-foreground">
-              The log rotated while this search was reading it, so the list
-              started again from the newest entry.
-            </p>
-          )}
-          {entries.length === 0 ? (
-            <div className="text-center py-8 text-muted-foreground text-sm">
-              No entries to display
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {entries.map((entry, i) => (
-                <div key={i} className="rounded-lg border bg-muted/30">
-                  <button
-                    type="button"
-                    onClick={() => toggleExpanded(i)}
-                    className="w-full flex items-center justify-between gap-3 p-3 text-left"
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <ScrollText />
+              Filters
+            </CardTitle>
+            <CardDescription>
+              Leave the filters empty to see the whole log.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+              <div className="space-y-2">
+                <Label htmlFor="action-filter">Action contains</Label>
+                <Input
+                  id="action-filter"
+                  placeholder="e.g. offboarding or member_add"
+                  value={actionFilter}
+                  onChange={(e) => setActionFilter(e.target.value)}
+                  onKeyDown={searchOnEnter}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="outcome-filter">Outcome</Label>
+                <Select
+                  value={outcomeFilter}
+                  onValueChange={(v) => v && setOutcomeFilter(v)}
+                  items={{ any: "Any outcome", success: "Success", error: "Error" }}
+                >
+                  <SelectTrigger
+                    id="outcome-filter"
+                    className="w-full"
+                    aria-label="Outcome filter"
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <p className="text-sm font-medium">
-                          {entry.action ?? "(unknown action)"}
-                        </p>
-                        <Badge
-                          variant="outline"
-                          className={
-                            entry.outcome === "success"
-                              ? "border-success/40 text-success-fg"
-                              : "border-danger/40 text-danger-fg"
-                          }
-                        >
-                          {entry.outcome ?? "unknown"}
-                        </Badge>
-                        {entry.tenantName && (
-                          <span className="text-xs text-muted-foreground">
-                            {entry.tenantName}
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-xs text-muted-foreground mt-0.5">
-                        {entry.ts ? new Date(entry.ts).toLocaleString() : "—"}
-                        {entry.error && (
-                          <span className="text-danger">
-                            {" "}
-                            · {String(entry.error).slice(0, 140)}
-                          </span>
-                        )}
-                      </p>
-                    </div>
-                  </button>
-                  {expanded.has(i) && (
-                    <div className="px-3 pb-3">
-                      <pre className="text-xs bg-muted/50 rounded-md p-3 overflow-auto max-h-80 whitespace-pre-wrap break-words">
-                        {JSON.stringify(entry, null, 2)}
-                      </pre>
-                    </div>
-                  )}
-                </div>
-              ))}
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="any">Any outcome</SelectItem>
+                    <SelectItem value="success">Success</SelectItem>
+                    <SelectItem value="error">Error</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="tenant-filter">Tenant</Label>
+                <Select
+                  value={tenantScope}
+                  onValueChange={(v) => v && setTenantScope(v)}
+                  items={{
+                    all: "All tenants",
+                    current: tenant ? `Current (${tenant.name})` : "Current tenant",
+                  }}
+                >
+                  <SelectTrigger
+                    id="tenant-filter"
+                    className="w-full"
+                    aria-label="Tenant filter"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All tenants</SelectItem>
+                    <SelectItem value="current" disabled={!tenantId}>
+                      {tenant ? `Current (${tenant.name})` : "Current tenant"}
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="from-date">From</Label>
+                <Input
+                  id="from-date"
+                  type="date"
+                  value={fromDate}
+                  onChange={(e) => setFromDate(e.target.value)}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="to-date">To</Label>
+                <Input
+                  id="to-date"
+                  type="date"
+                  value={toDate}
+                  onChange={(e) => setToDate(e.target.value)}
+                />
+              </div>
             </div>
-          )}
-
-          {searched && !done && listedQuery !== null && (
-            <div className="mt-4 flex justify-center">
+            <div className="flex flex-wrap gap-2">
+              <Button onClick={() => fetchEntries(true)} disabled={loading}>
+                {loading ? <Loader2 className="animate-spin" /> : <Search />}
+                Search
+              </Button>
+              {loading && (
+                <Button variant="outline" onClick={cancelFetch}>
+                  <X />
+                  Cancel
+                </Button>
+              )}
               <Button
                 variant="outline"
-                onClick={() => fetchEntries(false)}
-                disabled={loading}
+                onClick={exportCsv}
+                disabled={entries.length === 0}
               >
-                {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                {pagesRead > 0 ? "Load older entries" : "Try again"}
+                <Download />
+                {done || entries.length === 0
+                  ? "Export CSV"
+                  : "Export CSV (loaded so far)"}
               </Button>
             </div>
-          )}
-        </CardContent>
-      </Card>
+            <MoreInfo label="What the log holds">
+              <p>
+                A search reads the live log and its archives. Passwords and
+                other secrets are removed before an entry is written.
+              </p>
+            </MoreInfo>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Entries</CardTitle>
+            {loadedSummary && <CardDescription>{loadedSummary}</CardDescription>}
+          </CardHeader>
+          <CardContent>
+            {restartedNote && (
+              <p className="mb-3 text-xs text-muted-foreground">
+                The log was archived while this search was reading it, so the
+                list started again from the newest entry.
+              </p>
+            )}
+            {entries.length === 0 ? (
+              <EmptyState>{emptyMessage}</EmptyState>
+            ) : (
+              <div className="space-y-2">
+                {entries.map((entry, i) => {
+                  const open = expanded.has(i);
+                  const outcome = OUTCOMES[entry.outcome ?? ""];
+                  return (
+                    <div key={i} className="rounded-lg border bg-muted/30">
+                      <button
+                        type="button"
+                        onClick={() => toggleExpanded(i)}
+                        aria-expanded={open}
+                        className="flex w-full items-center gap-3 rounded-lg p-3 text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/40"
+                      >
+                        <ChevronRight
+                          aria-hidden
+                          className={cn(
+                            "size-4 shrink-0 text-muted-foreground transition-transform",
+                            open && "rotate-90"
+                          )}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-sm font-medium">
+                              {entry.action ?? "(unknown action)"}
+                            </p>
+                            <Badge variant={outcome?.variant ?? "warning"}>
+                              {outcome?.label ?? entry.outcome ?? "Unknown"}
+                            </Badge>
+                            {entry.tenantName && (
+                              <span className="text-xs text-muted-foreground">
+                                {entry.tenantName}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-xs text-muted-foreground">
+                            {entry.ts ? new Date(entry.ts).toLocaleString() : "—"}
+                            {entry.error && (
+                              <span
+                                className="text-danger-fg"
+                                title={String(entry.error)}
+                              >
+                                {" "}
+                                · {String(entry.error).slice(0, 140)}
+                              </span>
+                            )}
+                          </p>
+                        </div>
+                      </button>
+                      {open && (
+                        <div className="px-3 pb-3">
+                          <pre className="max-h-80 overflow-auto rounded-md bg-muted/50 p-3 text-xs break-words whitespace-pre-wrap">
+                            {JSON.stringify(entry, null, 2)}
+                          </pre>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {searched && !done && listedQuery !== null && (
+              <div className="mt-4 flex justify-center">
+                <Button
+                  variant="outline"
+                  onClick={() => fetchEntries(false)}
+                  disabled={loading}
+                >
+                  {loading ? (
+                    <Loader2 className="animate-spin" />
+                  ) : pagesRead > 0 ? (
+                    <ArrowDown />
+                  ) : (
+                    <RotateCcw />
+                  )}
+                  {pagesRead > 0 ? "Load older entries" : "Try again"}
+                </Button>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </PageBody>
     </>
   );
 }

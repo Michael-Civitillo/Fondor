@@ -12,63 +12,61 @@ import {
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
-import { PageHeader } from "@/components/page-header";
+import { PageBody, PageHeader } from "@/components/page-header";
 import { ConfigBackupPanel } from "@/components/config-backup-panel";
 import { UpdateSettingsPanel } from "@/components/update-settings-panel";
 import { SSO_PROVIDER_PRESETS, type PublicSsoConfig } from "@/lib/sso-types";
 import { cn } from "@/lib/utils";
 import {
-  AlertCircle,
+  AlertTriangle,
   Archive,
   ArrowRight,
   ArrowUpCircle,
   KeyRound,
-  UserCircle2,
+  Loader2,
 } from "lucide-react";
 
-interface SessionInfo {
-  method: "password" | "oidc";
-  email: string | null;
-  name: string | null;
-}
+/** What is known about single sign-on: nothing yet, the answer, or no answer. */
+type SsoStatus =
+  | { kind: "loading" }
+  | { kind: "loaded"; config: PublicSsoConfig | null; disabledByEnv: boolean }
+  | { kind: "failed" };
 
 /**
- * App-level settings: who is signed in, the state of single sign-on, and
- * configuration backup for moving the app between servers. Workspace-side
- * setup lives on /setup and /tenants, and single sign-on is configured on
- * /sso; this page is about the app instance itself.
+ * App-level settings: the state of single sign-on, configuration backup for
+ * moving the app between servers, and updates. Workspace-side setup lives on
+ * /setup and /tenants, and single sign-on is configured on /sso; this page is
+ * about the app itself.
  */
 export default function SettingsPage() {
-  const [session, setSession] = useState<SessionInfo | null>(null);
-  const [sso, setSso] = useState<PublicSsoConfig | null>(null);
-  const [ssoDisabledByEnv, setSsoDisabledByEnv] = useState(false);
+  const [status, setStatus] = useState<SsoStatus>({ kind: "loading" });
 
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/auth/session")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (cancelled || !d || (d.method !== "password" && d.method !== "oidc")) return;
-        setSession({
-          method: d.method,
-          email: typeof d.email === "string" ? d.email : null,
-          name: typeof d.name === "string" ? d.name : null,
-        });
-      })
-      .catch(() => {});
     fetch("/api/config")
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        if (cancelled || !d) return;
-        setSso((d.sso as PublicSsoConfig | null) ?? null);
-        setSsoDisabledByEnv(d.ssoDisabledByEnv === true);
+        if (cancelled) return;
+        setStatus(
+          d
+            ? {
+                kind: "loaded",
+                config: (d.sso as PublicSsoConfig | null) ?? null,
+                disabledByEnv: d.ssoDisabledByEnv === true,
+              }
+            : { kind: "failed" }
+        );
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setStatus({ kind: "failed" });
+      });
     return () => {
       cancelled = true;
     };
   }, []);
 
+  const sso = status.kind === "loaded" ? status.config : null;
+  const ssoDisabledByEnv = status.kind === "loaded" && status.disabledByEnv;
   const preset = sso ? SSO_PROVIDER_PRESETS[sso.provider] : null;
   const ssoLive = !!sso?.enabled && !ssoDisabledByEnv;
 
@@ -76,38 +74,18 @@ export default function SettingsPage() {
     <>
       <PageHeader
         title="App Settings"
-        description="Sign-in methods, configuration backup and updates for this Open Admin instance."
+        description="Single sign-on, configuration backup and updates for this copy of Open Admin."
       />
 
-      <div className="max-w-3xl space-y-6">
-        {session && (
-          <div className="flex items-center gap-2 text-sm text-muted-foreground">
-            <UserCircle2 className="h-4 w-4" />
-            Signed in{" "}
-            {session.method === "oidc" ? (
-              <>
-                as{" "}
-                <span className="font-medium text-foreground">
-                  {session.email ?? session.name ?? "single sign-on user"}
-                </span>{" "}
-                <Badge variant="outline">single sign-on</Badge>
-              </>
-            ) : (
-              <>
-                with the shared password <Badge variant="outline">password</Badge>
-              </>
-            )}
-          </div>
-        )}
-
+      <PageBody width="narrow">
         {ssoDisabledByEnv && (
           <Alert variant="warning">
-            <AlertCircle className="h-4 w-4 text-warning" />
+            <AlertTriangle />
             <AlertDescription>
-              <code className="font-mono bg-muted px-1 rounded">APP_SSO_DISABLED=true</code>{" "}
-              is set in the server environment — single sign-on is switched off
-              and password login is available regardless of the configuration.
-              Unset it once the identity provider works again.
+              <code className="font-mono">APP_SSO_DISABLED=true</code> is set on
+              the server: single sign-on is off and password sign-in is on,
+              whatever is configured. Remove it once the identity provider
+              works again.
             </AlertDescription>
           </Alert>
         )}
@@ -115,28 +93,44 @@ export default function SettingsPage() {
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <KeyRound className="h-5 w-5" />
+              <KeyRound />
               Single sign-on
             </CardTitle>
-            <CardDescription>
-              Let admins sign in through your identity provider instead of the
-              shared password. The setup wizard lives on its own page.
-            </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-wrap items-center justify-between gap-3">
-            <div className="text-sm">
-              {sso ? (
+            <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
+              {status.kind === "loading" ? (
+                <Loader2
+                  aria-label="Loading"
+                  className="size-4 animate-spin text-muted-foreground"
+                />
+              ) : status.kind === "failed" ? (
+                <span className="text-muted-foreground">
+                  Its status could not be loaded.
+                </span>
+              ) : sso ? (
                 <>
                   <span className="font-medium">{preset?.label ?? sso.provider}</span>
-                  <span className="text-muted-foreground">
-                    {" "}
-                    · {ssoLive ? "enabled" : "configured, not enabled"}
-                    {sso.passwordLoginEnabled ? "" : " · password sign-in off"}
-                  </span>
+                  <Badge
+                    variant={
+                      ssoLive ? "success" : ssoDisabledByEnv ? "warning" : "secondary"
+                    }
+                  >
+                    {ssoLive
+                      ? "Enabled"
+                      : ssoDisabledByEnv
+                      ? "Disabled by server"
+                      : "Disabled"}
+                  </Badge>
+                  {!sso.passwordLoginEnabled && (
+                    <span className="text-muted-foreground">
+                      Password sign-in off
+                    </span>
+                  )}
                 </>
               ) : (
                 <span className="text-muted-foreground">
-                  Not configured — the login page only offers the password form.
+                  Not set up. Admins sign in with the shared password.
                 </span>
               )}
             </div>
@@ -144,8 +138,8 @@ export default function SettingsPage() {
               href="/sso"
               className={cn(buttonVariants({ variant: "outline", size: "sm" }))}
             >
-              {sso ? "Manage single sign-on" : "Set up single sign-on"}
-              <ArrowRight className="h-3.5 w-3.5 ml-1.5" />
+              Open Single Sign-On
+              <ArrowRight />
             </Link>
           </CardContent>
         </Card>
@@ -153,12 +147,12 @@ export default function SettingsPage() {
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <Archive className="h-5 w-5" />
+              <Archive />
               Configuration backup
             </CardTitle>
             <CardDescription>
               Save everything configured here (single sign-on, tenants and their
-              service-account keys) to a file, and restore it on another server.
+              service account keys) to a file, and restore it on another server.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -169,18 +163,15 @@ export default function SettingsPage() {
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <ArrowUpCircle className="h-5 w-5" />
+              <ArrowUpCircle />
               Updates
             </CardTitle>
-            <CardDescription>
-              Which version this is, and whether to be told about newer ones.
-            </CardDescription>
           </CardHeader>
           <CardContent>
             <UpdateSettingsPanel />
           </CardContent>
         </Card>
-      </div>
+      </PageBody>
     </>
   );
 }

@@ -13,8 +13,10 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Separator } from "@/components/ui/separator";
+import { MoreInfo } from "@/components/more-info";
 import { CopyButton } from "@/components/copy-button";
 import { SsoTestResultPanel } from "@/components/sso-test-result";
 import { cn } from "@/lib/utils";
@@ -97,6 +99,13 @@ type TestState =
   | { kind: "idle" }
   | { kind: "running" }
   | { kind: "done"; result: SsoTestResult };
+
+/** What to say about a request that failed. */
+function problem(e: unknown, fallback: string): string {
+  // fetch rejects with a TypeError when the server can't be reached at all.
+  if (e instanceof TypeError) return "Could not reach the server.";
+  return e instanceof Error ? e.message : fallback;
+}
 
 function currentOrigin(): string {
   return typeof window !== "undefined" ? window.location.origin : "";
@@ -221,7 +230,6 @@ export function SsoSetupWizard({
     return () => cancelTestRef.current();
   }, []);
 
-  const preset = SSO_PROVIDER_PRESETS[form.provider];
   const stepIndex = STEPS.findIndex((s) => s.id === step);
   const isFirst = stepIndex === 0;
   const isLast = stepIndex === STEPS.length - 1;
@@ -312,7 +320,7 @@ export function SsoSetupWizard({
       setDiscovery({
         kind: "error",
         issuer,
-        message: e instanceof Error ? e.message : "Discovery failed",
+        message: problem(e, "The issuer check failed."),
       });
     }
   }
@@ -356,7 +364,7 @@ export function SsoSetupWizard({
       setSsoOnlyPhrase("");
       onSaved(cfg);
     } catch (e) {
-      setSaveError(e instanceof Error ? e.message : "Failed to save");
+      setSaveError(problem(e, "Failed to save"));
     } finally {
       setSaving(false);
     }
@@ -385,7 +393,7 @@ export function SsoSetupWizard({
       setSaved(cfg);
       onSaved(cfg);
     } catch (e) {
-      setEnableError(e instanceof Error ? e.message : failure);
+      setEnableError(problem(e, failure));
     } finally {
       setEnabling(false);
     }
@@ -435,12 +443,12 @@ export function SsoSetupWizard({
       <DialogContent className="sm:max-w-2xl" data-testid="sso-wizard">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <KeyRound className="h-4 w-4 text-primary" />
+            <KeyRound className="size-4 shrink-0 text-primary" />
             {editing ? "Edit single sign-on" : "Set up single sign-on"}
           </DialogTitle>
           <DialogDescription>
             Connect an OpenID Connect identity provider so admins can sign in
-            with their organization account.
+            with their organisation account.
           </DialogDescription>
         </DialogHeader>
 
@@ -502,28 +510,23 @@ export function SsoSetupWizard({
           )}
         </div>
 
-        <DialogFooter className="sm:justify-between sm:items-center">
+        <DialogFooter className="flex-row justify-between sm:justify-between">
           <Button
-            variant="ghost"
-            size="sm"
+            variant="outline"
             onClick={back}
             disabled={isFirst || saving || enabling || test.kind === "running"}
           >
-            <ArrowLeft className="h-4 w-4 mr-1.5" />
+            <ArrowLeft />
             Back
           </Button>
-          <p className="text-xs text-muted-foreground text-center">
-            Step {stepIndex + 1} of {STEPS.length}
-            {preset && step !== "provider" ? ` · ${preset.label}` : ""}
-          </p>
           {isLast ? (
-            <Button size="sm" onClick={() => handleOpenChange(false)} disabled={saving || enabling}>
+            <Button onClick={() => handleOpenChange(false)} disabled={saving || enabling}>
               {saved ? "Done" : "Close"}
             </Button>
           ) : (
-            <Button size="sm" onClick={next} disabled={!canContinue[step]} data-testid="sso-wizard-next">
+            <Button onClick={next} disabled={!canContinue[step]} data-testid="sso-wizard-next">
               Continue
-              <ArrowRight className="h-4 w-4 ml-1.5" />
+              <ArrowRight />
             </Button>
           )}
         </DialogFooter>
@@ -549,8 +552,8 @@ function Stepper({
 }) {
   const activeIdx = steps.findIndex((s) => s.id === activeStep);
   return (
-    <nav aria-label="Setup progress" className="rounded-lg border bg-muted/30 p-2">
-      <ol className="flex items-center gap-1">
+    <nav aria-label="Setup progress">
+      <ol className="flex items-start">
         {steps.map((s, idx) => {
           const isActive = s.id === activeStep;
           const isDone = completed[s.id] && !isActive;
@@ -559,45 +562,52 @@ function Stepper({
           const reachable = idx <= activeIdx;
           const Icon = s.icon;
           return (
-            <li key={s.id} className="flex items-center gap-1 flex-1 min-w-0">
+            <li key={s.id} className="relative min-w-0 flex-1">
+              {idx > 0 && (
+                // The line from the step before, between the two circles.
+                <span
+                  aria-hidden
+                  className={cn(
+                    "absolute top-[1.125rem] right-1/2 left-[-50%] mx-5 h-px",
+                    idx <= activeIdx ? "bg-success/60" : "bg-border"
+                  )}
+                />
+              )}
               <button
                 type="button"
                 onClick={() => reachable && onSelect(s.id)}
                 disabled={!reachable}
                 aria-current={isActive ? "step" : undefined}
                 className={cn(
-                  "flex items-center gap-2 px-1.5 py-1 rounded-md min-w-0 flex-1 text-left transition-colors",
+                  "flex w-full flex-col items-center gap-1.5 rounded-lg px-1 py-1.5 text-center outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/40",
                   isActive
-                    ? "bg-primary/10 text-foreground"
+                    ? "text-foreground"
                     : reachable
-                    ? "hover:bg-muted text-muted-foreground"
-                    : "text-muted-foreground/60 cursor-default"
+                    ? "text-muted-foreground hover:text-foreground"
+                    : "cursor-default text-muted-foreground/60"
                 )}
               >
                 <span
                   className={cn(
-                    "h-6 w-6 shrink-0 rounded-full flex items-center justify-center border text-[11px] font-semibold",
+                    "flex size-6 shrink-0 items-center justify-center rounded-full border",
                     isActive
-                      ? "bg-primary text-primary-foreground border-primary"
+                      ? "border-primary bg-primary text-primary-foreground"
                       : isDone
-                      ? "border-success bg-success text-white"
-                      : "bg-background border-border"
+                      ? "border-success bg-success text-primary-foreground"
+                      : "border-border bg-background"
                   )}
                 >
-                  {isDone ? <Check className="h-3 w-3" /> : <Icon className="h-3 w-3" />}
+                  {isDone ? <Check className="size-3" /> : <Icon className="size-3" />}
                 </span>
-                <span className="hidden sm:block text-[11px] font-medium truncate">
+                <span
+                  className={cn(
+                    "sr-only text-xs leading-tight text-balance sm:not-sr-only",
+                    isActive ? "font-semibold" : "font-medium"
+                  )}
+                >
                   {s.title}
                 </span>
               </button>
-              {idx < steps.length - 1 && (
-                <span
-                  className={cn(
-                    "h-px w-3 shrink-0",
-                    idx < activeIdx ? "bg-success/60" : "bg-border"
-                  )}
-                />
-              )}
             </li>
           );
         })}
@@ -613,10 +623,8 @@ function Hint({ children }: { children: React.ReactNode }) {
 function Warning({ children }: { children: React.ReactNode }) {
   return (
     <Alert variant="warning">
-      <AlertTriangle className="h-4 w-4 text-warning" />
-      <AlertDescription className="text-xs">
-        {children}
-      </AlertDescription>
+      <AlertTriangle />
+      <AlertDescription>{children}</AlertDescription>
     </Alert>
   );
 }
@@ -624,10 +632,8 @@ function Warning({ children }: { children: React.ReactNode }) {
 function Problem({ children }: { children: React.ReactNode }) {
   return (
     <Alert variant="destructive">
-      <XCircle className="h-4 w-4 text-danger" />
-      <AlertDescription className="text-xs break-words">
-        {children}
-      </AlertDescription>
+      <XCircle />
+      <AlertDescription className="break-words">{children}</AlertDescription>
     </Alert>
   );
 }
@@ -643,14 +649,11 @@ function ProviderStep({
 }) {
   return (
     <div className="space-y-4">
-      <div>
-        <p className="text-sm font-semibold">Which identity provider do you use?</p>
-        <Hint>
-          Any provider that speaks OpenID Connect works. Presets fill in the
-          issuer and show provider-specific instructions.
-        </Hint>
-      </div>
-      <div className="grid sm:grid-cols-2 gap-2.5">
+      <div
+        role="group"
+        aria-label="Identity provider"
+        className="grid gap-2.5 sm:grid-cols-2"
+      >
         {SSO_PROVIDERS.map((p) => {
           const preset = SSO_PROVIDER_PRESETS[p];
           const selected = form.provider === p;
@@ -662,31 +665,28 @@ function ProviderStep({
               aria-pressed={selected}
               data-testid={`sso-provider-${p}`}
               className={cn(
-                "text-left rounded-lg border p-3 transition-colors",
+                "rounded-lg border p-3 text-left outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/40",
                 selected
                   ? "border-primary bg-primary/5 ring-1 ring-primary/40"
                   : "hover:bg-muted/60"
               )}
             >
-              <p className="text-sm font-semibold flex items-center justify-between gap-2">
+              <p className="flex items-center justify-between gap-2 text-sm font-semibold">
                 {preset.label}
-                {selected && <Check className="h-3.5 w-3.5 text-primary shrink-0" />}
+                {selected && <Check className="size-3.5 shrink-0 text-primary" />}
               </p>
-              <p className="text-xs text-muted-foreground mt-1">{preset.blurb}</p>
+              <p className="mt-1 text-xs text-muted-foreground">{preset.blurb}</p>
             </button>
           );
         })}
       </div>
-      <div className="space-y-1.5">
-        <Label htmlFor="sso-display-name" className="text-xs">
-          Login button label
-        </Label>
+      <div className="space-y-2">
+        <Label htmlFor="sso-display-name">Login button label</Label>
         <Input
           id="sso-display-name"
           value={form.displayName}
           onChange={(e) => onChange("displayName", e.target.value)}
           maxLength={40}
-          className="h-8 text-sm"
         />
         <Hint>
           Shown on the login page as &ldquo;Continue with{" "}
@@ -711,19 +711,10 @@ function RegisterStep({
   const preset = SSO_PROVIDER_PRESETS[form.provider];
   return (
     <div className="space-y-4">
-      <div>
-        <p className="text-sm font-semibold">Register Open Admin with {preset.label}</p>
-        <Hint>
-          Create a web application at the provider and give it the redirect URI
-          below. Keep that tab open — the next step needs its client ID and
-          secret.
-        </Hint>
-      </div>
-
       <ol className="space-y-2">
         {preset.steps.map((text, i) => (
           <li key={i} className="flex gap-3 text-sm">
-            <span className="h-5 w-5 shrink-0 rounded-full bg-primary/10 text-primary text-[11px] font-semibold flex items-center justify-center mt-0.5">
+            <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/10 text-[11px] font-semibold text-primary">
               {i + 1}
             </span>
             <span className="text-muted-foreground">{text}</span>
@@ -739,35 +730,34 @@ function RegisterStep({
           className="inline-flex items-center gap-1.5 text-xs font-medium text-primary underline underline-offset-2"
         >
           {preset.consoleLabel}
-          <ExternalLink className="h-3.5 w-3.5" />
+          <ExternalLink className="size-3.5" />
         </a>
       )}
 
-      <div className="space-y-1.5">
-        <Label htmlFor="sso-base-url" className="text-xs">
-          Open Admin base URL
-        </Label>
+      <div className="space-y-2">
+        <Label htmlFor="sso-base-url">Open Admin base URL</Label>
         <Input
           id="sso-base-url"
           value={form.baseUrl}
           onChange={(e) => onChange("baseUrl", e.target.value)}
           placeholder="https://admin.example.com"
-          className="h-8 text-sm font-mono"
+          className="font-mono"
+          spellCheck={false}
         />
         <Hint>
-          The address people use to reach Open Admin. Behind a reverse proxy, use the
-          public URL — the provider sends the browser back here.
+          The address people use to reach Open Admin. Behind a reverse proxy,
+          use the public address.
         </Hint>
       </div>
 
-      <div className="rounded-lg border bg-muted/40 p-3 space-y-1">
-        <p className="text-[11px] uppercase tracking-wide text-muted-foreground">
+      <div className="space-y-2">
+        <p className="text-[13px] leading-none font-medium text-foreground/90">
           Redirect URI to register
         </p>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2">
           <code
             className={cn(
-              "text-xs font-mono break-all flex-1",
+              "flex-1 font-mono text-xs break-all",
               !redirectUri && "text-muted-foreground"
             )}
             data-testid="sso-redirect-uri"
@@ -780,9 +770,9 @@ function RegisterStep({
 
       {insecure && (
         <Warning>
-          That base URL is plain http. Most providers only accept https redirect
-          URIs (localhost is the usual exception), and sessions over http are
-          exposed on the network.
+          That base URL is plain http. Most providers only accept https
+          redirect URIs (localhost is the usual exception), and sessions over
+          http are exposed on the network.
         </Warning>
       )}
 
@@ -810,18 +800,11 @@ function CredentialsStep({
 }) {
   const preset = SSO_PROVIDER_PRESETS[form.provider];
   const loading = discovery.kind === "loading";
+  const canCheck = !!form.issuer.trim() && !loading;
   return (
     <div className="space-y-4">
-      <div>
-        <p className="text-sm font-semibold">Paste the provider&apos;s details</p>
-        <Hint>
-          The issuer check fetches the provider&apos;s discovery document from the
-          server, so you know the endpoints are reachable before saving.
-        </Hint>
-      </div>
-
-      <div className="space-y-1.5">
-        <Label htmlFor="sso-issuer" className="text-xs">
+      <div className="space-y-2">
+        <Label htmlFor="sso-issuer">
           Issuer URL <span className="text-danger">*</span>
         </Label>
         <div className="flex gap-2">
@@ -829,25 +812,22 @@ function CredentialsStep({
             id="sso-issuer"
             value={form.issuer}
             onChange={(e) => onChange("issuer", e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && canCheck) onCheck();
+            }}
             placeholder={preset.issuerPlaceholder}
             disabled={!!preset.fixedIssuer}
-            className="h-8 text-sm font-mono"
+            className="font-mono"
             spellCheck={false}
           />
           <Button
             type="button"
-            variant="outline"
-            size="sm"
+            variant="secondary"
             onClick={onCheck}
-            disabled={!form.issuer.trim() || loading}
-            className="h-8 shrink-0"
+            disabled={!canCheck}
             data-testid="sso-check-issuer"
           >
-            {loading ? (
-              <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
-            ) : (
-              <ShieldCheck className="h-3.5 w-3.5 mr-1" />
-            )}
+            {loading ? <Loader2 className="animate-spin" /> : <ShieldCheck />}
             Check issuer
           </Button>
         </div>
@@ -862,25 +842,25 @@ function CredentialsStep({
         <Hint>Run the issuer check to continue.</Hint>
       )}
 
-      <div className="space-y-1.5">
-        <Label htmlFor="sso-client-id" className="text-xs">
+      <div className="space-y-2">
+        <Label htmlFor="sso-client-id">
           Client ID <span className="text-danger">*</span>
         </Label>
         <Input
           id="sso-client-id"
           value={form.clientId}
           onChange={(e) => onChange("clientId", e.target.value)}
-          className="h-8 text-sm font-mono"
+          className="font-mono"
           autoComplete="off"
           spellCheck={false}
         />
       </div>
 
-      <div className="space-y-1.5">
-        <Label htmlFor="sso-client-secret" className="text-xs">
+      <div className="space-y-2">
+        <Label htmlFor="sso-client-secret">
           Client secret{" "}
           {existing?.hasClientSecret ? (
-            <span className="text-muted-foreground">(stored)</span>
+            <span className="font-normal text-muted-foreground">(stored)</span>
           ) : (
             <span className="text-danger">*</span>
           )}
@@ -893,13 +873,10 @@ function CredentialsStep({
           placeholder={
             existing?.hasClientSecret ? "Leave blank to keep the current secret" : ""
           }
-          className="h-8 text-sm font-mono"
+          className="font-mono"
           autoComplete="new-password"
         />
-        <Hint>
-          Stored on the server in the SSO config file (permissions 0600) and never
-          shown again.
-        </Hint>
+        <Hint>Kept on the server and never shown again.</Hint>
       </div>
     </div>
   );
@@ -913,61 +890,45 @@ function DiscoveryPanel({
   stale: boolean;
 }) {
   return (
-    <div
-      className={cn(
-        "rounded-lg border p-3 text-xs space-y-2",
-        stale
-          ? "border-warning/30 bg-warning/8"
-          : "border-success/25 bg-success/8"
-      )}
-      data-testid="sso-discovery"
-    >
-      <p
-        className={cn(
-          "font-semibold flex items-center gap-1.5",
-          stale
-            ? "text-warning-fg"
-            : "text-success-fg"
-        )}
-      >
-        {stale ? (
-          <AlertTriangle className="h-3.5 w-3.5" />
-        ) : (
-          <CheckCircle2 className="h-3.5 w-3.5" />
-        )}
+    <Alert variant={stale ? "warning" : "success"} data-testid="sso-discovery">
+      {stale ? <AlertTriangle /> : <CheckCircle2 />}
+      <AlertTitle>
         {stale
-          ? "Issuer changed since the last check — run it again"
-          : "Discovery document loaded"}
-      </p>
-      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-muted-foreground">
-        <dt>Issuer</dt>
-        <dd className="font-mono break-all text-foreground/80">{result.issuer}</dd>
-        <dt>Authorize</dt>
-        <dd className="font-mono break-all text-foreground/80">{result.authorizationEndpoint}</dd>
-        <dt>Token</dt>
-        <dd className="font-mono break-all text-foreground/80">{result.tokenEndpoint}</dd>
-        <dt>Keys</dt>
-        <dd className="font-mono break-all text-foreground/80">{result.jwksUri}</dd>
-        <dt>PKCE</dt>
-        <dd className="text-foreground/80">
-          {result.pkceAdvertised === null
-            ? "not advertised"
-            : result.pkceAdvertised
-            ? "S256 supported"
-            : "S256 not listed"}
-        </dd>
-      </dl>
-      {result.warnings.length > 0 && (
-        <ul className="space-y-1 pt-1">
-          {result.warnings.map((w, i) => (
-            <li key={i} className="flex gap-1.5 text-warning-fg">
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-              <span>{w}</span>
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
+          ? "The issuer has changed since this check. Run it again."
+          : "The provider answered at this issuer"}
+      </AlertTitle>
+      <AlertDescription className="space-y-2">
+        {result.warnings.length > 0 && (
+          <ul className="space-y-1 text-warning-fg">
+            {result.warnings.map((w, i) => (
+              <li key={i}>{w}</li>
+            ))}
+          </ul>
+        )}
+        <MoreInfo label="What it reported">
+          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+            <dt>Issuer</dt>
+            <dd className="font-mono break-all text-foreground/80">{result.issuer}</dd>
+            <dt>Authorisation</dt>
+            <dd className="font-mono break-all text-foreground/80">
+              {result.authorizationEndpoint}
+            </dd>
+            <dt>Token</dt>
+            <dd className="font-mono break-all text-foreground/80">{result.tokenEndpoint}</dd>
+            <dt>Keys</dt>
+            <dd className="font-mono break-all text-foreground/80">{result.jwksUri}</dd>
+            <dt>PKCE</dt>
+            <dd className="text-foreground/80">
+              {result.pkceAdvertised === null
+                ? "Not advertised"
+                : result.pkceAdvertised
+                ? "S256 supported"
+                : "S256 not listed"}
+            </dd>
+          </dl>
+        </MoreInfo>
+      </AlertDescription>
+    </Alert>
   );
 }
 
@@ -985,45 +946,37 @@ function AccessStep({
   const isGoogle = form.provider === "google" || issuerFamily(form.issuer.trim()) === "google";
   return (
     <div className="space-y-4">
-      <div>
-        <p className="text-sm font-semibold">Who can sign in?</p>
-        <Hint>
-          The provider proves who someone is; this list decides whether they get
-          into Open Admin. Every account that gets in has full admin access.
-        </Hint>
-      </div>
+      <p className="text-sm">
+        Everyone who can sign in here has full admin access.
+      </p>
 
-      <div className="space-y-1.5">
-        <Label htmlFor="sso-domains" className="text-xs">
-          Allowed email domains
-        </Label>
+      <div className="space-y-2">
+        <Label htmlFor="sso-domains">Allowed email domains</Label>
         <Textarea
           id="sso-domains"
           rows={2}
           value={form.allowedDomains}
           onChange={(e) => onChange("allowedDomains", e.target.value)}
           placeholder="example.com, example.org"
-          className="text-sm font-mono min-h-0"
+          className="min-h-0 font-mono"
           spellCheck={false}
         />
         <Hint>
-          Anyone whose verified sign-in email ends with one of these domains.
-          Separate entries with commas or new lines.
+          Anyone whose verified email is at one of these domains. Separate
+          entries with commas or new lines.
           {domains.length > 0 && ` ${domains.length} domain${domains.length === 1 ? "" : "s"} listed.`}
         </Hint>
       </div>
 
-      <div className="space-y-1.5">
-        <Label htmlFor="sso-emails" className="text-xs">
-          Allowed email addresses
-        </Label>
+      <div className="space-y-2">
+        <Label htmlFor="sso-emails">Allowed email addresses</Label>
         <Textarea
           id="sso-emails"
           rows={2}
           value={form.allowedEmails}
           onChange={(e) => onChange("allowedEmails", e.target.value)}
           placeholder="alice@example.com"
-          className="text-sm font-mono min-h-0"
+          className="min-h-0 font-mono"
           spellCheck={false}
         />
         <Hint>
@@ -1038,18 +991,17 @@ function AccessStep({
           required for this provider.
         </Hint>
       ) : (
-        <label className="flex items-start gap-2.5 text-sm cursor-pointer">
-          <input
-            type="checkbox"
-            className="mt-0.5 h-4 w-4 accent-primary"
+        <label className="flex cursor-pointer items-start gap-2.5 text-sm">
+          <Checkbox
+            className="mt-0.5"
             checked={form.allowAnyIdpUser}
             onChange={(e) => onChange("allowAnyIdpUser", e.target.checked)}
           />
           <span>
             Allow any account this provider authenticates
             <span className="block text-xs text-muted-foreground">
-              Only safe when the provider itself restricts who is assigned to the
-              application. The lists above still apply in addition.
+              Only safe when the provider itself limits who is assigned to the
+              application.
             </span>
           </span>
         </label>
@@ -1061,10 +1013,9 @@ function AccessStep({
 
       <Separator />
 
-      <label className="flex items-start gap-2.5 text-sm cursor-pointer">
-        <input
-          type="checkbox"
-          className="mt-0.5 h-4 w-4 accent-primary"
+      <label className="flex cursor-pointer items-start gap-2.5 text-sm">
+        <Checkbox
+          className="mt-0.5"
           checked={form.passwordLoginEnabled}
           onChange={(e) => onChange("passwordLoginEnabled", e.target.checked)}
           data-testid="sso-password-fallback"
@@ -1072,7 +1023,7 @@ function AccessStep({
         <span>
           Keep password sign-in as a fallback
           <span className="block text-xs text-muted-foreground">
-            Recommended. The APP_PASSWORD form stays on the login page next to the
+            Recommended. The password form stays on the login page beside the
             single sign-on button.
           </span>
         </span>
@@ -1080,10 +1031,10 @@ function AccessStep({
 
       {!form.passwordLoginEnabled && (
         <Warning>
-          Password sign-in will be turned off for everyone as soon as single
-          sign-on is enabled. The wizard will require a passing test sign-in
-          before enabling, and you can recover a locked-out server by setting{" "}
-          <code className="font-mono">APP_SSO_DISABLED=true</code>.
+          Password sign-in is turned off for everyone as soon as single sign-on
+          is enabled. A test sign-in must pass first. If you are locked out,
+          set <code className="font-mono">APP_SSO_DISABLED=true</code> on the
+          server.
         </Warning>
       )}
     </div>
@@ -1141,30 +1092,34 @@ function FinishStep({
   clientChanged: boolean;
 }) {
   const preset = SSO_PROVIDER_PRESETS[form.provider];
-  const rows: Array<[string, string]> = [
-    ["Provider", preset.label],
-    ["Button label", form.displayName.trim()],
-    ["Issuer", form.issuer.trim()],
-    ["Client ID", form.clientId.trim()],
+  // Label, value, and whether the value is something typed in (shown in the
+  // code font) or a plain word.
+  const rows: Array<[string, string, boolean]> = [
+    ["Provider", preset.label, false],
+    ["Login button", `Continue with ${form.displayName.trim()}`, false],
+    ["Issuer", form.issuer.trim(), true],
+    ["Client ID", form.clientId.trim(), true],
     [
       "Client secret",
       form.clientSecret.trim()
         ? "•••••••• (new)"
         : existing?.hasClientSecret && !clientChanged
         ? "•••••••• (unchanged)"
-        : "missing: the issuer or client ID changed",
+        : "Missing: the issuer or client ID changed",
+      false,
     ],
-    ["Redirect URI", redirectUri ?? "invalid"],
-    ["Allowed domains", domains.length ? domains.join(", ") : "none"],
-    ["Allowed addresses", emails.length ? emails.join(", ") : "none"],
-    ["Any provider account", form.allowAnyIdpUser ? "yes" : "no"],
+    ["Redirect URI", redirectUri ?? "Invalid", !!redirectUri],
+    ["Allowed domains", domains.length ? domains.join(", ") : "None", domains.length > 0],
+    ["Allowed addresses", emails.length ? emails.join(", ") : "None", emails.length > 0],
+    ["Any provider account", form.allowAnyIdpUser ? "Allowed" : "Not allowed", false],
     [
-      "Password fallback",
+      "Password sign-in",
       deferFallbackOff
-        ? "on until a test passes, then off"
+        ? "On until a test passes, then off"
         : form.passwordLoginEnabled
-        ? "on"
-        : "off",
+        ? "On"
+        : "Off (single sign-on only)",
+      false,
     ],
   ];
   const enableBlocked = needsTestBeforeEnable && !testPassed;
@@ -1178,17 +1133,22 @@ function FinishStep({
     fallbackFlipPending && !deferFallbackOff && existing?.enabled && !existing.passwordLoginEnabled;
   const phraseOk = ssoOnlyPhrase.trim() === SSO_ONLY_CONFIRM_PHRASE;
   const phraseInput = (
-    <div className="space-y-1">
-      <Label htmlFor="sso-only-phrase" className="text-xs">
-        Type <code className="bg-muted px-1 py-0.5 rounded font-mono">{SSO_ONLY_CONFIRM_PHRASE}</code>{" "}
-        to turn password sign-in off
+    <div className="space-y-2">
+      <Label htmlFor="sso-only-phrase">
+        <span>
+          Type{" "}
+          <code className="rounded bg-muted px-1 py-0.5 font-mono">
+            {SSO_ONLY_CONFIRM_PHRASE}
+          </code>{" "}
+          to turn password sign-in off
+        </span>
       </Label>
       <Input
         id="sso-only-phrase"
         value={ssoOnlyPhrase}
         onChange={(e) => onSsoOnlyPhrase(e.target.value)}
         placeholder={SSO_ONLY_CONFIRM_PHRASE}
-        className="font-mono text-sm max-w-56"
+        className="max-w-56 font-mono"
         autoComplete="off"
         spellCheck={false}
       />
@@ -1197,44 +1157,37 @@ function FinishStep({
 
   return (
     <div className="space-y-4">
-      <div>
-        <p className="text-sm font-semibold">Review, test, enable</p>
-        <Hint>
-          Saving stores the configuration{existing?.enabled ? "" : " without turning it on"}.
-          The test signs in through the provider for real and reports what
-          came back, without creating a session.
-        </Hint>
-      </div>
-
-      <dl className="rounded-lg border divide-y text-xs">
-        {rows.map(([k, v]) => (
-          <div key={k} className="grid grid-cols-[130px_1fr] gap-3 px-3 py-1.5">
-            <dt className="text-muted-foreground">{k}</dt>
-            <dd className="font-mono break-all">{v}</dd>
+      <dl className="divide-y rounded-lg border text-sm">
+        {rows.map(([label, value, mono]) => (
+          <div
+            key={label}
+            className="grid gap-x-4 gap-y-0.5 px-3 py-1.5 sm:grid-cols-[9.5rem_1fr]"
+          >
+            <dt className="text-xs text-muted-foreground sm:pt-0.5">{label}</dt>
+            <dd className={cn("min-w-0 break-words", mono && "font-mono text-xs sm:pt-0.5")}>
+              {value}
+            </dd>
           </div>
         ))}
       </dl>
 
+      <Hint>
+        {existing?.enabled
+          ? "Single sign-on is live: saving applies these settings at once."
+          : "Saving keeps single sign-on off until you enable it below."}
+      </Hint>
       {saveError && <Problem>{saveError}</Problem>}
       <div className="flex flex-wrap items-center gap-3">
-        <Button size="sm" onClick={onSave} disabled={saving || !redirectUri} data-testid="sso-save">
-          {saving ? (
-            <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-          ) : (
-            <Check className="h-3.5 w-3.5 mr-1.5" />
-          )}
-          {saving
-            ? "Saving…"
-            : saved
-            ? "Save again"
-            : existing
-            ? "Save changes"
-            : "Save configuration"}
+        <Button onClick={onSave} disabled={saving || !redirectUri} data-testid="sso-save">
+          {saving ? <Loader2 className="animate-spin" /> : <Check />}
+          {saved ? "Save again" : existing ? "Save changes" : "Save configuration"}
         </Button>
         {saved && !unsavedChanges && (
-          <span className="text-xs text-success-fg inline-flex items-center gap-1">
-            <CheckCircle2 className="h-3.5 w-3.5" />
-            Saved{saved.enabled ? " — single sign-on is live" : " — not enabled yet"}
+          <span className="inline-flex items-center gap-1 text-xs text-success-fg">
+            <CheckCircle2 className="size-3.5" />
+            {saved.enabled
+              ? "Saved. Single sign-on is live."
+              : "Saved. Not enabled yet."}
           </span>
         )}
         {unsavedChanges && (
@@ -1247,24 +1200,18 @@ function FinishStep({
       <Separator />
 
       <div className="space-y-2">
-        <p className="text-sm font-semibold">Test sign-in</p>
         <Hint>
-          Opens a pop-up that signs in with {form.displayName.trim() || preset.label}{" "}
-          and shows the email, name and access decision that came back.
+          The test opens a pop-up, signs in with{" "}
+          {form.displayName.trim() || preset.label} and shows who came back.
           {!saved && " Save first."}
         </Hint>
         <Button
           variant="outline"
-          size="sm"
           onClick={onTest}
           disabled={!saved || unsavedChanges || test.kind === "running"}
           data-testid="sso-test"
         >
-          {test.kind === "running" ? (
-            <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-          ) : (
-            <KeyRound className="h-3.5 w-3.5 mr-1.5" />
-          )}
+          {test.kind === "running" ? <Loader2 className="animate-spin" /> : <KeyRound />}
           {test.kind === "running" ? "Waiting for the pop-up…" : "Test sign-in"}
         </Button>
         {test.kind === "done" && !unsavedChanges && <SsoTestResultPanel result={test.result} />}
@@ -1273,7 +1220,6 @@ function FinishStep({
       <Separator />
 
       <div className="space-y-2">
-        <p className="text-sm font-semibold">Enable</p>
         {fallbackFlipPending ? (
           <>
             <Hint>
@@ -1281,44 +1227,46 @@ function FinishStep({
                 ? "Because the provider or who can sign in changed, password sign-in was turned back on so nobody is locked out by untested settings. "
                 : ""}
               {testPassed
-                ? "The test passed with the saved configuration — password sign-in can now be turned off."
-                : "Single sign-on is live with the password form still on. Run the test sign-in above; once it passes, password sign-in can be turned off."}
+                ? "The test passed with the saved configuration, so password sign-in can now be turned off."
+                : "Single sign-on is live with the password form still on. Once the test sign-in passes, password sign-in can be turned off."}
             </Hint>
             {testPassed && !unsavedChanges && phraseInput}
             {enableError && <Problem>{enableError}</Problem>}
             <Button
-              size="sm"
               onClick={onTurnOffFallback}
               disabled={enabling || !testPassed || unsavedChanges || !phraseOk}
               data-testid="sso-fallback-off"
             >
-              {enabling ? (
-                <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-              ) : (
-                <ShieldCheck className="h-3.5 w-3.5 mr-1.5" />
-              )}
+              {enabling ? <Loader2 className="animate-spin" /> : <ShieldCheck />}
               Turn off password sign-in
             </Button>
           </>
         ) : saved?.enabled ? (
-          <div className="rounded-lg border border-success/25 bg-success/8 p-3 text-xs text-success-fg">
-            Single sign-on is enabled. The login page now offers &ldquo;Continue
-            with {saved.displayName}&rdquo;
-            {saved.passwordLoginEnabled
-              ? " alongside the password form."
-              : " and password sign-in is turned off."}
-          </div>
+          <Alert variant="success">
+            <CheckCircle2 />
+            <AlertDescription>
+              Single sign-on is enabled. The login page now offers
+              &ldquo;Continue with {saved.displayName}&rdquo;
+              {saved.passwordLoginEnabled
+                ? " alongside the password form."
+                : " and password sign-in is turned off."}
+            </AlertDescription>
+          </Alert>
         ) : (
           <>
-            <Hint>
-              {enableBlocked
-                ? "Password sign-in is being turned off, so a passing test sign-in is required before enabling."
-                : "Enable now, or run the test first (recommended)."}
-            </Hint>
+            {enableBlocked ? (
+              <Hint>
+                Password sign-in is being turned off, so a test sign-in must
+                pass before enabling.
+              </Hint>
+            ) : (
+              !testPassed && (
+                <Hint>Enable now, or run the test first (recommended).</Hint>
+              )
+            )}
             {saved && !saved.passwordLoginEnabled && !enableBlocked && !unsavedChanges && phraseInput}
             {enableError && <Problem>{enableError}</Problem>}
             <Button
-              size="sm"
               onClick={onEnable}
               disabled={
                 !saved ||
@@ -1329,11 +1277,7 @@ function FinishStep({
               }
               data-testid="sso-enable"
             >
-              {enabling ? (
-                <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-              ) : (
-                <ShieldCheck className="h-3.5 w-3.5 mr-1.5" />
-              )}
+              {enabling ? <Loader2 className="animate-spin" /> : <ShieldCheck />}
               Enable single sign-on
             </Button>
           </>

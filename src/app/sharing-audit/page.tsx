@@ -3,6 +3,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Card,
+  CardAction,
   CardContent,
   CardDescription,
   CardHeader,
@@ -13,7 +14,11 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
-import { PageHeader } from "@/components/page-header";
+import { Checkbox } from "@/components/ui/checkbox";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { EmptyState } from "@/components/empty-state";
+import { MoreInfo } from "@/components/more-info";
+import { FeedbackAlert } from "@/components/feedback-alert";
 import {
   Search,
   Loader2,
@@ -23,13 +28,13 @@ import {
   Mail,
   AlertTriangle,
   Download,
-  StopCircle,
   PlayCircle,
   ShieldOff,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  X,
 } from "lucide-react";
+import { cn } from "@/lib/utils";
 import { tfetch, useCurrentTenant, tenantPinProblem } from "@/lib/tenant-client";
 import { googleLink } from "@/lib/google-links";
 import { SharedDrivesAudit } from "./shared-drives";
@@ -144,9 +149,9 @@ interface RevokeTarget {
 type CategoryKey = "anyone" | "domain" | "users";
 
 const CATEGORY_LABELS: Record<CategoryKey, string> = {
-  anyone: "Anyone-with-link / public",
+  anyone: "Link and public sharing",
   domain: "External domains",
-  users: "External users & groups",
+  users: "External users and groups",
 };
 
 /** Map UI checkbox state to the API category list (users covers user+group). */
@@ -171,35 +176,65 @@ function fileMatchesFilter(
 /** Per-batch cap on the server — mirrored here so we can chunk client-side. */
 const REVOKE_BATCH_SIZE = 200;
 
-const ROLE_BADGE: Record<string, string> = {
-  owner: "border-primary/20 bg-primary/10 text-primary",
-  organizer: "border-primary/20 bg-primary/10 text-primary",
-  fileOrganizer: "border-primary/20 bg-primary/10 text-primary",
-  writer: "border-warning/30 bg-warning/10 text-warning-fg",
-  commenter: "border-info/25 bg-info/10 text-info-fg",
-  reader: "border-border bg-muted text-muted-foreground",
-};
-
 function permissionIcon(type: ExternalPermission["type"]) {
   switch (type) {
     case "anyone":
     case "domain":
-      return <Globe2 className="h-3.5 w-3.5" />;
+      return <Globe2 />;
     case "group":
-      return <Users className="h-3.5 w-3.5" />;
+      return <Users />;
     default:
-      return <Mail className="h-3.5 w-3.5" />;
+      return <Mail />;
   }
 }
 
+/** What the icon on a permission stands for, as its tooltip. */
+const PERMISSION_KIND: Record<ExternalPermission["type"], string> = {
+  anyone: "Anyone",
+  domain: "A whole domain",
+  group: "A group",
+  user: "One person",
+};
+
+/** The same words as the shared drives section below uses. */
 function permissionLabel(p: ExternalPermission): string {
   if (p.type === "anyone") {
     return p.allowFileDiscovery
       ? "Anyone (public, indexable)"
       : "Anyone with the link";
   }
-  if (p.type === "domain") return `Domain: ${p.target}`;
-  return `${p.type}: ${p.target}`;
+  if (p.type === "domain") return `Everyone at ${p.target}`;
+  return p.target;
+}
+
+/** What kind of file this is, in a word, from Drive's MIME type. */
+function fileKind(mimeType: string): string {
+  switch (mimeType) {
+    case "application/vnd.google-apps.folder":
+      return "Folder";
+    case "application/vnd.google-apps.document":
+      return "Doc";
+    case "application/vnd.google-apps.spreadsheet":
+      return "Sheet";
+    case "application/vnd.google-apps.presentation":
+      return "Slides";
+    case "application/vnd.google-apps.form":
+      return "Form";
+    case "application/pdf":
+      return "PDF";
+  }
+  if (mimeType.startsWith("image/")) return "Image";
+  if (mimeType.startsWith("video/")) return "Video";
+  return "File";
+}
+
+function plural(n: number, one: string, many = `${one}s`): string {
+  return `${n.toLocaleString()} ${n === 1 ? one : many}`;
+}
+
+/** Tooltip for the button that revokes on every file with a ticked kind of sharing. */
+function revokeMatchingHint(user: string): string {
+  return `Removes the ticked kinds of sharing from every file of ${user} that has them. A file that is also shared in another way stays on the list.`;
 }
 
 /**
@@ -456,6 +491,9 @@ export default function SharingAudit() {
   // Revoke-flow state
   const [revokeTarget, setRevokeTarget] = useState<RevokeTarget | null>(null);
   const [revokeBusy, setRevokeBusy] = useState(false);
+  // A revoke that failed before anything was changed is shown in the dialog
+  // that started it, so it can be tried again from there.
+  const [dialogError, setDialogError] = useState<string | null>(null);
   const [revokeNotice, setRevokeNotice] = useState<{
     tone: "success" | "error";
     message: string;
@@ -642,7 +680,7 @@ export default function SharingAudit() {
       }
     } catch {
       // An abort is the operator cancelling (or leaving) — not a failure.
-      if (!ac.signal.aborted) setError("Failed to connect to the API");
+      if (!ac.signal.aborted) setError("Could not reach the server.");
     } finally {
       setSingleLoading(false);
     }
@@ -702,7 +740,7 @@ export default function SharingAudit() {
       }
     } catch {
       // An abort is the operator cancelling (or leaving) — not a failure.
-      if (!ac.signal.aborted) setError("Failed to connect to the API");
+      if (!ac.signal.aborted) setError("Could not reach the server.");
     } finally {
       setSingleLoading(false);
     }
@@ -744,7 +782,7 @@ export default function SharingAudit() {
         const res = await tfetch(url, { signal: ac.signal }, pinnedTenantId);
         const data = await res.json();
         if (!data.success) {
-          setError(data.error || "Failed to enumerate tenant users");
+          setError(data.error || "The list of users could not be read.");
           setTenantLoading(false);
           return;
         }
@@ -832,7 +870,7 @@ export default function SharingAudit() {
               idx === i
                 ? cancelRef.current
                   ? { ...p, status: "skipped" }
-                  : { ...p, status: "error", error: "Request failed" }
+                  : { ...p, status: "error", error: "Could not reach the server." }
                 : p
             )
           );
@@ -869,7 +907,7 @@ export default function SharingAudit() {
       // silently froze. Aborts (cancel / tenant switch / unmount) are not
       // failures.
       if (!ac.signal.aborted) {
-        setError("Failed to enumerate tenant users — network error");
+        setError("Could not reach the server.");
       }
     } finally {
       setTenantLoading(false);
@@ -947,12 +985,14 @@ export default function SharingAudit() {
 
   function startRevoke(target: RevokeTarget) {
     setRevokeNotice(null);
+    setDialogError(null);
     setRevokeTarget(target);
   }
 
   async function confirmRevoke() {
     if (!revokeTarget) return;
     setRevokeBusy(true);
+    setDialogError(null);
     // Pin the tenant for the whole batched revoke so a switch between chunks
     // can't send later deletes to a different tenant.
     const pinnedTenantId = tenantId;
@@ -988,15 +1028,25 @@ export default function SharingAudit() {
           );
           const data = await res.json();
           if (!data.success) {
-            abortedAt = { index: i, reason: data.error || "Revoke failed" };
+            abortedAt = {
+              index: i,
+              reason: data.error || "The sharing could not be removed.",
+            };
             break;
           }
           const batch: RevokeBatchResult = data.data;
           mergedResults.push(...batch.results);
         } catch {
-          abortedAt = { index: i, reason: "Network error" };
+          abortedAt = { index: i, reason: "Could not reach the server." };
           break;
         }
+      }
+
+      // Stopped before anything was changed: the dialog stays open and says
+      // why, and its button tries the same thing again.
+      if (abortedAt && mergedResults.length === 0) {
+        setDialogError(abortedAt.reason);
+        return;
       }
 
       const totalRemoved = mergedResults.reduce(
@@ -1095,19 +1145,17 @@ export default function SharingAudit() {
       );
       const adminSummary =
         totalRemovedAsAdmin > 0
-          ? ` ${totalRemovedAsAdmin} of those required domain-admin escalation (Shared Drive inherited permissions).`
+          ? ` ${totalRemovedAsAdmin} of those had to be removed as the admin, because they were inherited from a shared drive.`
           : "";
       const errorSummary =
         filesWithErrors.length > 0
-          ? ` ${filesWithErrors.length} file${
-              filesWithErrors.length === 1 ? "" : "s"
-            } had per-file errors — see Drive directly to investigate.`
+          ? ` ${plural(filesWithErrors.length, "file")} could not be changed in full: check ${
+              filesWithErrors.length === 1 ? "it" : "them"
+            } in Drive.`
           : "";
       const alreadyCleanSummary =
         filesAlreadyClean.length > 0
-          ? ` ${filesAlreadyClean.length} file${
-              filesAlreadyClean.length === 1 ? "" : "s"
-            } had nothing to remove — perms were likely already cleaned between the audit and this run, or fell outside your selected categories. Files with no remaining external permissions were dropped from the list.`
+          ? ` ${plural(filesAlreadyClean.length, "file")} had nothing to remove: the sharing was probably removed since the scan, or is of a kind you did not tick. Files with no external sharing left were taken off the list.`
           : "";
 
       // If we removed nothing and only had no-ops (no errors), the operator
@@ -1117,9 +1165,11 @@ export default function SharingAudit() {
         totalRemoved === 0 &&
         filesAlreadyClean.length > 0 &&
         filesWithErrors.length === 0
-          ? `No external permissions needed removal on the ${filesAlreadyClean.length} selected file${
-              filesAlreadyClean.length === 1 ? "" : "s"
-            }. Files with no remaining external permissions were dropped from the list — re-run the audit to refresh.`
+          ? `Nothing needed removing on the ${
+              filesAlreadyClean.length === 1
+                ? "selected file"
+                : `${filesAlreadyClean.length.toLocaleString()} selected files`
+            }. Files with no external sharing left were taken off the list. Scan again to refresh it.`
           : `Removed ${totalRemoved} external permission${
               totalRemoved === 1 ? "" : "s"
             } across ${filesCleaned.length} file${
@@ -1131,23 +1181,19 @@ export default function SharingAudit() {
         // is always last), so mergedResults.length matches the number of files
         // sent to the server before the failure.
         const filesProcessed = mergedResults.length;
-        const earlierResults =
-          filesProcessed === 0
-            ? "no earlier batches succeeded"
-            : `earlier batches removed ${totalRemoved} permission${
-                totalRemoved === 1 ? "" : "s"
-              } across ${filesCleaned.length} of ${filesProcessed} file${
-                filesProcessed === 1 ? "" : "s"
-              }${
-                filesWithErrors.length > 0
-                  ? ` (${filesWithErrors.length} with per-file errors)`
-                  : ""
-              }`;
+        const earlierResults = `Before that, ${totalRemoved} permission${
+          totalRemoved === 1 ? " was" : "s were"
+        } removed across ${filesCleaned.length} of ${plural(filesProcessed, "file")}${
+          filesWithErrors.length > 0
+            ? ` (${filesWithErrors.length} could not be changed in full)`
+            : ""
+        }`;
         setRevokeNotice({
           tone: "error",
-          message: `Batch ${abortedAt.index + 1} of ${fileChunks.length} failed: ${
-            abortedAt.reason
-          }. ${earlierResults}. Re-run to retry the remainder.`,
+          message: `The revoke stopped part-way: ${abortedAt.reason.replace(
+            /\.$/,
+            ""
+          )}. ${earlierResults}. Revoke again to finish the rest.`,
         });
       } else {
         setRevokeNotice({
@@ -1159,7 +1205,7 @@ export default function SharingAudit() {
     } catch {
       setRevokeNotice({
         tone: "error",
-        message: "Unexpected error while revoking. Some changes may have been applied.",
+        message: "Something went wrong while revoking. Some of the changes may have been made: scan again to see.",
       });
     } finally {
       setRevokeBusy(false);
@@ -1223,7 +1269,7 @@ export default function SharingAudit() {
 
     return [
       {
-        label: "File owner (will be impersonated)",
+        label: "File owner (the change is made as them)",
         after: revokeTarget.user,
       },
       {
@@ -1236,7 +1282,7 @@ export default function SharingAudit() {
               })`,
       },
       {
-        label: "Categories to remove",
+        label: "Kinds of sharing to remove",
         after: categoryLabels.join(", "),
       },
       {
@@ -1246,7 +1292,7 @@ export default function SharingAudit() {
       },
       {
         label: "Internal collaborators",
-        after: "Untouched — only external sharing is removed",
+        after: "Untouched: only external sharing is removed",
       },
     ];
   }, [revokeTarget]);
@@ -1256,88 +1302,101 @@ export default function SharingAudit() {
   return (
     <>
       <PageHeader
-        title="External Sharing Audit"
-        description="Find Drive files shared outside your tenant — link-shared, shared with external domains, or shared with external email addresses. Per-user or tenant-wide."
+        title="Sharing Audit"
+        description="Find Drive files shared outside the organisation, and remove the sharing that should not be there."
       />
 
-      {error && (
-        <Alert variant="destructive" className="mb-6">
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
-      )}
+      <PageBody>
+        <FeedbackAlert message={error ? { type: "error", text: error } : null} />
+        <FeedbackAlert
+          message={
+            revokeNotice
+              ? {
+                  type: revokeNotice.tone === "success" ? "success" : "warning",
+                  text: revokeNotice.message,
+                }
+              : null
+          }
+        />
+        <FeedbackAlert
+          message={
+            tenantNote && !tenantLoading && perUser.length === 0
+              ? { type: "info", text: tenantNote }
+              : null
+          }
+        />
 
-      {revokeNotice && (
-        <Alert
-          variant={revokeNotice.tone === "success" ? "success" : "warning"}
-          className="mb-6"
-        >
-          {revokeNotice.tone === "success" ? <CheckCircle2 /> : <AlertTriangle />}
-          <AlertDescription>{revokeNotice.message}</AlertDescription>
-        </Alert>
-      )}
-
-      <div className="max-w-5xl space-y-6">
         {/* Single-user card */}
         <Card>
           <CardHeader>
             <CardTitle>Audit one user</CardTitle>
             <CardDescription>
-              Walks every owned Drive file (1,000 per request, auto-continued
-              up to 20,000 in a single run) and flags any permission outside
-              the tenant&apos;s verified domains. Read-only.
+              Checks every Drive file this user owns for sharing outside the
+              organisation. Read-only. A scan stops after 20,000 files and can
+              be continued from there.
             </CardDescription>
           </CardHeader>
-          <CardContent>
-            <div className="space-y-2">
-              <Label htmlFor="user">User Email</Label>
-              <div className="flex gap-2">
-                <Input
-                  id="user"
-                  placeholder="user@yourdomain.com"
-                  value={user}
-                  onChange={(e) => setUser(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && !singleLoading && runSingle()}
-                  disabled={tenantLoading || singleLoading}
-                />
-                {!singleLoading ? (
-                  <Button
-                    onClick={runSingle}
-                    disabled={!user.trim() || tenantLoading}
-                  >
-                    <Search className="h-4 w-4" />
-                  </Button>
-                ) : (
-                  <Button variant="outline" onClick={cancelSingle}>
-                    <StopCircle className="h-4 w-4" />
-                  </Button>
-                )}
-              </div>
-              {singleLoading && singleResult && (
-                <p className="text-xs text-muted-foreground">
-                  Scanning… {singleResult.scannedFiles.toLocaleString()} file
-                  {singleResult.scannedFiles === 1 ? "" : "s"} walked,{" "}
-                  {singleResult.files.length.toLocaleString()} flagged so far.
-                </p>
+          <CardContent className="space-y-2">
+            <Label htmlFor="user">User email</Label>
+            <div className="flex gap-2">
+              <Input
+                id="user"
+                placeholder="user@yourdomain.com"
+                value={user}
+                onChange={(e) => setUser(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && !singleLoading && runSingle()}
+                disabled={tenantLoading || singleLoading}
+              />
+              {!singleLoading ? (
+                <Button
+                  onClick={runSingle}
+                  disabled={!user.trim() || tenantLoading}
+                >
+                  <Search />
+                  Scan
+                </Button>
+              ) : (
+                <Button variant="outline" onClick={cancelSingle}>
+                  <X />
+                  Cancel
+                </Button>
               )}
             </div>
+            {singleLoading && singleResult && (
+              <p className="text-xs text-muted-foreground">
+                Scanning… {plural(singleResult.scannedFiles, "file")} checked,{" "}
+                {singleResult.files.length.toLocaleString()} flagged so far.
+              </p>
+            )}
           </CardContent>
         </Card>
 
         {/* Tenant-wide card */}
         <Card>
           <CardHeader>
-            <CardTitle>Audit every user (tenant-wide)</CardTitle>
-            <CardDescription>
-              Walks every user in your tenant and runs the same audit per
-              mailbox. Sequential and read-only. Best for small tenants — for
-              very large directories, use the single-user mode per individual
-              of interest.
+            <CardTitle>Audit every user</CardTitle>
+            <CardDescription className="space-y-2">
+              <p>
+                Runs the same check for every user. Read-only. Only the first
+                1,000 files of each user are checked: anyone with more is
+                marked, and can be scanned in full under Audit one user.
+              </p>
+              <MoreInfo>
+                <p>
+                  On a large tenant this takes a long time. Scanning the people
+                  you are concerned about one at a time is quicker.
+                </p>
+                <p>
+                  Scan suspended users only checks just the accounts that are
+                  suspended: a quick way to find sharing left behind by people
+                  who have left.
+                </p>
+              </MoreInfo>
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <label className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
+              <Checkbox
                 checked={includeSuspended}
                 onChange={(e) => setIncludeSuspended(e.target.checked)}
                 disabled={tenantLoading}
@@ -1345,36 +1404,34 @@ export default function SharingAudit() {
               Include suspended users in &quot;Scan every user&quot;
             </label>
 
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {!tenantLoading ? (
                 <>
                   <Button
                     onClick={() => runTenantWide("all")}
                     disabled={singleLoading}
                   >
-                    <PlayCircle className="h-4 w-4 mr-1.5" />
+                    <PlayCircle />
                     Scan every user
                   </Button>
                   <Button
                     onClick={() => runTenantWide("suspended-only")}
                     disabled={singleLoading}
                     variant="outline"
-                    title="Run the audit only on users whose account is currently suspended — the fastest path to locking down shares left behind by offboarded staff"
                   >
-                    <PlayCircle className="h-4 w-4 mr-1.5" />
+                    <PlayCircle />
                     Scan suspended users only
                   </Button>
                 </>
               ) : (
                 <Button variant="outline" onClick={cancelTenantWide}>
-                  <StopCircle className="h-4 w-4 mr-1.5" />
+                  <X />
                   Cancel
                 </Button>
               )}
               {tenantSummary && (
                 <Button
                   variant="outline"
-                  size="sm"
                   onClick={() => {
                     const aggregated: AuditResult[] = perUser
                       .filter((p) => p.status === "done" && p.files)
@@ -1393,16 +1450,13 @@ export default function SharingAudit() {
                     exportBusy
                   }
                 >
-                  {exportBusy ? (
-                    <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-                  ) : (
-                    <Download className="h-3.5 w-3.5 mr-1.5" />
-                  )}
-                  {exportBusy ? "Resolving paths…" : "Export CSV"}
+                  {exportBusy ? <Loader2 className="animate-spin" /> : <Download />}
+                  {exportBusy ? "Preparing export…" : "Export CSV"}
                 </Button>
               )}
               {tenantSummary && exportBusy && (
-                <Button variant="ghost" size="sm" onClick={cancelExport}>
+                <Button variant="outline" onClick={cancelExport}>
+                  <X />
                   Cancel export
                 </Button>
               )}
@@ -1413,12 +1467,6 @@ export default function SharingAudit() {
         {/* Shared drives: files nobody owns, which the audits above can't see. */}
         <SharedDrivesAudit tenantId={tenantId} />
 
-        {tenantNote && !tenantLoading && perUser.length === 0 && (
-          <Alert>
-            <AlertDescription>{tenantNote}</AlertDescription>
-          </Alert>
-        )}
-
         {/* Tenant-wide progress + results */}
         {(tenantLoading || perUser.length > 0) && (
           <Card>
@@ -1427,38 +1475,36 @@ export default function SharingAudit() {
                 Tenant-wide results{" "}
                 {tenantUserCount !== null && (
                   <span className="text-sm font-normal text-muted-foreground">
-                    {tenantSummary?.done ?? 0} / {tenantUserCount} scanned
+                    {(tenantSummary?.done ?? 0).toLocaleString()} of{" "}
+                    {tenantUserCount.toLocaleString()} scanned
                     {tenantSummary?.errored
-                      ? ` · ${tenantSummary.errored} errors`
+                      ? ` · ${tenantSummary.errored.toLocaleString()} failed`
                       : ""}
                   </span>
                 )}
               </CardTitle>
               {tenantSummary && (
                 <CardDescription>
-                  {tenantSummary.flaggedFiles} flagged file
-                  {tenantSummary.flaggedFiles === 1 ? "" : "s"} across{" "}
-                  {tenantSummary.flaggedUsers} user
-                  {tenantSummary.flaggedUsers === 1 ? "" : "s"}
+                  {plural(tenantSummary.flaggedFiles, "flagged file")} across{" "}
+                  {plural(tenantSummary.flaggedUsers, "user")}
                   {tenantSummary.truncatedUsers > 0 &&
-                    ` · ${tenantSummary.truncatedUsers} user${tenantSummary.truncatedUsers === 1 ? "" : "s"} hit the 1,000-file cap`}
+                    ` · ${plural(tenantSummary.truncatedUsers, "user")} with more than 1,000 files, so not checked in full`}
                   {tenantSummary.unreadFiles > 0 &&
-                    ` · ${tenantSummary.unreadFiles.toLocaleString()} file${tenantSummary.unreadFiles === 1 ? "" : "s"} could not be read, so their sharing is not known`}
+                    ` · ${plural(tenantSummary.unreadFiles, "file")} could not be read, so their sharing is not known`}
                 </CardDescription>
               )}
             </CardHeader>
-            <CardContent>
+            <CardContent className="space-y-3">
               <CategoryFilterRow
                 value={categoryFilter}
                 onChange={setCategoryFilter}
                 disabled={revokeBusy}
               />
               {tenantSummary && tenantSummary.flaggedUsers > 0 && (
-                <div className="flex flex-wrap items-center gap-2 mb-3 text-xs text-muted-foreground">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                   <span>
-                    {collapsedFlaggedCount} of {tenantSummary.flaggedUsers}{" "}
-                    user
-                    {tenantSummary.flaggedUsers === 1 ? "" : "s"} collapsed
+                    {collapsedFlaggedCount} of{" "}
+                    {plural(tenantSummary.flaggedUsers, "user")} collapsed
                   </span>
                   <Button
                     size="xs"
@@ -1468,7 +1514,7 @@ export default function SharingAudit() {
                       collapsedFlaggedCount === tenantSummary.flaggedUsers
                     }
                   >
-                    <ChevronRight className="h-3 w-3 mr-1" />
+                    <ChevronRight />
                     Collapse all
                   </Button>
                   <Button
@@ -1477,7 +1523,7 @@ export default function SharingAudit() {
                     onClick={expandAllUsers}
                     disabled={collapsedFlaggedCount === 0}
                   >
-                    <ChevronDown className="h-3 w-3 mr-1" />
+                    <ChevronDown />
                     Expand all
                   </Button>
                 </div>
@@ -1524,49 +1570,38 @@ export default function SharingAudit() {
         {singleResult && !tenantLoading && perUser.length === 0 && (
           <Card>
             <CardHeader>
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <CardTitle>
-                    Results — {singleResult.user}
-                  </CardTitle>
-                  <CardDescription>
-                    Scanned {singleResult.scannedFiles} file
-                    {singleResult.scannedFiles === 1 ? "" : "s"} ·{" "}
-                    {singleResult.files.length} flagged
-                    {singleResult.truncated
-                      ? " · result was truncated at the cap"
-                      : ""}
-                  </CardDescription>
-                </div>
-                {(singleResult.files.length > 0 || (singleResult.unreadableCount ?? 0) > 0) && (
-                  <div className="flex items-center gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => void exportSingleCsv(singleResult)}
-                      disabled={exportBusy}
-                    >
-                      {exportBusy ? (
-                        <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-                      ) : (
-                        <Download className="h-3.5 w-3.5 mr-1.5" />
-                      )}
-                      {exportBusy ? "Resolving paths…" : "Export CSV"}
+              <CardTitle>
+                Results for <span className="break-all">{singleResult.user}</span>
+              </CardTitle>
+              <CardDescription>
+                {plural(singleResult.scannedFiles, "file")} checked ·{" "}
+                {singleResult.files.length.toLocaleString()} flagged
+              </CardDescription>
+              {(singleResult.files.length > 0 || (singleResult.unreadableCount ?? 0) > 0) && (
+                <CardAction className="flex flex-wrap items-center justify-end gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void exportSingleCsv(singleResult)}
+                    disabled={exportBusy}
+                  >
+                    {exportBusy ? <Loader2 className="animate-spin" /> : <Download />}
+                    {exportBusy ? "Preparing export…" : "Export CSV"}
+                  </Button>
+                  {exportBusy && (
+                    <Button variant="outline" size="sm" onClick={cancelExport}>
+                      <X />
+                      Cancel export
                     </Button>
-                    {exportBusy && (
-                      <Button variant="ghost" size="sm" onClick={cancelExport}>
-                        Cancel export
-                      </Button>
-                    )}
-                  </div>
-                )}
-              </div>
+                  )}
+                </CardAction>
+              )}
             </CardHeader>
-            <CardContent>
+            <CardContent className="space-y-4">
               {(singleResult.unreadableCount ?? 0) > 0 && (
-                <Alert variant="warning" className="mb-4">
-                  <AlertTriangle className="h-4 w-4 text-warning" />
-                  <AlertDescription>
+                <Alert variant="warning">
+                  <AlertTriangle />
+                  <AlertDescription className="[&_p:not(:last-child)]:mb-1">
                     <p>
                       {(singleResult.unreadableCount ?? 0).toLocaleString()} file
                       {singleResult.unreadableCount === 1 ? "" : "s"} could not
@@ -1579,7 +1614,7 @@ export default function SharingAudit() {
                     <ul className="mt-1 list-disc list-inside text-xs">
                       {(singleResult.unreadable ?? []).slice(0, 10).map((u) => (
                         <li key={u.id}>
-                          {u.name} <span className="text-muted-foreground">({u.error})</span>
+                          {u.name} <span className="opacity-80">({u.error})</span>
                         </li>
                       ))}
                     </ul>
@@ -1590,7 +1625,7 @@ export default function SharingAudit() {
                 </Alert>
               )}
               {(singleResult.unidentifiedPermissions ?? 0) > 0 && (
-                <p className="mb-3 text-xs text-muted-foreground">
+                <p className="text-xs text-muted-foreground">
                   {(singleResult.unidentifiedPermissions ?? 0).toLocaleString()} permission
                   {singleResult.unidentifiedPermissions === 1 ? " has" : "s have"} no
                   address or domain Google would show (often a deleted account),
@@ -1599,13 +1634,13 @@ export default function SharingAudit() {
                 </p>
               )}
               {singleResult.truncated && !singleLoading && (
-                <Alert variant="warning" className="mb-4">
-                  <AlertTriangle className="h-4 w-4 text-warning" />
-                  <AlertDescription className="flex items-center justify-between gap-3">
+                <Alert variant="warning" className="items-center">
+                  <AlertTriangle />
+                  <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
                     <span>
-                      Scanned {singleResult.scannedFiles.toLocaleString()} files
-                      and hit the per-run page cap. More files in this Drive
-                      have not been audited yet.
+                      The scan stopped after{" "}
+                      {plural(singleResult.scannedFiles, "file")}. The rest of
+                      this Drive has not been checked.
                     </span>
                     {singleResult.nextPageToken && (
                       <Button
@@ -1613,7 +1648,7 @@ export default function SharingAudit() {
                         variant="outline"
                         onClick={continueSingleScan}
                       >
-                        <PlayCircle className="h-3.5 w-3.5 mr-1.5" />
+                        <PlayCircle />
                         Continue scanning
                       </Button>
                     )}
@@ -1621,10 +1656,10 @@ export default function SharingAudit() {
                 </Alert>
               )}
               {singleResult.files.length === 0 ? (
-                <div className="text-center py-12 text-muted-foreground text-sm">
-                  No externally-shared files found in {singleResult.scannedFiles}{" "}
-                  scanned.
-                </div>
+                <EmptyState>
+                  Nothing shared outside the organisation in the{" "}
+                  {plural(singleResult.scannedFiles, "file")} checked.
+                </EmptyState>
               ) : (
                 <div className="space-y-3">
                   <CategoryFilterRow
@@ -1633,9 +1668,8 @@ export default function SharingAudit() {
                     disabled={revokeBusy}
                   />
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="text-xs flex items-center gap-1.5 text-muted-foreground">
-                      <input
-                        type="checkbox"
+                    <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                      <Checkbox
                         checked={
                           singleSelected.size === singleResult.files.length &&
                           singleResult.files.length > 0
@@ -1662,8 +1696,8 @@ export default function SharingAudit() {
                           })
                         }
                       >
-                        <ShieldOff className="h-4 w-4 mr-1.5" />
-                        Revoke on selected ({singleSelected.size})
+                        <ShieldOff />
+                        Review &amp; revoke selected ({singleSelected.size})
                       </Button>
                       {(() => {
                         const matching = singleResult.files.filter((f) =>
@@ -1684,21 +1718,15 @@ export default function SharingAudit() {
                                 categories: categoriesFromFilter(categoryFilter),
                               })
                             }
-                            title={`Strip selected categories from every matching file for ${singleResult.user} (files with other external sharing types may stay listed)`}
+                            title={revokeMatchingHint(singleResult.user)}
                           >
-                            <ShieldOff className="h-4 w-4 mr-1.5" />
-                            Revoke selected categories on {matching.length} file
-                            {matching.length === 1 ? "" : "s"}
+                            <ShieldOff />
+                            Review &amp; revoke on {plural(matching.length, "matching file")}
                           </Button>
                         );
                       })()}
                     </div>
                   </div>
-                  {singleResult.truncated && (
-                    <p className="text-xs text-warning-fg">
-                      The scan stopped at the per-run cap — use Continue scanning above to pick up where it left off.
-                    </p>
-                  )}
                   <div className="space-y-2">
                     {singleResult.files.map((f) => (
                       <FileRow
@@ -1725,38 +1753,42 @@ export default function SharingAudit() {
             </CardContent>
           </Card>
         )}
-      </div>
+      </PageBody>
 
       {/* Confirm dialog — single click for one file, typed REVOKE for bulk */}
       <ConfirmActionDialog
         open={!!revokeTarget}
         onOpenChange={(o) => {
-          if (!o && !revokeBusy) setRevokeTarget(null);
+          if (!o && !revokeBusy) {
+            setDialogError(null);
+            setRevokeTarget(null);
+          }
         }}
         title={
           isBulk
             ? `Revoke external sharing on ${revokeTarget?.files.length ?? 0} files`
             : "Revoke external sharing"
         }
-        summary="Removes external permissions in the selected categories from the listed files. Internal collaborators stay untouched."
+        summary="Removes external sharing of the ticked kinds from the listed files. People inside the organisation keep their access."
         tenant={
           tenant ? { name: tenant.name, adminEmail: tenant.adminEmail } : null
         }
         severity={isBulk ? "high" : "medium"}
         confirmPhrase={isBulk ? "REVOKE" : undefined}
         confirmLabel={
-          isBulk
-            ? `Revoke on ${revokeTarget?.files.length ?? 0} files`
-            : "Revoke external sharing"
+          dialogError
+            ? "Try again"
+            : isBulk
+              ? `Revoke on ${revokeTarget?.files.length ?? 0} files`
+              : "Revoke external sharing"
         }
         busy={revokeBusy}
+        error={dialogError}
         changes={revokeChanges}
         warnings={
           <span>
-            Permission removal is <strong>irreversible</strong> — Google issues
-            a fresh permission ID on re-share, so the same link won&apos;t
-            grant access again. Re-sharing requires the file owner to add the
-            collaborator from scratch.
+            This cannot be undone from here. To share a file again, its owner
+            has to add each person or link afresh.
           </span>
         }
         onConfirm={confirmRevoke}
@@ -1820,11 +1852,11 @@ function _TenantUserCard({
   return (
     <div className="rounded-lg border bg-muted/30 px-3 py-2">
       <div
-        className={`flex items-center justify-between gap-3 ${
-          isCollapsible
-            ? "cursor-pointer select-none -mx-1 px-1 py-0.5 rounded hover:bg-muted/60"
-            : ""
-        }`}
+        className={cn(
+          "flex items-center justify-between gap-3",
+          isCollapsible &&
+            "-mx-1 cursor-pointer rounded px-1 py-0.5 select-none hover:bg-muted/60"
+        )}
         onClick={
           isCollapsible
             ? () => handlers.current.toggleUserCollapsed(idx)
@@ -1844,24 +1876,30 @@ function _TenantUserCard({
             : undefined
         }
       >
-        <div className="min-w-0 flex-1 flex items-center gap-1.5">
-          {isCollapsible &&
-            (isCollapsed ? (
-              <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-            ) : (
-              <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-            ))}
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          {isCollapsible && (
+            <ChevronRight
+              aria-hidden
+              className={cn(
+                "size-3.5 shrink-0 text-muted-foreground transition-transform",
+                !isCollapsed && "rotate-90"
+              )}
+            />
+          )}
           <div className="min-w-0 flex-1">
-            <p className="text-sm font-medium truncate">{p.user}</p>
+            <p className="truncate text-sm font-medium" title={p.user}>
+              {p.user}
+            </p>
             {p.status === "running" && (
-              <p className="text-xs text-muted-foreground flex items-center gap-1">
-                <Loader2 className="h-3 w-3 animate-spin" /> scanning…
+              <p className="flex items-center gap-1 text-xs text-muted-foreground">
+                <Loader2 className="size-3 animate-spin" /> Scanning…
               </p>
             )}
             {p.status === "done" && (
               <p className="text-xs text-muted-foreground">
-                scanned {p.scannedFiles} · {flagged.length} flagged
-                {p.truncated ? " · truncated" : ""}
+                {p.truncated ? "Only the first " : ""}
+                {plural(p.scannedFiles ?? 0, "file")} checked
+                {flagged.length === 0 ? " · nothing flagged" : ""}
                 {(p.unreadableCount ?? 0) > 0 && (
                   <span className="text-warning-fg">
                     {" "}· {p.unreadableCount} not read
@@ -1876,34 +1914,24 @@ function _TenantUserCard({
               </p>
             )}
             {p.status === "error" && (
-              <p className="text-xs text-danger">{p.error}</p>
+              <p className="text-xs text-danger-fg">{p.error}</p>
             )}
             {p.status === "skipped" && (
               <p className="text-xs text-muted-foreground">
-                cancelled before scan
+                Cancelled before it was scanned
               </p>
             )}
             {p.status === "pending" && (
-              <p className="text-xs text-muted-foreground">queued</p>
+              <p className="text-xs text-muted-foreground">Waiting…</p>
             )}
           </div>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex shrink-0 items-center gap-2">
           {isCollapsed && sel.size > 0 && (
-            <Badge
-              variant="outline"
-              className="border-info/25 bg-info/10 text-info-fg text-xs"
-            >
-              {sel.size} selected
-            </Badge>
+            <Badge variant="info">{sel.size} selected</Badge>
           )}
           {p.status === "done" && flagged.length > 0 && (
-            <Badge
-              variant="outline"
-              className="border-warning/30 bg-warning/10 text-warning-fg text-xs"
-            >
-              {flagged.length} flagged
-            </Badge>
+            <Badge variant="warning">{flagged.length} flagged</Badge>
           )}
         </div>
       </div>
@@ -1911,9 +1939,8 @@ function _TenantUserCard({
       {p.status === "done" && flagged.length > 0 && !isCollapsed && (
         <div className="mt-2 space-y-2 pl-3 border-l-2 border-warning/40">
           <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
-            <label className="text-xs flex items-center gap-1.5 text-muted-foreground">
-              <input
-                type="checkbox"
+            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+              <Checkbox
                 checked={allSelected}
                 onChange={(e) =>
                   handlers.current.setTenantAllForUser(
@@ -1941,8 +1968,8 @@ function _TenantUserCard({
                   })
                 }
               >
-                <ShieldOff className="h-3 w-3 mr-1" />
-                Revoke on selected ({sel.size})
+                <ShieldOff />
+                Review &amp; revoke selected ({sel.size})
               </Button>
               <Button
                 size="xs"
@@ -1960,19 +1987,13 @@ function _TenantUserCard({
                     ),
                   })
                 }
-                title={`Strip selected categories from every matching file for ${p.user} (files with other external sharing types may stay listed)`}
+                title={revokeMatchingHint(p.user)}
               >
-                <ShieldOff className="h-3 w-3 mr-1" />
-                Revoke selected categories on {matching.length} file
-                {matching.length === 1 ? "" : "s"}
+                <ShieldOff />
+                Review &amp; revoke on {plural(matching.length, "matching file")}
               </Button>
             </div>
           </div>
-          {p.truncated && (
-            <p className="text-xs text-warning-fg">
-              Audit was capped at 1,000 files for this user — run a single-user audit on them to scan the rest.
-            </p>
-          )}
           <div className="space-y-1.5">
             {flagged.map((f) => (
               <FileRow
@@ -2029,30 +2050,31 @@ function _FileRow({
   return (
     <div className="rounded-md border bg-background p-2.5">
       <div className="flex items-start gap-3">
-        <input
-          type="checkbox"
+        <Checkbox
           checked={selected}
           onChange={onToggle}
-          className="mt-1 shrink-0"
+          className="mt-1"
           aria-label={`Select ${file.name}`}
         />
         <div className="min-w-0 flex-1">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
-              <p className="text-sm font-medium truncate">{file.name}</p>
-              <p className="text-xs text-muted-foreground truncate">
-                {file.mimeType}
+              <p className="truncate text-sm font-medium" title={file.name}>
+                {file.name}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {fileKind(file.mimeType)}
               </p>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex shrink-0 items-center gap-2">
               {googleLink(file.webViewLink) && (
                 <a
                   href={googleLink(file.webViewLink) ?? undefined}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="text-xs flex items-center gap-1 text-primary hover:underline"
+                  className="flex items-center gap-1 text-xs text-primary hover:underline"
                 >
-                  Open <ExternalLink className="h-3 w-3" />
+                  Open <ExternalLink className="size-3" />
                 </a>
               )}
               <Button
@@ -2061,8 +2083,8 @@ function _FileRow({
                 onClick={onRevoke}
                 disabled={revokeDisabled}
               >
-                <ShieldOff className="h-3 w-3 mr-1" />
-                Revoke external
+                <ShieldOff />
+                Review &amp; revoke
               </Button>
             </div>
           </div>
@@ -2070,23 +2092,11 @@ function _FileRow({
             {file.external.map((p, i) => (
               <Badge
                 key={i}
-                variant="outline"
-                className={`${
-                  p.type === "anyone"
-                    ? "border-danger/25 bg-danger/10 text-danger-fg"
-                    : "border-warning/30 bg-warning/10 text-warning-fg"
-                } text-xs flex items-center gap-1`}
+                variant={p.type === "anyone" ? "destructive" : "warning"}
+                title={PERMISSION_KIND[p.type]}
               >
                 {permissionIcon(p.type)}
-                {permissionLabel(p)}
-                <span
-                  className={`ml-1 px-1 rounded ${
-                    ROLE_BADGE[p.role] ??
-                    "border-border bg-muted text-muted-foreground"
-                  }`}
-                >
-                  {p.role}
-                </span>
+                {permissionLabel(p)} ({p.role})
               </Badge>
             ))}
           </div>
@@ -2107,15 +2117,14 @@ function CategoryFilterRow({
 }) {
   const noneSelected = !value.anyone && !value.domain && !value.users;
   return (
-    <div className="rounded-md border bg-muted/30 p-3 mb-3">
-      <p className="text-xs font-medium text-muted-foreground mb-2">
-        Which sharing types should bulk and per-file revoke remove?
+    <div className="rounded-md border bg-muted/30 p-3">
+      <p className="mb-2 text-xs font-medium text-muted-foreground">
+        Kinds of sharing a revoke removes
       </p>
-      <div className="flex flex-wrap gap-4 text-sm">
+      <div className="flex flex-wrap gap-x-4 gap-y-2 text-sm">
         {(Object.keys(CATEGORY_LABELS) as CategoryKey[]).map((key) => (
-          <label key={key} className="flex items-center gap-1.5">
-            <input
-              type="checkbox"
+          <label key={key} className="flex items-center gap-2">
+            <Checkbox
               checked={value[key]}
               onChange={(e) =>
                 onChange({ ...value, [key]: e.target.checked })
@@ -2127,8 +2136,8 @@ function CategoryFilterRow({
         ))}
       </div>
       {noneSelected && (
-        <p className="text-xs text-danger mt-2">
-          Pick at least one category — revoke is disabled until you do.
+        <p className="mt-2 text-xs text-danger-fg">
+          Tick at least one: nothing can be revoked until you do.
         </p>
       )}
     </div>

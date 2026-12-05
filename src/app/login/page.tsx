@@ -78,7 +78,7 @@ function LoginInner() {
       }
       router.replace(next);
     } catch {
-      setError("Network error");
+      setError("Could not reach the server.");
     } finally {
       setSubmitting(false);
     }
@@ -94,9 +94,9 @@ function LoginInner() {
 
   const subtitle =
     showSso && showPassword
-      ? "Use your organization account, or the Open Admin password."
+      ? "Use your organisation account, or the Open Admin password."
       : showSso
-        ? "Use your organization account to continue."
+        ? "Use your organisation account to continue."
         : "Enter the Open Admin password to continue.";
 
   return (
@@ -152,7 +152,7 @@ function LoginInner() {
                       className={cn(buttonVariants({ size: "lg" }), "w-full")}
                       data-testid="sso-login"
                     >
-                      <KeyRound className="h-4 w-4" />
+                      <KeyRound />
                       Continue with {sso.ssoDisplayName ?? "single sign-on"}
                     </a>
                   )}
@@ -184,7 +184,7 @@ function LoginInner() {
                         className="w-full"
                         disabled={!password || submitting}
                       >
-                        {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : "Sign in"}
+                        {submitting ? <Loader2 className="animate-spin" /> : "Sign in"}
                       </Button>
                       {!showSso && (
                         <p className="text-xs text-muted-foreground text-center">

@@ -20,7 +20,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { PageHeader } from "@/components/page-header";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { EmptyState } from "@/components/empty-state";
 import { FeedbackAlert, type Feedback } from "@/components/feedback-alert";
 import { CopyButton } from "@/components/copy-button";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
@@ -166,7 +168,7 @@ export default function Licenses() {
     setFailure(null);
     setSetup(null);
     setMessage(null);
-    setProgress("Reading licences...");
+    setProgress("Reading licences…");
 
     const assignments: LicenseAssignment[] = [];
     const failedProducts: Scan["failedProducts"] = [];
@@ -217,7 +219,7 @@ export default function Licenses() {
           const page = result.data.assignments as LicenseAssignment[];
           rows.push(...page);
           readSoFar += page.length;
-          setProgress(`Reading licences... ${readSoFar.toLocaleString()} so far`);
+          setProgress(`Reading licences… ${readSoFar.toLocaleString()} so far`);
           pageToken = result.data.nextPageToken;
         } while (pageToken);
         return { kind: "read", rows };
@@ -252,7 +254,7 @@ export default function Licenses() {
       const accounts: DirectoryAccount[] = [];
       let pageToken: string | null = null;
       do {
-        setProgress(`Reading accounts... ${accounts.length.toLocaleString()} so far`);
+        setProgress(`Reading accounts… ${accounts.length.toLocaleString()} so far`);
         const query: string = pageToken ? `?pageToken=${encodeURIComponent(pageToken)}` : "";
         const res = await tfetch(
           `/api/admin/accounts${query}`,
@@ -409,45 +411,37 @@ export default function Licenses() {
     change?.kind === "remove" ? change.target.user : change?.kind === "assign" ? change.user : "";
 
   return (
-    <div>
+    <>
       <PageHeader
         title="Licences"
         description="See who holds each licence, find the ones sitting on suspended or long-idle accounts, and assign or remove them."
       />
 
-      <FeedbackAlert message={message} className="mb-6" />
+      <PageBody>
+        <FeedbackAlert message={message} />
 
-      <div className="space-y-6">
         <Card data-testid="licenses-card">
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <Ticket className="h-5 w-5" />
+              <Ticket />
               Check licences
             </CardTitle>
-            <CardDescription>
-              Reads who holds each licence and sets it next to the directory.
-              Nothing is changed by checking.
-            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="flex flex-wrap items-center gap-2">
               <Button onClick={() => void check()} disabled={reading}>
-                {reading ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <PlayCircle className="h-4 w-4" />
-                )}
+                {reading ? <Loader2 className="animate-spin" /> : <PlayCircle />}
                 {scan || phase === "failed" || phase === "cancelled" ? "Check again" : "Check licences"}
               </Button>
               {reading && (
                 <Button variant="outline" onClick={() => abortRef.current?.abort()}>
-                  <X className="h-4 w-4" />
+                  <X />
                   Cancel
                 </Button>
               )}
               {scan && (
-                <Button variant="secondary" onClick={exportCsv}>
-                  <Download className="h-4 w-4" />
+                <Button variant="outline" onClick={exportCsv}>
+                  <Download />
                   Export CSV
                 </Button>
               )}
@@ -460,56 +454,48 @@ export default function Licenses() {
             <FeedbackAlert message={failure ? { type: "error", text: failure } : null} />
 
             {setup && (
-              <div
-                data-testid="licenses-setup"
-                className="space-y-3 rounded-lg border border-warning/30 bg-warning/8 p-4 text-sm"
-              >
-                <div className="flex items-start gap-2">
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
-                  <p className="font-medium">
-                    {setup.code === "scope_missing"
-                      ? "Open Admin hasn't been allowed to manage licences yet"
-                      : "The licensing API is switched off for Open Admin's key"}
-                  </p>
-                </div>
-                {setup.code === "scope_missing" ? (
-                  <>
+              <Alert variant="warning" data-testid="licenses-setup">
+                <AlertTriangle />
+                <AlertTitle>
+                  {setup.code === "scope_missing"
+                    ? "Open Admin hasn't been allowed to manage licences yet"
+                    : "The licensing API is switched off for Open Admin's key"}
+                </AlertTitle>
+                <AlertDescription className="space-y-4">
+                  {setup.code === "scope_missing" ? (
+                    <>
+                      <p>
+                        This is a one-time step in the Admin console. Go to
+                        Security, then Access and data control, then API
+                        controls, then Manage Domain Wide Delegation. Edit Open
+                        Admin&apos;s entry and add this to its list of scopes:
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <code className="rounded-md border bg-background px-2 py-1 font-mono text-xs break-all text-foreground">
+                          {setup.scope}
+                        </code>
+                        <CopyButton value={setup.scope} label="Copy scope" />
+                      </div>
+                      <p>
+                        The <Link href="/setup">Setup page</Link> checks every
+                        permission and shows which are still missing. Google can
+                        take a few minutes to apply the change.
+                      </p>
+                    </>
+                  ) : (
                     <p>
-                      This is a one-time step in the Google Admin console. Go to
-                      Security, then Access and data control, then API controls,
-                      then Manage Domain Wide Delegation. Edit Open Admin&apos;s
-                      entry and add this to its list of scopes:
+                      This is a one-time step in the Google Cloud console. Open the
+                      project Open Admin&apos;s key belongs to, go to APIs &amp;
+                      Services, then Library, search for{" "}
+                      <strong>Enterprise License Manager API</strong> and press
+                      Enable. Google can take a few minutes to apply it.
                     </p>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <code className="rounded-md border bg-background px-2 py-1 font-mono text-xs break-all">
-                        {setup.scope}
-                      </code>
-                      <CopyButton value={setup.scope} label="Copy scope" />
-                    </div>
-                    <p className="text-xs text-muted-foreground">
-                      The{" "}
-                      <Link href="/setup" className="underline underline-offset-2">
-                        Setup page
-                      </Link>{" "}
-                      checks every permission and shows which are still missing.
-                      Google can take a few minutes to apply the change.
-                    </p>
-                  </>
-                ) : (
-                  <p>
-                    This is a one-time step in the Google Cloud console. Open the
-                    project Open Admin&apos;s key belongs to, go to APIs &amp;
-                    Services, then Library, search for{" "}
-                    <strong>Enterprise License Manager API</strong> and press
-                    Enable. Google can take a few minutes to apply it.
-                  </p>
-                )}
-                {setup.detail && (
-                  <p className="text-xs text-muted-foreground break-words">
-                    Google said: {setup.detail}
-                  </p>
-                )}
-              </div>
+                  )}
+                  {setup.detail && (
+                    <p className="text-xs break-words">Google said: {setup.detail}</p>
+                  )}
+                </AlertDescription>
+              </Alert>
             )}
           </CardContent>
         </Card>
@@ -520,16 +506,16 @@ export default function Licenses() {
               <CardHeader>
                 <CardTitle>Licences in use</CardTitle>
                 <CardDescription>
-                  Google reports who holds each licence, not how many your
-                  organisation has bought. For what is spare, see Billing, then
-                  Subscriptions, in the Admin console.
+                  This counts who holds each licence, not how many were bought.
+                  For what is spare, see Billing, then Subscriptions, in the
+                  Admin console.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-2">
                 {report.skus.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">
+                  <EmptyState>
                     No account holds a licence of any product that was read.
-                  </p>
+                  </EmptyState>
                 ) : (
                   report.skus.map((s) => (
                     <div
@@ -550,10 +536,13 @@ export default function Licenses() {
                   ))
                 )}
                 {scan.failedProducts.length > 0 && (
-                  <p className="text-xs text-danger-fg" data-testid="licenses-failed-products">
-                    Could not be read, so not shown:{" "}
-                    {scan.failedProducts.map((f) => `${f.name} (${f.error})`).join("; ")}
-                  </p>
+                  <Alert variant="warning" data-testid="licenses-failed-products">
+                    <AlertTriangle />
+                    <AlertDescription>
+                      Could not be read, so not shown:{" "}
+                      {scan.failedProducts.map((f) => `${f.name} (${f.error})`).join("; ")}
+                    </AlertDescription>
+                  </Alert>
                 )}
                 {report.unknownHolders > 0 && (
                   <p className="text-xs text-muted-foreground">
@@ -566,13 +555,19 @@ export default function Licenses() {
             <Card data-testid="licenses-reclaimable">
               <CardHeader>
                 <CardTitle>Probably paid for and not used</CardTitle>
-                <CardDescription>
-                  {report.reclaimable.length === 0
-                    ? `No licence is on a suspended account, or on one nobody has signed in to for ${LICENSE_IDLE_DAYS} days.`
-                    : `${plural(report.reclaimable.length, "licence", "licences")} on accounts that are suspended, or that nobody has signed in to for ${LICENSE_IDLE_DAYS} days. A suspended account still uses its licence.`}
-                </CardDescription>
+                {report.reclaimable.length > 0 && (
+                  <CardDescription>
+                    {`${plural(report.reclaimable.length, "licence", "licences")} on accounts that are suspended, or that nobody has signed in to for ${LICENSE_IDLE_DAYS} days. A suspended account still uses its licence.`}
+                  </CardDescription>
+                )}
               </CardHeader>
-              {report.reclaimable.length > 0 && (
+              {report.reclaimable.length === 0 ? (
+                <CardContent>
+                  <EmptyState>
+                    {`No licence is on a suspended account, or on one nobody has signed in to for ${LICENSE_IDLE_DAYS} days.`}
+                  </EmptyState>
+                </CardContent>
+              ) : (
                 <CardContent className="space-y-2">
                   {report.reclaimable.slice(0, MAX_ROWS_SHOWN).map((r: ReclaimableLicense) => (
                     <div
@@ -651,19 +646,22 @@ export default function Licenses() {
             <Card ref={assignCardRef} data-testid="licenses-assign">
               <CardHeader>
                 <CardTitle className="flex items-center gap-2">
-                  <UserPlus className="h-5 w-5" />
+                  <UserPlus />
                   Assign a licence
                 </CardTitle>
-                <CardDescription>
-                  Choose from the licence types your organisation already uses.
-                </CardDescription>
+                {report.skus.length > 0 && (
+                  <CardDescription>
+                    Only the licence types your organisation already uses can be
+                    chosen.
+                  </CardDescription>
+                )}
               </CardHeader>
               <CardContent className="space-y-4">
                 {report.skus.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">
+                  <EmptyState>
                     No licence type was found to choose from. Assign the first
-                    one in the Google Admin console.
-                  </p>
+                    one in the Admin console.
+                  </EmptyState>
                 ) : (
                   <>
                     <div className="grid gap-4 sm:grid-cols-2">
@@ -686,7 +684,7 @@ export default function Licenses() {
                           items={skuLabels}
                         >
                           <SelectTrigger className="w-full" aria-label="Licence to assign">
-                            <SelectValue placeholder="Pick a licence..." />
+                            <SelectValue placeholder="Pick a licence…" />
                           </SelectTrigger>
                           <SelectContent>
                             {report.skus.map((s) => (
@@ -699,7 +697,6 @@ export default function Licenses() {
                       </div>
                     </div>
                     <Button
-                      variant="secondary"
                       disabled={!isValidEmail(assignTarget) || !chosenSku}
                       onClick={() => {
                         if (!chosenSku) return;
@@ -707,7 +704,7 @@ export default function Licenses() {
                         setChange({ kind: "assign", user: assignTarget, sku: chosenSku });
                       }}
                     >
-                      <UserPlus className="h-4 w-4" />
+                      <UserPlus />
                       Review &amp; assign
                     </Button>
                   </>
@@ -716,7 +713,7 @@ export default function Licenses() {
             </Card>
           </>
         )}
-      </div>
+      </PageBody>
 
       <ConfirmActionDialog
         open={change !== null}
@@ -766,6 +763,6 @@ export default function Licenses() {
           )
         }
       />
-    </div>
+    </>
   );
 }

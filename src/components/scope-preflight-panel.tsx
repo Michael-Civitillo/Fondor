@@ -1,13 +1,9 @@
 "use client";
 
-import {
-  CheckCircle2,
-  XCircle,
-  Loader2,
-  ChevronDown,
-} from "lucide-react";
+import { CheckCircle2, XCircle, Loader2, RefreshCw } from "lucide-react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
+import { MoreInfo } from "@/components/more-info";
 import type { PreflightResult } from "@/lib/preflight";
 
 export type PreflightState =
@@ -24,144 +20,110 @@ export function ScopePreflightPanel({
 }) {
   if (state.kind === "loading") {
     return (
-      <div className="mt-2 rounded-md border bg-muted/30 px-3 py-2 text-xs text-muted-foreground flex items-center gap-2">
-        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-        Asking Google to issue a token for each required scope…
+      <div className="mt-2 flex items-center gap-2 rounded-lg border bg-muted/30 px-3.5 py-3 text-sm text-muted-foreground">
+        <Loader2 className="size-4 animate-spin" />
+        Checking each scope with Google…
       </div>
     );
   }
 
   if (state.kind === "error") {
     return (
-      <div className="mt-2 rounded-md border border-danger/25 bg-danger/8 px-3 py-2 text-xs">
-        <p className="font-medium text-danger-fg flex items-center gap-1.5">
-          <XCircle className="h-3.5 w-3.5" />
-          Preflight could not run
-        </p>
-        <p className="text-danger-fg mt-1 break-words">
-          {state.message}
-        </p>
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={onRetry}
-          className="h-7 text-xs mt-1"
-        >
-          Try again
-        </Button>
-      </div>
+      <Alert variant="destructive" className="mt-2">
+        <XCircle />
+        <AlertTitle>The scope check could not run</AlertTitle>
+        <AlertDescription className="space-y-2">
+          <div className="break-words">{state.message}</div>
+          <Button variant="outline" size="xs" onClick={onRetry}>
+            <RefreshCw />
+            Try again
+          </Button>
+        </AlertDescription>
+      </Alert>
     );
   }
 
   const { data } = state;
   const failing = data.results.filter((r) => !r.authorized);
   const passing = data.results.filter((r) => r.authorized);
+  const allOk = failing.length === 0;
 
   return (
-    <div
-      className={cn(
-        "mt-2 rounded-md border px-3 py-2 text-xs",
-        failing.length === 0
-          ? "border-success/25 bg-success/8"
-          : "border-danger/25 bg-danger/8"
-      )}
-    >
-      <p
-        className={cn(
-          "font-medium flex items-center gap-1.5",
-          failing.length === 0
-            ? "text-success-fg"
-            : "text-danger-fg"
-        )}
-      >
-        {failing.length === 0 ? (
-          <>
-            <CheckCircle2 className="h-3.5 w-3.5" />
-            All {passing.length} required scopes authorized
-          </>
-        ) : (
-          <>
-            <XCircle className="h-3.5 w-3.5" />
-            {failing.length} of {data.results.length} scopes not authorized
-          </>
-        )}
-      </p>
-      <p className="mt-1 text-muted-foreground">
-        Impersonating <code className="font-mono">{data.adminEmail}</code>
-        {data.serviceAccountClientId && (
-          <>
-            {" "}via service account client ID{" "}
-            <code className="font-mono">{data.serviceAccountClientId}</code>
-          </>
-        )}
-      </p>
-
-      {failing.length > 0 && (
-        <div className="mt-2 space-y-2">
-          <p className="text-xs text-danger-fg">
-            Fix this in <strong>admin.google.com → Security → Access and
-            data control → API controls → Manage Domain Wide Delegation</strong>.
-            Find the row matching the client ID above, click <strong>Edit</strong>,
-            and add the missing scope(s) below to the OAuth scopes list.
-          </p>
-          <ul className="space-y-1.5">
-            {failing.map((r) => (
-              <li
-                key={r.scope}
-                className="rounded border border-danger/25 bg-card px-2 py-1.5"
-              >
-                <div className="flex items-start gap-1.5">
-                  <XCircle className="h-3.5 w-3.5 text-danger mt-0.5 shrink-0" />
-                  <div className="min-w-0 flex-1">
-                    <p className="font-medium text-danger-fg">
-                      {r.label}
-                    </p>
-                    <code className="font-mono text-[10px] text-danger-fg break-all block">
-                      {r.scope}
-                    </code>
-                    <p className="text-muted-foreground mt-0.5">{r.feature}</p>
-                    {r.error && (
-                      <p className="text-danger-fg mt-1 break-words">
-                        <span className="font-medium">Google said:</span>{" "}
-                        {r.error}
-                      </p>
-                    )}
-                  </div>
-                </div>
-              </li>
-            ))}
-          </ul>
+    <Alert variant={allOk ? "success" : "destructive"} className="mt-2">
+      {allOk ? <CheckCircle2 /> : <XCircle />}
+      <AlertTitle>
+        {allOk
+          ? `All ${passing.length} required scopes are authorised`
+          : `${failing.length} of ${data.results.length} scopes are not authorised`}
+      </AlertTitle>
+      <AlertDescription className="space-y-3">
+        <div className="text-xs text-muted-foreground">
+          Impersonating{" "}
+          <code className="font-mono break-all">{data.adminEmail}</code>
+          {data.serviceAccountClientId && (
+            <>
+              {" "}
+              with service account client ID{" "}
+              <code className="font-mono break-all">
+                {data.serviceAccountClientId}
+              </code>
+            </>
+          )}
         </div>
-      )}
 
-      {passing.length > 0 && (
-        <details className="mt-2">
-          <summary className="cursor-pointer text-muted-foreground hover:text-foreground inline-flex items-center gap-1">
-            <ChevronDown className="h-3 w-3" />
-            {passing.length} authorized scope
-            {passing.length === 1 ? "" : "s"}
-          </summary>
-          <ul className="mt-1.5 space-y-1 pl-4">
-            {passing.map((r) => (
-              <li key={r.scope} className="flex items-center gap-1.5">
-                <CheckCircle2 className="h-3 w-3 text-success shrink-0" />
-                <span className="font-mono text-[10px] break-all">
+        {!allOk && (
+          <>
+            <div>
+              In the Admin console, go to Security, then Access and data
+              control, then API controls, then Manage Domain Wide Delegation.
+              Edit the entry with the client ID above and add{" "}
+              {failing.length === 1 ? "this scope" : "these scopes"} to its
+              list:
+            </div>
+            <ul className="space-y-1.5">
+              {failing.map((r) => (
+                <li
+                  key={r.scope}
+                  className="space-y-0.5 rounded-md border border-danger/25 bg-card px-2.5 py-2 text-xs"
+                >
+                  <div className="font-medium text-foreground">{r.label}</div>
+                  <code className="block font-mono break-all text-foreground/80">
+                    {r.scope}
+                  </code>
+                  <div className="text-muted-foreground">{r.feature}</div>
+                  {r.error && (
+                    <div className="break-words">
+                      <span className="font-medium">Google said:</span>{" "}
+                      {r.error}
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+
+        {passing.length > 0 && (
+          <MoreInfo
+            label={`${passing.length} authorised ${
+              passing.length === 1 ? "scope" : "scopes"
+            }`}
+          >
+            <ul className="space-y-1">
+              {passing.map((r) => (
+                <li key={r.scope} className="font-mono break-all">
                   {r.scope}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
+                </li>
+              ))}
+            </ul>
+          </MoreInfo>
+        )}
 
-      <Button
-        variant="ghost"
-        size="sm"
-        onClick={onRetry}
-        className="h-7 text-xs mt-2"
-      >
-        Re-check
-      </Button>
-    </div>
+        <Button variant="outline" size="xs" onClick={onRetry}>
+          <RefreshCw />
+          Check again
+        </Button>
+      </AlertDescription>
+    </Alert>
   );
 }

@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Select,
   SelectContent,
@@ -19,13 +20,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { PageHeader } from "@/components/page-header";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { FeedbackAlert } from "@/components/feedback-alert";
+import { MoreInfo } from "@/components/more-info";
 import {
   Download,
   Loader2,
   StopCircle,
   Info,
-  CheckCircle2,
   AlertTriangle,
 } from "lucide-react";
 import {
@@ -229,6 +231,12 @@ function diskSink(
   };
 }
 
+/** The two file formats, as the page names them. */
+const FORMAT_LABELS = {
+  ndjson: "NDJSON: full backup",
+  mbox: "mbox: for other mail clients",
+} as const;
+
 interface Summary {
   user: string;
   tenantName: string | null;
@@ -370,7 +378,7 @@ export default function MailboxExport() {
     // tenant the page no longer shows.
     if (tenantIdRef.current !== pinnedTenantId) {
       await sink?.discard();
-      setError("The tenant changed — start the export again.");
+      setError("The tenant changed. Start the export again.");
       return;
     }
     if (!sink) sink = memorySink(baseName, ext, mime);
@@ -419,7 +427,7 @@ export default function MailboxExport() {
         }
         if (!data?.success) {
           // Includes the server's 429 when other exports hold its slots.
-          failure = data?.error || "Export failed";
+          failure = data?.error || "The export failed.";
           break;
         }
         const page: ExportPage = data.data;
@@ -499,7 +507,7 @@ export default function MailboxExport() {
     } catch {
       // An abort is the operator cancelling (or leaving the page): the pages
       // already captured are still kept below, as for a cancel between pages.
-      if (!ac.signal.aborted) failure = "Failed to connect to the API";
+      if (!ac.signal.aborted) failure = "Could not reach the server.";
     }
 
     runningRef.current = false;
@@ -557,63 +565,65 @@ export default function MailboxExport() {
   const messages = (n: number) =>
     `${n.toLocaleString()} message${n === 1 ? "" : "s"}`;
 
+  let summaryText = "";
+  if (summary) {
+    const partial = summary.failed || summary.cancelled;
+    const what = `${messages(summary.exported)} (≈${formatBytes(summary.bytes)}) from ${summary.user}${
+      summary.tenantName ? ` in ${summary.tenantName}` : ""
+    }`;
+    summaryText = `${
+      summary.failed
+        ? "Export stopped part-way"
+        : summary.cancelled
+          ? "Export cancelled part-way"
+          : "Export complete"
+    }: ${what}.`;
+    if (summary.file) {
+      const how = summary.file.kind === "disk" ? "saved" : "downloaded";
+      summaryText += partial
+        ? ` The partial file was ${how} as ${summary.file.name}.`
+        : ` ${how === "saved" ? "Saved" : "Downloaded"} as ${summary.file.name}.`;
+      if (partial && !summary.file.markedPartial) {
+        summaryText += " Rename it so it isn't mistaken for a full backup.";
+      }
+    } else if (summary.exported === 0) {
+      summaryText += " No file was saved.";
+    }
+    if (summary.skipped > 0) {
+      summaryText += ` ${messages(summary.skipped)} could not be exported and ${
+        summary.skipped === 1 ? "was" : "were"
+      } left out: Gmail returned no content, or the message could not be fetched after several tries.`;
+    }
+  }
+
   return (
     <>
       <PageHeader
         title="Mailbox Export"
-        description="Back up a user's entire Gmail mailbox to a portable file. Choose full-fidelity NDJSON to restore later with Mailbox Import, or standard mbox to open in another mail client."
+        description="Save a copy of a user's whole Gmail mailbox to a file, to restore later or to open in another mail client."
       />
 
-      {error && (
-        <Alert variant="destructive" className="mb-6">
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
-      )}
+      <PageBody width="narrow">
+        <FeedbackAlert message={error ? { type: "error", text: error } : null} />
+        <FeedbackAlert
+          message={
+            summary
+              ? { type: summaryWarn ? "warning" : "success", text: summaryText }
+              : null
+          }
+        />
 
-      {summary && (
-        <Alert variant={summaryWarn ? "warning" : "success"} className="mb-6">
-          {summaryWarn ? <AlertTriangle /> : <CheckCircle2 />}
-          <AlertDescription>
-            {summary.failed
-              ? `Export stopped — partial file (${messages(summary.exported)}, ≈${formatBytes(summary.bytes)}) from ${summary.user}`
-              : summary.cancelled
-                ? `Export cancelled — partial file (${messages(summary.exported)}, ≈${formatBytes(summary.bytes)}) from ${summary.user}`
-                : `Export complete — saved ${messages(summary.exported)} (≈${formatBytes(summary.bytes)}) from ${summary.user}`}
-            {summary.tenantName ? ` in ${summary.tenantName}` : ""}.
-            {summary.file
-              ? summary.file.kind === "disk"
-                ? ` Saved as ${summary.file.name}.`
-                : ` Downloaded as ${summary.file.name}.`
-              : summary.exported === 0
-                ? " No file was saved."
-                : ""}
-            {summary.file &&
-            (summary.failed || summary.cancelled) &&
-            !summary.file.markedPartial
-              ? " Rename it so it isn't mistaken for a full backup."
-              : ""}
-            {summary.skipped > 0 &&
-              ` ${messages(summary.skipped)} could not be exported (no raw content, or still unreachable after retries) and were left out.`}
-          </AlertDescription>
-        </Alert>
-      )}
-
-      <div className="max-w-2xl space-y-6">
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <Download className="h-5 w-5" />
+              <Download />
               Export a mailbox
             </CardTitle>
-            <CardDescription>
-              Walks every message in the mailbox 25 at a time and streams them
-              into a single file. Read-only — nothing in the source mailbox is
-              changed.
-            </CardDescription>
+            <CardDescription>The mailbox itself is not changed.</CardDescription>
           </CardHeader>
-          <CardContent className="space-y-4">
+          <CardContent className="space-y-6">
             <div className="space-y-2">
-              <Label htmlFor="user">User Email</Label>
+              <Label htmlFor="user">Mailbox to export</Label>
               <Input
                 id="user"
                 placeholder="user@yourdomain.com"
@@ -627,97 +637,116 @@ export default function MailboxExport() {
             </div>
 
             <div className="space-y-2">
-              <Label>Export format</Label>
+              <Label htmlFor="format">Export format</Label>
               <Select
                 value={format}
                 onValueChange={(v) => {
                   if (v === "ndjson" || v === "mbox") setFormat(v);
                 }}
                 disabled={running}
-                items={{
-                  ndjson: "NDJSON — full-fidelity backup",
-                  mbox: "mbox — portable to other mail clients",
-                }}
+                items={FORMAT_LABELS}
               >
-                <SelectTrigger className="w-full" aria-label="Export format">
+                <SelectTrigger
+                  id="format"
+                  className="w-full"
+                  aria-label="Export format"
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="ndjson">
-                    NDJSON — full-fidelity backup
-                  </SelectItem>
-                  <SelectItem value="mbox">
-                    mbox — portable to other mail clients
-                  </SelectItem>
+                  {Object.entries(FORMAT_LABELS).map(([value, label]) => (
+                    <SelectItem key={value} value={value}>
+                      {label}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
               <p className="text-xs text-muted-foreground">
                 {format === "mbox"
-                  ? "A standard mailbox file readable by Thunderbird, Apple Mail, and other clients, and convertible to PST. Does not preserve Gmail labels and can't be restored with Mailbox Import."
-                  : "Preserves labels, threading, and dates alongside the raw MIME. Required to restore the backup with Mailbox Import."}
+                  ? "Opens in Thunderbird, Apple Mail and other mail clients, and converts to PST. Gmail labels are not kept, and Mailbox Import cannot restore it."
+                  : "Keeps labels, threads and dates. The only format Mailbox Import can restore."}
               </p>
             </div>
 
-            <label className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
+            <label className="flex cursor-pointer items-center gap-2 text-sm">
+              <Checkbox
                 checked={includeSpamTrash}
                 onChange={(e) => setIncludeSpamTrash(e.target.checked)}
                 disabled={running}
               />
-              Include Spam &amp; Trash (recommended for a complete backup)
+              Include Spam and Bin, for a complete backup
             </label>
 
-            <Alert variant="info">
-              <Info className="h-4 w-4 text-info" />
-              <AlertDescription>
-                The export contains the full content of every email. Store the
-                file somewhere secure.{" "}
-                {canStreamToDisk
-                  ? "Your browser asks where to save it first, then writes each batch of messages to that file as it arrives, so a large mailbox doesn't have to fit in memory."
-                  : "In this browser the whole mailbox is held in memory until the download is assembled — for very large accounts, use a Chromium-based browser (which writes to disk as it goes) or a machine with ample RAM."}
-              </AlertDescription>
-            </Alert>
+            <div className="space-y-3">
+              <Alert variant="info">
+                <Info />
+                <AlertDescription>
+                  The file contains the full content of every message; store
+                  it somewhere secure.
+                </AlertDescription>
+              </Alert>
 
-            <div className="flex items-center gap-3">
-              {!running ? (
-                <Button onClick={runExport} disabled={!user.trim()}>
-                  <Download className="h-4 w-4 mr-1.5" />
-                  Start export
-                </Button>
+              {canStreamToDisk ? (
+                <MoreInfo label="How the file is saved">
+                  <p>
+                    Your browser asks where to save the file before the export
+                    starts, then writes messages to it as they arrive, so a
+                    large mailbox does not have to fit in memory.
+                  </p>
+                </MoreInfo>
               ) : (
-                <Button variant="outline" onClick={cancel}>
-                  <StopCircle className="h-4 w-4 mr-1.5" />
-                  {runInfo?.fileName
-                    ? "Cancel & keep what's saved"
-                    : "Cancel & download what's gathered"}
-                </Button>
+                <Alert variant="warning">
+                  <AlertTriangle />
+                  <AlertDescription>
+                    This browser holds the whole mailbox in memory until the
+                    download starts. For a very large mailbox, use Chrome or
+                    Edge, which write to the file as they go.
+                  </AlertDescription>
+                </Alert>
               )}
-              {running && progress && (
-                <p className="text-xs text-muted-foreground flex items-center gap-1.5">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Exported {progress.exported.toLocaleString()}
-                  {progress.estimate
-                    ? ` of ~${progress.estimate.toLocaleString()}`
-                    : ""}{" "}
-                  message{progress.exported === 1 ? "" : "s"} (≈
-                  {formatBytes(progress.bytes)})
+            </div>
+
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-3">
+                {!running ? (
+                  <Button onClick={runExport} disabled={!user.trim()}>
+                    <Download />
+                    Start export
+                  </Button>
+                ) : (
+                  <Button variant="outline" onClick={cancel}>
+                    <StopCircle />
+                    {runInfo?.fileName
+                      ? "Cancel & keep what's saved"
+                      : "Cancel & download what's gathered"}
+                  </Button>
+                )}
+                {running && progress && (
+                  <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <Loader2 className="size-3.5 animate-spin" />
+                    Exported {progress.exported.toLocaleString()}
+                    {progress.estimate
+                      ? ` of ~${progress.estimate.toLocaleString()}`
+                      : ""}{" "}
+                    message{progress.exported === 1 ? "" : "s"} (≈
+                    {formatBytes(progress.bytes)})
+                  </p>
+                )}
+              </div>
+              {running && runInfo && (
+                <p className="text-xs text-muted-foreground">
+                  Exporting {runInfo.user}
+                  {runInfo.tenantName ? ` from ${runInfo.tenantName}` : ""}
+                  {runInfo.fileName ? `, writing to ${runInfo.fileName}` : ""}.
+                  {runInfo.tenantName && tenant && tenant.name !== runInfo.tenantName
+                    ? ` You have since switched to ${tenant.name}; this export carries on against ${runInfo.tenantName}.`
+                    : ""}
                 </p>
               )}
             </div>
-            {running && runInfo && (
-              <p className="text-xs text-muted-foreground">
-                Exporting {runInfo.user}
-                {runInfo.tenantName ? ` from ${runInfo.tenantName}` : ""}
-                {runInfo.fileName ? `, writing to ${runInfo.fileName}` : ""}.
-                {runInfo.tenantName && tenant && tenant.name !== runInfo.tenantName
-                  ? ` You have since switched to ${tenant.name}; this export carries on against ${runInfo.tenantName}.`
-                  : ""}
-              </p>
-            )}
           </CardContent>
         </Card>
-      </div>
+      </PageBody>
     </>
   );
 }

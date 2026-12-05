@@ -10,7 +10,6 @@ import {
 } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
-import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -20,7 +19,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { PageHeader } from "@/components/page-header";
+import { PageBody, PageHeader } from "@/components/page-header";
 import { FeedbackAlert } from "@/components/feedback-alert";
 import {
   Layers,
@@ -150,13 +149,13 @@ export default function BulkOperations() {
     }
     if (parsed.length === 0) {
       setRows([]);
-      setParseError("No data rows found");
+      setParseError("No data rows found.");
       return;
     }
     if (parsed.length > MAX_ROWS) {
       setRows([]);
       setParseError(
-        `Too many rows (${parsed.length.toLocaleString()}). The limit is ${MAX_ROWS} per run — split the file and run in batches.`
+        `Too many rows (${parsed.length.toLocaleString()}). The limit is ${MAX_ROWS} per run: split the file and run it in parts.`
       );
       return;
     }
@@ -192,7 +191,7 @@ export default function BulkOperations() {
     if (!file) return;
     if (file.size > MAX_FILE_BYTES) {
       setParseError(
-        `File is ${(file.size / (1024 * 1024)).toFixed(1)} MB — the limit is 1 MB (that's far past the ${MAX_ROWS}-row cap anyway).`
+        `The file is ${(file.size / (1024 * 1024)).toFixed(1)} MB. The limit is 1 MB, far more than ${MAX_ROWS} rows need.`
       );
       return;
     }
@@ -268,7 +267,7 @@ export default function BulkOperations() {
           if (result.success) {
             status = "success";
           } else {
-            error = result.error || `HTTP ${res.status}`;
+            error = result.error || `The server answered ${res.status}`;
           }
         } catch {
           if (ac.signal.aborted) {
@@ -279,7 +278,7 @@ export default function BulkOperations() {
             error =
               "Cut off while this row was running: it may or may not have been done. Check before running it again.";
           } else {
-            error = "Failed to connect to the API";
+            error = "Could not reach the server.";
           }
         }
         setRows((prev) =>
@@ -317,21 +316,21 @@ export default function BulkOperations() {
     );
   };
 
+  // One indicator per row. An invalid row has its badge, so no icon as well.
   const statusIcon = (s: RowStatus) => {
     switch (s) {
       case "success":
-        return <CheckCircle2 className="h-4 w-4 text-success shrink-0" />;
+        return <CheckCircle2 className="size-4 shrink-0 text-success" />;
       case "error":
+        return <XCircle className="size-4 shrink-0 text-danger" />;
       case "invalid":
-        return <XCircle className="h-4 w-4 text-danger shrink-0" />;
+        return <span aria-hidden className="size-4 shrink-0" />;
       case "unknown":
-        return <AlertTriangle className="h-4 w-4 text-warning shrink-0" />;
+        return <AlertTriangle className="size-4 shrink-0 text-warning" />;
       case "running":
-        return (
-          <Loader2 className="h-4 w-4 animate-spin text-info shrink-0" />
-        );
+        return <Loader2 className="size-4 shrink-0 animate-spin text-info" />;
       default:
-        return <Circle className="h-4 w-4 text-muted-foreground/40 shrink-0" />;
+        return <Circle className="size-4 shrink-0 text-muted-foreground/40" />;
     }
   };
 
@@ -339,25 +338,25 @@ export default function BulkOperations() {
     <>
       <PageHeader
         title="Bulk Operations"
-        description="Paste or upload a CSV and run one operation across many users — with per-row validation before anything fires, and per-row results after."
+        description="Run one operation across many users from a CSV: every row is checked before anything runs and gets its own result."
       />
 
-      <FeedbackAlert message={message} className="mb-6" />
+      <PageBody>
+        <FeedbackAlert message={message} />
 
-      <div className="space-y-6">
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <Layers className="h-5 w-5" />
-              Operation & Input
+              <Layers />
+              Operation and input
             </CardTitle>
             <CardDescription>
-              Each row calls the same API the dedicated page uses, so every row
-              is validated server-side and lands in the audit log individually.
+              Each row is checked again as it runs and recorded in the audit log
+              on its own.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
-            <div className="space-y-2 max-w-md">
+            <div className="max-w-md space-y-2">
               <Label>Operation</Label>
               <Select
                 value={operation}
@@ -400,7 +399,7 @@ export default function BulkOperations() {
                 disabled={running}
                 className="font-mono text-xs"
               />
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -417,23 +416,18 @@ export default function BulkOperations() {
                   onClick={() => fileInputRef.current?.click()}
                   disabled={running}
                 >
-                  <Upload className="h-4 w-4" />
+                  <Upload />
                   Upload CSV file
                 </Button>
                 <p className="text-xs text-muted-foreground">
-                  Up to {MAX_ROWS} rows per run. A header row is skipped
-                  automatically.
+                  Up to {MAX_ROWS} rows per run. A header row is skipped.
                 </p>
               </div>
             </div>
 
-            {parseError && (
-              <Alert variant="destructive">
-                <AlertDescription>
-                  {parseError}
-                </AlertDescription>
-              </Alert>
-            )}
+            <FeedbackAlert
+              message={parseError ? { type: "error", text: parseError } : null}
+            />
           </CardContent>
         </Card>
 
@@ -458,23 +452,19 @@ export default function BulkOperations() {
                   }}
                   disabled={validCount === 0 || running}
                 >
-                  {running ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Play className="h-4 w-4" />
-                  )}
+                  {running ? <Loader2 className="animate-spin" /> : <Play />}
                   Run {validCount} row{validCount === 1 ? "" : "s"}
                 </Button>
                 {running && (
                   <Button variant="outline" onClick={cancelRun} disabled={stopping}>
-                    <X className="h-4 w-4" />
+                    <X />
                     {stopping ? "Stopping after this row…" : "Cancel"}
                   </Button>
                 )}
                 {(ran || errorCount > 0) && (
-                  <Button variant="secondary" onClick={exportResults}>
-                    <Download className="h-4 w-4" />
-                    Export results CSV
+                  <Button variant="outline" onClick={exportResults}>
+                    <Download />
+                    Export CSV
                   </Button>
                 )}
               </div>
@@ -483,21 +473,21 @@ export default function BulkOperations() {
                 {rows.map((r) => (
                   <div
                     key={r.index}
-                    className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 rounded-lg border bg-muted/30"
+                    className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border bg-muted/30 px-3 py-2"
                   >
                     {statusIcon(r.status)}
-                    <span className="text-xs text-muted-foreground w-8 shrink-0">
+                    <span className="w-8 shrink-0 text-xs text-muted-foreground">
                       {r.index + 1}
                     </span>
-                    <span className="text-sm font-mono truncate">
+                    <span
+                      className="truncate font-mono text-sm"
+                      title={r.cells.join(", ")}
+                    >
                       {r.cells.join(", ")}
                     </span>
                     {r.status === "invalid" && (
-                      <Badge
-                        variant="outline"
-                        className="ml-auto shrink-0 border-danger/40 text-danger-fg"
-                      >
-                        invalid
+                      <Badge variant="destructive" className="ml-auto">
+                        Invalid
                       </Badge>
                     )}
                     {r.error && (
@@ -512,7 +502,7 @@ export default function BulkOperations() {
             </CardContent>
           </Card>
         )}
-      </div>
+      </PageBody>
 
       <ConfirmActionDialog
         open={confirmOpen}

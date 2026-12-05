@@ -4,23 +4,25 @@ import { useEffect, useRef, useState } from "react";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
-import { Alert, AlertDescription } from "@/components/ui/alert";
-import { PageHeader } from "@/components/page-header";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { FeedbackAlert } from "@/components/feedback-alert";
+import { MoreInfo } from "@/components/more-info";
 import {
   Upload,
   Loader2,
   StopCircle,
   AlertTriangle,
-  CheckCircle2,
   FileUp,
+  Info,
   RotateCcw,
+  SkipForward,
 } from "lucide-react";
 import {
   tfetch,
@@ -181,7 +183,9 @@ async function* readLines(
 }
 
 const NOT_AN_EXPORT =
-  "This file isn't a mailbox export — its header is missing or unrecognised.";
+  "This file isn't a mailbox export: its first line is missing or not recognised.";
+const UNREADABLE_FILE =
+  "Could not read this file. Choose a .ndjson file made by Mailbox Export.";
 
 /** Read and check the export header (the first line). */
 async function readHeader(
@@ -195,17 +199,14 @@ async function readHeader(
   }
   if (line === LINE_TOO_LONG) {
     return {
-      error: `${NOT_AN_EXPORT} Its first line is longer than any export header.`,
+      error: "This file isn't a mailbox export: its first line is far too long.",
     };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(line ?? "");
   } catch {
-    return {
-      error:
-        "Couldn't read the export header. Make sure you selected a .ndjson file produced by Mailbox Export.",
-    };
+    return { error: UNREADABLE_FILE };
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return { error: NOT_AN_EXPORT };
@@ -218,7 +219,7 @@ async function readHeader(
     };
   }
   if (typeof h.sourceUser !== "string" || !h.sourceUser.trim()) {
-    return { error: "The export header doesn't say which mailbox it came from." };
+    return { error: "This export doesn't say which mailbox it came from." };
   }
   const labels: GmailLabel[] = [];
   let badLabels = 0;
@@ -265,7 +266,7 @@ function parseMessageLine(
   }
   const m = parsed as Record<string, unknown>;
   if (typeof m.raw !== "string" || !m.raw) {
-    return { error: "message has no raw content" };
+    return { error: "the message has no content" };
   }
   return {
     raw: m.raw,
@@ -363,6 +364,9 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 
 const isAbort = (e: unknown) =>
   e instanceof DOMException && e.name === "AbortError";
+
+/** `text` with exactly one full stop at the end, however it arrived. */
+const sentence = (text: string) => `${text.replace(/[.\s]+$/, "")}.`;
 
 
 interface AuditEntry {
@@ -563,9 +567,7 @@ export default function MailboxImport() {
       else setHeader(result.header);
     } catch (e) {
       if (seq !== pickSeq.current || isAbort(e)) return;
-      setParseError(
-        "Couldn't read the export header. Make sure you selected a .ndjson file produced by Mailbox Export."
-      );
+      setParseError(UNREADABLE_FILE);
     }
   };
 
@@ -722,7 +724,7 @@ export default function MailboxImport() {
             return {
               ok: false,
               reason: answeredSince
-                ? `the connection dropped while ${range} were being sent, and the server has no record of them. They were probably not stored — unless Open Admin's server stopped part-way through them`
+                ? `the connection dropped while ${range} were being sent, and the server has no record of them. They were probably not stored, unless Open Admin's server stopped part-way through them`
                 : `the connection dropped while ${range} were being sent, and Open Admin's server hasn't answered since`,
             };
           }
@@ -821,7 +823,7 @@ export default function MailboxImport() {
           } else if (data.success && data.data) {
             attempt = { kind: "ok", outcome: data.data as BatchOutcome };
           } else {
-            const message = data.error || `Import batch failed (HTTP ${res.status})`;
+            const message = data.error || `The import request failed (HTTP ${res.status})`;
             attempt =
               res.status === 429
                 ? { kind: "busy", message }
@@ -867,7 +869,7 @@ export default function MailboxImport() {
           };
         }
         const wait = RETRY_DELAYS_MS[attempts++];
-        showProgress(`${attempt.message} Trying again in ${Math.round(wait / 1000)} s…`);
+        showProgress(`${sentence(attempt.message)} Trying again in ${Math.round(wait / 1000)} s…`);
         await sleep(wait, signal);
       }
     };
@@ -961,11 +963,11 @@ export default function MailboxImport() {
             }
             break;
           }
-          failure = labelData?.error || `Failed to prepare labels (HTTP ${labelRes.status})`;
+          failure = labelData?.error || `Could not prepare the labels (HTTP ${labelRes.status})`;
           retryable = labelData === null || labelRes.status === 429 || labelRes.status >= 500;
         } catch (e) {
           if (isAbort(e)) throw e;
-          failure = "Failed to connect to the API";
+          failure = "Could not reach the server.";
           retryable = true;
         }
         if (!retryable || attempt >= RETRY_DELAYS_MS.length) {
@@ -973,7 +975,7 @@ export default function MailboxImport() {
           break;
         }
         const wait = RETRY_DELAYS_MS[attempt];
-        showProgress(`${failure} Trying again in ${Math.round(wait / 1000)} s…`);
+        showProgress(`${sentence(failure)} Trying again in ${Math.round(wait / 1000)} s…`);
         await sleep(wait, signal);
       }
 
@@ -1021,7 +1023,7 @@ export default function MailboxImport() {
             // Counted as a failure rather than dropped silently, so the
             // summary stays honest.
             badSinceCommit++;
-            noteError(`Line ${lineNo.toLocaleString()}: ${msg.error} — skipped`);
+            noteError(`Line ${lineNo.toLocaleString()}: ${msg.error}, skipped`);
             showProgress();
             continue;
           }
@@ -1054,7 +1056,7 @@ export default function MailboxImport() {
         }
       }
     } catch (e) {
-      if (!isAbort(e)) stopReason = "Failed to read the file or reach the API";
+      if (!isAbort(e)) stopReason = "Could not read the file or reach the server";
     }
 
     // Cancel (or leaving the page) can interrupt a batch in flight. The
@@ -1062,7 +1064,7 @@ export default function MailboxImport() {
     // look that up rather than guess.
     const interrupted = inFlight as { batch: PendingMessage[]; lastLine: number } | null;
     if (interrupted && alive.current && auditBaseline !== null) {
-      showProgress("Cancelling — checking which messages of the last batch were stored…");
+      showProgress("Cancelling. Checking which of the last messages sent were stored…");
       const checkAc = new AbortController();
       abortRef.current = checkAc;
       try {
@@ -1140,7 +1142,7 @@ export default function MailboxImport() {
     setRunning(false);
     setProgress(null);
     setErrors(collectedErrors);
-    if (stopReason && !uncertain) setError(`Import stopped: ${stopReason}.`);
+    if (stopReason && !uncertain) setError(sentence(`Import stopped: ${stopReason}`));
     setSummary({
       target: p.target,
       tenantName: tenant?.name ?? null,
@@ -1172,10 +1174,10 @@ export default function MailboxImport() {
 
   let summaryText = "";
   if (summary) {
-    const into = ` into ${summary.target}${summary.tenantName ? ` (${summary.tenantName})` : ""}`;
-    const counts = `inserted ${msgs(summary.inserted)}${
+    const to = ` to ${summary.target}${summary.tenantName ? ` (${summary.tenantName})` : ""}`;
+    const counts = `${msgs(summary.inserted)} added${to}${
       summary.failed > 0 ? `, ${summary.failed.toLocaleString()} failed` : ""
-    }${into}`;
+    }`;
     const earlier =
       summary.priorInserted > 0
         ? ` That includes ${msgs(summary.priorInserted)} from the earlier run.`
@@ -1183,26 +1185,30 @@ export default function MailboxImport() {
     if (summary.complete) {
       summaryText =
         summary.failed > 0 && summary.inserted === 0
-          ? `Import finished, but every message failed — ${counts}.${earlier}`
+          ? `Import finished, but every message failed: ${counts}.${earlier}`
           : summary.failed > 0
-            ? `Import finished with failures — ${counts}.${earlier}`
+            ? `Import finished with failures: ${counts}.${earlier}`
             : summary.inserted === 0
-              ? `Import finished — the file had no messages to insert${into}.`
-              : `Import complete — ${counts}.${earlier}`;
+              ? `Import finished: the file had no messages to add${to}.`
+              : `Import complete: ${counts}.${earlier}`;
     } else {
+      // A stop with a known reason and nothing in doubt has its own error
+      // banner above this one, which already says the import stopped and why.
       const how = summary.cancelled
-        ? "Import cancelled"
-        : summary.uncertain && summary.stopReason
-          ? `Import stopped: ${summary.stopReason}`
-          : "Import stopped";
-      summaryText = `${how} — ${counts} so far.${earlier} Every line up to ${summary.doneThrough.toLocaleString()} is done.`;
+        ? "Import cancelled. "
+        : !summary.stopReason
+          ? "Import stopped. "
+          : summary.uncertain
+            ? `${sentence(`Import stopped: ${summary.stopReason}`)} `
+            : "";
+      summaryText = `${how}${counts} so far.${earlier} Every line up to ${summary.doneThrough.toLocaleString()} is done.`;
       if (summary.uncertain) {
         summaryText += ` Lines ${summary.uncertain.from.toLocaleString()}–${summary.uncertain.to.toLocaleString()} (${msgs(summary.uncertain.count)}) were being sent when it stopped, so some of them may already be in the mailbox.`;
       }
     }
     if (summary.withoutLabels > 0) {
       const one = summary.withoutLabels === 1;
-      summaryText += ` ${msgs(summary.withoutLabels)} ${one ? "was" : "were"} stored without any of ${one ? "its" : "their"} labels — not even Inbox or Unread — because Gmail refused ${one ? "it" : "them"} with labels.`;
+      summaryText += ` ${msgs(summary.withoutLabels)} ${one ? "was" : "were"} added without any of ${one ? "its" : "their"} labels, not even Inbox or Unread, because Gmail refused ${one ? "it" : "them"} with labels.`;
     }
     if (summary.unmapped && summary.unmapped.count > 0) {
       const u = summary.unmapped;
@@ -1213,50 +1219,71 @@ export default function MailboxImport() {
   }
 
   const canStart = !!file && !!header && validTarget;
+  const targetIncomplete = targetUser.trim() !== "" && !validTarget;
+  // This file has already gone into this mailbox in full: the warning below
+  // says so in place of the general one.
+  const alreadyImported = !!saved && saved.complete && !running;
+  const resumable = saved && !saved.complete && !running ? saved : null;
 
   return (
     <>
       <PageHeader
         title="Mailbox Import"
-        description="Restore a mailbox export into another user's Gmail. Messages are inserted with their original dates and labels recreated by name."
+        description="Add the messages from a Mailbox Export file to a user's Gmail mailbox, with their original dates and labels."
       />
 
-      {error && (
-        <Alert variant="destructive" className="mb-6">
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
-      )}
+      <PageBody width="narrow">
+        <FeedbackAlert message={error ? { type: "error", text: error } : null} />
+        <FeedbackAlert
+          message={
+            summary
+              ? { type: summaryWarn ? "warning" : "success", text: summaryText }
+              : null
+          }
+        />
+        {errors.length > 0 && (
+          <Alert variant="warning">
+            <AlertTriangle />
+            <AlertTitle>
+              {errors.length >= 50
+                ? "The first 50 errors"
+                : `${errors.length} error${errors.length === 1 ? "" : "s"}`}
+            </AlertTitle>
+            <AlertDescription>
+              <ul className="max-h-40 list-disc space-y-0.5 overflow-y-auto pl-4 text-xs">
+                {errors.map((e, i) => (
+                  <li key={i} className="break-words">
+                    {e}
+                  </li>
+                ))}
+              </ul>
+            </AlertDescription>
+          </Alert>
+        )}
 
-      {summary && (
-        <Alert variant={summaryWarn ? "warning" : "success"} className="mb-6">
-          {summaryWarn ? <AlertTriangle /> : <CheckCircle2 />}
-          <AlertDescription>{summaryText}</AlertDescription>
-        </Alert>
-      )}
-
-      <div className="max-w-2xl space-y-6">
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <Upload className="h-5 w-5" />
-              Restore an export
+              <Upload />
+              Import a mailbox export
             </CardTitle>
-            <CardDescription>
-              Select a <code>.ndjson</code> file from Mailbox Export and choose
-              the mailbox to restore it into. Messages are added directly via
-              IMAP-style insert — no re-delivery, no spam reclassification.
-            </CardDescription>
           </CardHeader>
-          <CardContent className="space-y-4">
+          <CardContent className="space-y-6">
             <div className="space-y-2">
-              <Label htmlFor="target">Target User</Label>
+              <Label htmlFor="target">Mailbox to import into</Label>
               <Input
                 id="target"
-                placeholder="restore-into@yourdomain.com"
+                placeholder="user@yourdomain.com"
                 value={targetUser}
                 onChange={(e) => setTargetUser(e.target.value)}
                 disabled={running}
+                aria-describedby={targetIncomplete ? "target-hint" : undefined}
               />
+              {targetIncomplete && (
+                <p id="target-hint" className="text-xs text-muted-foreground">
+                  Enter the full address, such as user@yourdomain.com.
+                </p>
+              )}
             </div>
 
             <div className="space-y-2">
@@ -1282,12 +1309,19 @@ export default function MailboxImport() {
                   onClick={() => fileInputRef.current?.click()}
                   disabled={running}
                 >
-                  <FileUp className="h-4 w-4 mr-1.5" />
+                  <FileUp />
                   Choose file
                 </Button>
-                {file && (
-                  <span className="text-xs text-muted-foreground truncate">
+                {file ? (
+                  <span
+                    className="min-w-0 truncate text-xs text-muted-foreground"
+                    title={file.name}
+                  >
                     {file.name} ({(file.size / (1024 * 1024)).toFixed(1)} MB)
+                  </span>
+                ) : (
+                  <span className="text-xs text-muted-foreground">
+                    The .ndjson file from Mailbox Export
                   </span>
                 )}
               </div>
@@ -1295,25 +1329,25 @@ export default function MailboxImport() {
 
             {parseError && (
               <Alert variant="destructive">
-                <AlertTriangle className="h-4 w-4 text-danger" />
+                <AlertTriangle />
                 <AlertDescription>{parseError}</AlertDescription>
               </Alert>
             )}
 
             {header && (
-              <div className="rounded-md border bg-muted/30 p-3 text-sm space-y-1">
+              <div className="space-y-1 rounded-lg border bg-muted/30 p-3 text-sm">
                 <p>
-                  <span className="text-muted-foreground">Source mailbox:</span>{" "}
+                  <span className="text-muted-foreground">Exported from:</span>{" "}
                   <span className="font-medium">{header.sourceUser}</span>
                 </p>
                 {header.exportedAt && (
                   <p>
-                    <span className="text-muted-foreground">Exported:</span>{" "}
+                    <span className="text-muted-foreground">Exported on:</span>{" "}
                     {new Date(header.exportedAt).toLocaleString()}
                   </p>
                 )}
                 <p>
-                  <span className="text-muted-foreground">Labels in export:</span>{" "}
+                  <span className="text-muted-foreground">Labels:</span>{" "}
                   {header.labels.length}
                   {header.badLabels > 0
                     ? ` (${header.badLabels} unreadable, will be skipped)`
@@ -1322,134 +1356,121 @@ export default function MailboxImport() {
               </div>
             )}
 
-            {saved && !running && (
-              <div
-                className={`rounded-md border p-3 text-sm space-y-2 ${
-                  saved.complete
-                    ? "border-warning/30 bg-warning/8 text-warning-fg"
-                    : "bg-muted/30"
-                }`}
-              >
-                {saved.complete ? (
+            {resumable && (
+              <Alert variant={resumable.inFlight ? "warning" : "info"}>
+                {resumable.inFlight ? <AlertTriangle /> : <Info />}
+                <AlertDescription>
                   <p>
-                    This file was already imported into {target} on{" "}
-                    {new Date(saved.updatedAt).toLocaleString()} (
-                    {msgs(saved.inserted)} inserted). Importing it again
-                    inserts a second copy of every message.
+                    An earlier import of this file into {target} stopped after
+                    line {(resumable.nextLine - 1).toLocaleString()} (
+                    {msgs(resumable.inserted)} added
+                    {resumable.failed > 0
+                      ? `, ${resumable.failed.toLocaleString()} failed`
+                      : ""}
+                    ). Resuming does not send those lines again.
                   </p>
-                ) : (
-                  <>
+                  {resumable.inFlight && (
                     <p>
-                      An earlier import of this file into {target} stopped
-                      after line {(saved.nextLine - 1).toLocaleString()} (
-                      {msgs(saved.inserted)} inserted
-                      {saved.failed > 0 ? `, ${saved.failed.toLocaleString()} failed` : ""}
-                      ). Resuming never sends those lines again.
+                      Lines {resumable.inFlight.from.toLocaleString()}–
+                      {resumable.inFlight.to.toLocaleString()} (
+                      {msgs(resumable.inFlight.count)}) were being sent when
+                      it stopped, and Open Admin can&apos;t tell whether they
+                      were added. Resuming from line{" "}
+                      {resumable.nextLine.toLocaleString()} sends them again,
+                      so some may arrive twice. Resuming from line{" "}
+                      {(resumable.inFlight.to + 1).toLocaleString()} skips
+                      them, so some may be missing.
                     </p>
-                    {saved.inFlight && (
-                      <p className="text-xs text-warning-fg">
-                        Lines {saved.inFlight.from.toLocaleString()}–
-                        {saved.inFlight.to.toLocaleString()} (
-                        {msgs(saved.inFlight.count)}) were being sent when it
-                        stopped, and Open Admin can&apos;t tell whether they
-                        were stored. Resuming from line{" "}
-                        {saved.nextLine.toLocaleString()} sends them again
-                        (possible duplicates); skipping them may leave them
-                        out.
-                      </p>
-                    )}
-                    <div className="flex flex-wrap gap-2">
-                      <Button size="sm" onClick={() => review("resume")}>
-                        <RotateCcw className="h-3.5 w-3.5 mr-1.5" />
-                        Resume from line {saved.nextLine.toLocaleString()}
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <Button size="sm" onClick={() => review("resume")}>
+                      <RotateCcw />
+                      Review &amp; resume from line{" "}
+                      {resumable.nextLine.toLocaleString()}
+                    </Button>
+                    {resumable.inFlight && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => review("resume-skip")}
+                      >
+                        <SkipForward />
+                        Review &amp; resume from line{" "}
+                        {(resumable.inFlight.to + 1).toLocaleString()}
                       </Button>
-                      {saved.inFlight && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => review("resume-skip")}
-                        >
-                          Resume from line{" "}
-                          {(saved.inFlight.to + 1).toLocaleString()} (skip
-                          them)
-                        </Button>
-                      )}
-                    </div>
-                  </>
-                )}
-              </div>
+                    )}
+                  </div>
+                </AlertDescription>
+              </Alert>
             )}
 
-            <Alert variant="warning">
-              <AlertTriangle className="h-4 w-4 text-warning" />
-              <AlertDescription>
-                Importing is not idempotent — running it twice inserts duplicate
-                copies of every message. Import into a fresh or intended mailbox,
-                and only once. If an import stops, resume it from where it
-                stopped rather than starting over.
-              </AlertDescription>
-            </Alert>
+            <div className="space-y-3">
+              <Alert variant="warning">
+                <AlertTriangle />
+                <AlertDescription>
+                  {alreadyImported && saved
+                    ? `This file was already imported into ${target} on ${new Date(
+                        saved.updatedAt
+                      ).toLocaleString()} (${msgs(saved.inserted)} added). Importing it again adds a second copy of every message.`
+                    : "Importing the same file twice puts two copies of every message in the mailbox."}
+                </AlertDescription>
+              </Alert>
+              <MoreInfo label="How messages are added">
+                <p>
+                  Messages go straight into the mailbox with their original
+                  dates, and labels are recreated by name. Nothing is
+                  delivered again, nobody is notified, and Gmail does not
+                  check the messages for spam again.
+                </p>
+              </MoreInfo>
+            </div>
 
-            <div className="flex items-center gap-3">
-              {!running ? (
-                <Button
-                  variant={saved && !saved.complete ? "outline" : "default"}
-                  onClick={() => review("fresh")}
-                  disabled={!canStart}
-                >
-                  <Upload className="h-4 w-4 mr-1.5" />
-                  {saved ? "Review & import from the start" : "Review & Import"}
-                </Button>
-              ) : (
-                <Button variant="outline" onClick={cancel}>
-                  <StopCircle className="h-4 w-4 mr-1.5" />
-                  Cancel
-                </Button>
-              )}
-              {running && progress && (
-                <p className="text-xs text-muted-foreground flex items-center gap-1.5">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Imported {progress.inserted.toLocaleString()} message
-                  {progress.inserted === 1 ? "" : "s"}
-                  {progress.failed > 0
-                    ? ` · ${progress.failed.toLocaleString()} failed`
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-3">
+                {!running ? (
+                  <Button
+                    variant={resumable ? "outline" : "default"}
+                    onClick={() => review("fresh")}
+                    disabled={!canStart}
+                  >
+                    <Upload />
+                    {saved ? "Review & import from the start" : "Review & import"}
+                  </Button>
+                ) : (
+                  <Button variant="outline" onClick={cancel}>
+                    <StopCircle />
+                    Cancel
+                  </Button>
+                )}
+                {running && progress && (
+                  <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <Loader2 className="size-3.5 animate-spin" />
+                    Imported {progress.inserted.toLocaleString()} message
+                    {progress.inserted === 1 ? "" : "s"}
+                    {progress.failed > 0
+                      ? ` · ${progress.failed.toLocaleString()} failed`
+                      : ""}
+                    {progress.doneThrough > 1
+                      ? ` · done through line ${progress.doneThrough.toLocaleString()}`
+                      : ""}
+                  </p>
+                )}
+              </div>
+              {running && (
+                <p className="text-xs text-muted-foreground">
+                  {progress?.note ? `${progress.note} ` : ""}
+                  {runTenantName
+                    ? `Importing into ${target || "the mailbox"} in ${runTenantName}.`
                     : ""}
-                  {progress.doneThrough > 1
-                    ? ` · done through line ${progress.doneThrough.toLocaleString()}`
+                  {runTenantName && tenant && tenant.name !== runTenantName
+                    ? ` You have since switched to ${tenant.name}; this import carries on against ${runTenantName}.`
                     : ""}
                 </p>
               )}
             </div>
-            {running && (
-              <p className="text-xs text-muted-foreground">
-                {progress?.note ? `${progress.note} ` : ""}
-                {runTenantName
-                  ? `Importing into ${target || "the target"} in ${runTenantName}.`
-                  : ""}
-                {runTenantName && tenant && tenant.name !== runTenantName
-                  ? ` You have since switched to ${tenant.name}; this import carries on against ${runTenantName}.`
-                  : ""}
-              </p>
-            )}
-
-            {errors.length > 0 && (
-              <div className="rounded-md border border-warning/30 bg-warning/8 p-3 text-xs text-warning-fg space-y-1">
-                <p className="font-medium">
-                  {errors.length} message error
-                  {errors.length === 1 ? "" : "s"} (first {Math.min(errors.length, 50)} shown):
-                </p>
-                <ul className="list-disc pl-4 space-y-0.5 max-h-40 overflow-y-auto">
-                  {errors.map((e, i) => (
-                    <li key={i} className="break-words">
-                      {e}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
           </CardContent>
         </Card>
-      </div>
+      </PageBody>
 
       {plan && (
         <ConfirmActionDialog
@@ -1459,23 +1480,29 @@ export default function MailboxImport() {
             setPlan(null);
             setDialogError(null);
           }}
-          title={plan.startLine > 2 ? "Resume mailbox import" : "Import mailbox into target"}
+          title={plan.startLine > 2 ? "Resume mailbox import" : "Import mailbox"}
           summary={
             plan.startLine > 2
-              ? `Insert the rest of ${plan.header.sourceUser}'s export into ${plan.target}, starting at line ${plan.startLine.toLocaleString()}.`
-              : `Insert every message from ${plan.header.sourceUser}'s export into ${plan.target}.`
+              ? `Add the rest of ${plan.header.sourceUser}'s export to ${plan.target}, starting at line ${plan.startLine.toLocaleString()}.`
+              : `Add every message from ${plan.header.sourceUser}'s export to ${plan.target}.`
           }
           tenant={
             tenant ? { name: tenant.name, adminEmail: tenant.adminEmail } : null
           }
           severity="high"
           confirmPhrase={plan.target}
-          confirmLabel={plan.startLine > 2 ? "Resume import" : "Import mailbox"}
+          confirmLabel={
+            dialogError
+              ? "Try again"
+              : plan.startLine > 2
+                ? "Resume import"
+                : "Import mailbox"
+          }
           busy={running}
           changes={[
-            { label: "Source export", after: plan.header.sourceUser },
+            { label: "Exported from", after: plan.header.sourceUser },
             {
-              label: "Target mailbox (messages inserted here)",
+              label: "Mailbox to import into",
               after: plan.target,
               emphasis: true,
             },
@@ -1483,7 +1510,7 @@ export default function MailboxImport() {
               ? [
                   {
                     label: "Starts at",
-                    after: `line ${plan.startLine.toLocaleString()} — ${msgs(plan.priorInserted)} already inserted are not sent again`,
+                    after: `line ${plan.startLine.toLocaleString()}. The ${msgs(plan.priorInserted)} already added are not sent again`,
                   },
                 ]
               : []),
@@ -1491,23 +1518,22 @@ export default function MailboxImport() {
               ? [
                   {
                     label: "Skipped",
-                    after: `lines ${plan.skippedUncertain.from.toLocaleString()}–${plan.skippedUncertain.to.toLocaleString()}, which may or may not have been stored`,
+                    after: `lines ${plan.skippedUncertain.from.toLocaleString()}–${plan.skippedUncertain.to.toLocaleString()}, which may or may not have been added`,
                   },
                 ]
               : []),
             { label: "Labels", after: `${plan.header.labels.length} recreated by name` },
-            { label: "Message dates", after: "Preserved from each message's Date header" },
+            { label: "Message dates", after: "Each message keeps its original date" },
           ]}
           warnings={
             <span>
-              This <strong>adds</strong> messages to {plan.target} — it never
-              deletes existing mail, but importing the same lines twice creates
-              duplicates.
+              This adds messages to {plan.target} and never deletes existing
+              mail. Importing the same messages twice leaves two copies of
+              each.
               {plan.startLine <= 2 && saved
-                ? " An earlier import of this file into this mailbox is on record: starting over sends every line again."
+                ? " An earlier import of this file into this mailbox is on record: starting again sends every message again."
                 : ""}{" "}
-              Inserted messages are not re-delivered and won&apos;t notify
-              anyone.
+              Nothing is delivered again and nobody is notified.
             </span>
           }
           error={dialogError}

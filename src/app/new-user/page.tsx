@@ -21,7 +21,10 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
-import { PageHeader } from "@/components/page-header";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Checkbox } from "@/components/ui/checkbox";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { MoreInfo } from "@/components/more-info";
 import { FeedbackAlert, type Feedback } from "@/components/feedback-alert";
 import { CopyButton } from "@/components/copy-button";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
@@ -77,6 +80,12 @@ const JSON_POST = {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * The body of a result panel: the password, the groups and the button to
+ * clear it, in the alert's text column under its title.
+ */
+const RESULT_BODY = "col-start-2 mt-3 min-w-0 space-y-4";
+
 /** "Zoë Müller-Smith" → "zoe.mullersmith". Only a suggestion; it stays editable. */
 function suggestUsername(first: string, last: string): string {
   const clean = (s: string) =>
@@ -130,7 +139,7 @@ function TemporaryPassword({
       <div className="flex flex-wrap items-center gap-2">
         <code
           data-testid={testId}
-          className="rounded-md border bg-background px-3 py-1.5 font-mono text-sm tracking-wide select-all"
+          className="rounded-md border bg-background px-3 py-1.5 font-mono text-sm tracking-wide text-foreground select-all"
         >
           {password}
         </code>
@@ -403,376 +412,359 @@ export default function NewUser() {
   const groupsBusy = groupRows.some((r) => r.status === "adding" || r.status === "waiting");
 
   return (
-    <div>
+    <>
       <PageHeader
         title="New User"
-        description="Create an account for someone joining, add them to their groups, and hand over a temporary password. Or reset the password of someone who can't sign in."
+        description="Create an account for someone joining, or reset the password of someone who cannot sign in."
       />
 
-      <div className="grid gap-6 lg:grid-cols-5">
-        <Card className="lg:col-span-3" data-testid="new-user-card">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <UserPlus className="h-5 w-5" />
-              Create an account
-            </CardTitle>
-            <CardDescription>
-              Uses one licence. Nothing is created until you confirm on the next
-              screen.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-5">
-            {created && (
-              <div
-                data-testid="new-user-result"
-                className="space-y-4 rounded-lg border border-success/25 bg-success/8 p-4"
-              >
-                <div className="flex items-start gap-2">
-                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-success" />
-                  <div className="min-w-0">
-                    <p className="font-medium break-all">{created.primaryEmail} was created</p>
-                    <p className="text-xs text-muted-foreground">
-                      In {created.orgUnitPath === "/" ? "the top-level organisation" : created.orgUnitPath}
-                    </p>
+      <PageBody>
+        <div className="grid gap-6 lg:grid-cols-5">
+          <Card className="lg:col-span-3" data-testid="new-user-card">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <UserPlus />
+                Create an account
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-5">
+              {created && (
+                <Alert variant="success" data-testid="new-user-result">
+                  <CheckCircle2 />
+                  <AlertTitle className="break-all">
+                    {created.primaryEmail} was created
+                  </AlertTitle>
+                  <AlertDescription className="text-xs">
+                    In {created.orgUnitPath === "/" ? "the top-level organisation" : created.orgUnitPath}
+                  </AlertDescription>
+                  <div className={RESULT_BODY}>
+                    <TemporaryPassword
+                      email={created.primaryEmail}
+                      password={created.temporaryPassword}
+                      testId="new-user-password"
+                    />
+
+                    {groupRows.length > 0 && (
+                      <div className="space-y-2">
+                        <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                          Groups
+                        </p>
+                        <ul className="space-y-1.5" data-testid="new-user-groups">
+                          {groupRows.map((row, i) => (
+                            <li
+                              key={row.group}
+                              className="flex flex-wrap items-center gap-2 rounded-md border bg-background px-3 py-2 text-sm text-foreground"
+                            >
+                              <span className="min-w-0 flex-1 break-all">{row.group}</span>
+                              {row.status === "waiting" && <Badge variant="secondary">Waiting</Badge>}
+                              {row.status === "adding" && (
+                                <Badge variant="secondary">
+                                  <Loader2 className="animate-spin" />
+                                  Adding
+                                </Badge>
+                              )}
+                              {row.status === "added" && <Badge variant="success">Added</Badge>}
+                              {row.status === "already" && (
+                                <Badge variant="success">Already a member</Badge>
+                              )}
+                              {row.status === "failed" && (
+                                <>
+                                  <Badge variant="destructive">Not added</Badge>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    disabled={groupsBusy}
+                                    onClick={() =>
+                                      void addToGroups(
+                                        created.primaryEmail,
+                                        groupRows.map((r) => r.group),
+                                        tenantId,
+                                        runRef.current,
+                                        i
+                                      )
+                                    }
+                                  >
+                                    <RotateCcw />
+                                    Try again
+                                  </Button>
+                                  <p className="basis-full text-xs text-danger-fg break-words">
+                                    {row.error}
+                                  </p>
+                                </>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      // Clearing ends the run: the groups not yet added would
+                      // silently never be.
+                      disabled={groupsBusy}
+                      onClick={() => {
+                        runRef.current++;
+                        setCreated(null);
+                        setGroupRows([]);
+                      }}
+                    >
+                      I&apos;ve copied it, clear this
+                    </Button>
+                    {groupsBusy && (
+                      <p className="text-xs text-muted-foreground">
+                        Still adding the account to its groups. This can be cleared,
+                        and another account created, once that has finished.
+                      </p>
+                    )}
                   </div>
-                </div>
-
-                <TemporaryPassword
-                  email={created.primaryEmail}
-                  password={created.temporaryPassword}
-                  testId="new-user-password"
-                />
-
-                {groupRows.length > 0 && (
-                  <div className="space-y-2">
-                    <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                      Groups
-                    </p>
-                    <ul className="space-y-1.5" data-testid="new-user-groups">
-                      {groupRows.map((row, i) => (
-                        <li
-                          key={row.group}
-                          className="flex flex-wrap items-center gap-2 rounded-md border bg-background px-3 py-2 text-sm"
-                        >
-                          <span className="min-w-0 flex-1 break-all">{row.group}</span>
-                          {row.status === "waiting" && <Badge variant="secondary">Waiting</Badge>}
-                          {row.status === "adding" && (
-                            <Badge variant="secondary">
-                              <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-                              Adding
-                            </Badge>
-                          )}
-                          {row.status === "added" && <Badge variant="success">Added</Badge>}
-                          {row.status === "already" && (
-                            <Badge variant="success">Already a member</Badge>
-                          )}
-                          {row.status === "failed" && (
-                            <>
-                              <Badge variant="destructive">Not added</Badge>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                disabled={groupsBusy}
-                                onClick={() =>
-                                  void addToGroups(
-                                    created.primaryEmail,
-                                    groupRows.map((r) => r.group),
-                                    tenantId,
-                                    runRef.current,
-                                    i
-                                  )
-                                }
-                              >
-                                <RotateCcw className="mr-1 h-3 w-3" />
-                                Try again
-                              </Button>
-                              <p className="basis-full text-xs text-danger-fg break-words">
-                                {row.error}
-                              </p>
-                            </>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                <Button
-                  size="sm"
-                  variant="outline"
-                  // Clearing ends the run: the groups not yet added would
-                  // silently never be.
-                  disabled={groupsBusy}
-                  onClick={() => {
-                    runRef.current++;
-                    setCreated(null);
-                    setGroupRows([]);
-                  }}
-                >
-                  I&apos;ve copied it, clear this
-                </Button>
-                {groupsBusy && (
-                  <p className="text-xs text-muted-foreground">
-                    Still adding the account to its groups. This can be cleared,
-                    and another account created, once that has finished.
-                  </p>
-                )}
-              </div>
-            )}
-
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label htmlFor="givenName">First name</Label>
-                <Input
-                  id="givenName"
-                  value={givenName}
-                  maxLength={60}
-                  onChange={(e) => onNameChange(e.target.value, familyName)}
-                  placeholder="Jane"
-                  autoComplete="off"
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="familyName">Last name</Label>
-                <Input
-                  id="familyName"
-                  value={familyName}
-                  maxLength={60}
-                  onChange={(e) => onNameChange(givenName, e.target.value)}
-                  placeholder="Doe"
-                  autoComplete="off"
-                />
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="username">Email address</Label>
-              {loadingDomains ? (
-                <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  Loading domains...
-                </div>
-              ) : domainsError ? (
-                <FeedbackAlert message={{ type: "error", text: domainsError }} />
-              ) : domains.length === 0 ? (
-                <p className="text-sm text-muted-foreground">
-                  This tenant has no verified domain to create an account on.
-                </p>
-              ) : (
-                <div className="flex flex-wrap items-center gap-2">
-                  <Input
-                    id="username"
-                    className="min-w-40 flex-1"
-                    value={username}
-                    onChange={(e) => {
-                      setUsername(e.target.value);
-                      setUsernameEdited(e.target.value !== "");
-                    }}
-                    placeholder="jane.doe"
-                    autoComplete="off"
-                    spellCheck={false}
-                  />
-                  <span className="text-muted-foreground">@</span>
-                  {domains.length === 1 ? (
-                    <span className="text-sm font-medium" data-testid="new-user-domain">
-                      {domain}
-                    </span>
-                  ) : (
-                    <Select value={domain} onValueChange={(v) => v && setDomain(v)}>
-                      <SelectTrigger className="w-auto min-w-44" data-testid="new-user-domain">
-                        <SelectValue placeholder="Pick a domain..." />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {domains.map((d) => (
-                          <SelectItem key={d.domainName} value={d.domainName}>
-                            {d.domainName}
-                            {d.isPrimary ? " (primary)" : ""}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  )}
-                </div>
+                </Alert>
               )}
-            </div>
 
-            <div className="space-y-2">
-              <Label htmlFor="orgUnitPath">
-                Organisational unit{" "}
-                <span className="font-normal text-muted-foreground">(optional)</span>
-              </Label>
-              <Input
-                id="orgUnitPath"
-                value={orgUnitPath}
-                onChange={(e) => setOrgUnitPath(e.target.value)}
-                placeholder="/"
-                autoComplete="off"
-                spellCheck={false}
-              />
-              <p className="text-xs text-muted-foreground">
-                Leave it as <code className="font-mono">/</code> for the top level, or
-                type a path exactly as the Admin console shows it, like{" "}
-                <code className="font-mono">/Sales/EMEA</code>. It decides which
-                settings and licences the account gets.
-              </p>
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="groups">
-                Groups to join{" "}
-                <span className="font-normal text-muted-foreground">(optional)</span>
-              </Label>
-              <Textarea
-                id="groups"
-                value={groupsText}
-                onChange={(e) => setGroupsText(e.target.value)}
-                placeholder={`all-staff${domain ? `@${domain}` : ""}\nsales`}
-                spellCheck={false}
-              />
-              <p className="text-xs text-muted-foreground">
-                One per line. A name without @ is taken to be on{" "}
-                {domain || "the account's domain"}. They join as ordinary members,
-                right after the account is created.
-              </p>
-            </div>
-
-            {formProblem && (givenName || familyName || username) && (
-              <p className="text-xs text-muted-foreground" data-testid="new-user-problem">
-                {formProblem}
-              </p>
-            )}
-
-            <Button
-              className="w-full"
-              size="lg"
-              // A new account replaces the result above, which would stop the
-              // last one's group adds part-way without a word.
-              disabled={!!formProblem || loadingDomains || domains.length === 0 || groupsBusy}
-              onClick={() => {
-                setCreateError(null);
-                setCreateOpen(true);
-              }}
-            >
-              <UserPlus className="mr-2 h-4 w-4" />
-              Review &amp; create account
-            </Button>
-          </CardContent>
-        </Card>
-
-        <Card className="lg:col-span-2 self-start" data-testid="password-reset-card">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <KeyRound className="h-5 w-5" />
-              Reset a password
-            </CardTitle>
-            <CardDescription>
-              For someone who is locked out. They get a temporary password and
-              choose their own at the next sign-in.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            {resetResult && (
-              <div
-                data-testid="password-reset-result"
-                className="space-y-4 rounded-lg border border-success/25 bg-success/8 p-4"
-              >
-                <div className="flex items-start gap-2">
-                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-success" />
-                  <p className="min-w-0 font-medium break-all">
-                    Password reset for {resetResult.primaryEmail}
-                  </p>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="space-y-2">
+                  <Label htmlFor="givenName">First name</Label>
+                  <Input
+                    id="givenName"
+                    value={givenName}
+                    maxLength={60}
+                    onChange={(e) => onNameChange(e.target.value, familyName)}
+                    placeholder="Jane"
+                    autoComplete="off"
+                  />
                 </div>
-                <TemporaryPassword
-                  email={resetResult.primaryEmail}
-                  password={resetResult.temporaryPassword}
-                  testId="password-reset-password"
-                />
-                {resetResult.signedOut === true && (
-                  <p className="text-xs text-muted-foreground">
-                    They were also signed out everywhere. Google can take up to an
-                    hour to end a Gmail session that is already open.
+                <div className="space-y-2">
+                  <Label htmlFor="familyName">Last name</Label>
+                  <Input
+                    id="familyName"
+                    value={familyName}
+                    maxLength={60}
+                    onChange={(e) => onNameChange(givenName, e.target.value)}
+                    placeholder="Doe"
+                    autoComplete="off"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="username">Email address</Label>
+                {loadingDomains ? (
+                  <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                    <Loader2 className="size-4 animate-spin" />
+                    Loading domains…
+                  </div>
+                ) : domainsError ? (
+                  <FeedbackAlert message={{ type: "error", text: domainsError }} />
+                ) : domains.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    This tenant has no verified domain to create an account on.
                   </p>
-                )}
-                {resetResult.signedOut === false && (
-                  <div className="flex items-start gap-2 text-xs text-danger-fg">
-                    <XCircle className="mt-px h-4 w-4 shrink-0" />
-                    <p className="min-w-0 break-words">
-                      The password was changed, but signing them out failed:{" "}
-                      {resetResult.signOutError}. Devices already signed in still
-                      are.
-                    </p>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Input
+                      id="username"
+                      className="min-w-40 flex-1"
+                      value={username}
+                      onChange={(e) => {
+                        setUsername(e.target.value);
+                        setUsernameEdited(e.target.value !== "");
+                      }}
+                      placeholder="jane.doe"
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                    <span className="text-muted-foreground">@</span>
+                    {domains.length === 1 ? (
+                      <span className="text-sm font-medium" data-testid="new-user-domain">
+                        {domain}
+                      </span>
+                    ) : (
+                      <Select value={domain} onValueChange={(v) => v && setDomain(v)}>
+                        <SelectTrigger className="w-auto min-w-44" data-testid="new-user-domain">
+                          <SelectValue placeholder="Pick a domain…" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {domains.map((d) => (
+                            <SelectItem key={d.domainName} value={d.domainName}>
+                              {d.domainName}
+                              {d.isPrimary ? " (primary)" : ""}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    )}
                   </div>
                 )}
-                <Button size="sm" variant="outline" onClick={() => setResetResult(null)}>
-                  I&apos;ve copied it, clear this
-                </Button>
               </div>
-            )}
 
-            <div className="space-y-2">
-              <Label htmlFor="resetEmail">User email</Label>
-              <Input
-                id="resetEmail"
-                value={resetEmail}
-                onChange={(e) => {
-                  setResetEmail(e.target.value);
-                  setResetMessage(null);
+              <div className="space-y-2">
+                <Label htmlFor="orgUnitPath">
+                  Organisational unit{" "}
+                  <span className="font-normal text-muted-foreground">(optional)</span>
+                </Label>
+                <Input
+                  id="orgUnitPath"
+                  value={orgUnitPath}
+                  onChange={(e) => setOrgUnitPath(e.target.value)}
+                  placeholder="/"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                <p className="text-xs text-muted-foreground">
+                  Leave it as <code className="font-mono">/</code> for the top level, or
+                  type a path exactly as the Admin console shows it, like{" "}
+                  <code className="font-mono">/Sales/EMEA</code>.
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="groups">
+                  Groups to join{" "}
+                  <span className="font-normal text-muted-foreground">(optional)</span>
+                </Label>
+                <Textarea
+                  id="groups"
+                  value={groupsText}
+                  onChange={(e) => setGroupsText(e.target.value)}
+                  placeholder={`all-staff${domain ? `@${domain}` : ""}\nsales`}
+                  spellCheck={false}
+                />
+                <p className="text-xs text-muted-foreground">One per line.</p>
+                <MoreInfo label="How groups are added">
+                  <p>
+                    A name without @ is taken to be on{" "}
+                    {domain || "the account's domain"}. They join as ordinary
+                    members, right after the account is created.
+                  </p>
+                </MoreInfo>
+              </div>
+
+              {formProblem && (givenName || familyName || username) && (
+                <p className="text-xs text-muted-foreground" data-testid="new-user-problem">
+                  {formProblem}
+                </p>
+              )}
+
+              <Button
+                // A new account replaces the result above, which would stop the
+                // last one's group adds part-way without a word.
+                disabled={!!formProblem || loadingDomains || domains.length === 0 || groupsBusy}
+                onClick={() => {
+                  setCreateError(null);
+                  setCreateOpen(true);
                 }}
-                placeholder="jane@yourdomain.com"
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </div>
+              >
+                <UserPlus />
+                Review &amp; create account
+              </Button>
+            </CardContent>
+          </Card>
 
-            <label className="flex items-start gap-2 text-sm">
-              <input
-                type="checkbox"
-                className="mt-1"
-                checked={resetSignOut}
-                onChange={(e) => setResetSignOut(e.target.checked)}
-                data-testid="password-reset-signout"
-              />
-              <span>
-                Also sign them out everywhere
-                <span className="block text-xs text-muted-foreground">
-                  A new password doesn&apos;t sign anyone out. Tick this when someone
-                  else may have got into the account.
+          <Card className="lg:col-span-2 self-start" data-testid="password-reset-card">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <KeyRound />
+                Reset a password
+              </CardTitle>
+              <CardDescription>
+                Someone leaving? Use{" "}
+                <Link href="/offboarding" className="underline underline-offset-2">
+                  Offboarding
+                </Link>{" "}
+                instead.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {resetResult && (
+                <Alert variant="success" data-testid="password-reset-result">
+                  <CheckCircle2 />
+                  <AlertTitle className="break-all">
+                    Password reset for {resetResult.primaryEmail}
+                  </AlertTitle>
+                  <div className={RESULT_BODY}>
+                    <TemporaryPassword
+                      email={resetResult.primaryEmail}
+                      password={resetResult.temporaryPassword}
+                      testId="password-reset-password"
+                    />
+                    {resetResult.signedOut === true && (
+                      <p className="text-xs text-muted-foreground">
+                        They were also signed out everywhere. Google can take up to an
+                        hour to end a Gmail session that is already open.
+                      </p>
+                    )}
+                    {resetResult.signedOut === false && (
+                      <div className="flex items-start gap-2 text-xs text-danger-fg">
+                        <XCircle className="mt-px size-4 shrink-0" />
+                        <p className="min-w-0 break-words">
+                          The password was changed, but signing them out failed:{" "}
+                          {resetResult.signOutError}. Devices already signed in still
+                          are.
+                        </p>
+                      </div>
+                    )}
+                    <Button size="sm" variant="outline" onClick={() => setResetResult(null)}>
+                      I&apos;ve copied it, clear this
+                    </Button>
+                  </div>
+                </Alert>
+              )}
+
+              <div className="space-y-2">
+                <Label htmlFor="resetEmail">User email</Label>
+                <Input
+                  id="resetEmail"
+                  value={resetEmail}
+                  onChange={(e) => {
+                    setResetEmail(e.target.value);
+                    setResetMessage(null);
+                  }}
+                  placeholder="jane@yourdomain.com"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </div>
+
+              <label className="flex cursor-pointer items-start gap-2 text-sm">
+                <Checkbox
+                  className="mt-0.5"
+                  checked={resetSignOut}
+                  onChange={(e) => setResetSignOut(e.target.checked)}
+                  data-testid="password-reset-signout"
+                />
+                <span>
+                  Also sign them out everywhere
+                  <span className="block text-xs text-muted-foreground">
+                    A new password doesn&apos;t sign anyone out. Tick this when someone
+                    else may have got into the account.
+                  </span>
                 </span>
-              </span>
-            </label>
+              </label>
 
-            <FeedbackAlert message={resetMessage} />
+              <FeedbackAlert message={resetMessage} />
 
-            <Button
-              className="w-full"
-              variant="secondary"
-              disabled={!resetTarget}
-              onClick={() => {
-                if (!isValidEmail(resetTarget)) {
-                  setResetMessage({
-                    type: "error",
-                    text: `${resetTarget} isn't a valid email address.`,
-                  });
-                  return;
-                }
-                setResetError(null);
-                setResetOpen(true);
-              }}
-            >
-              <KeyRound className="mr-2 h-4 w-4" />
-              Review &amp; reset password
-            </Button>
-
-            <p className="text-xs text-muted-foreground">
-              Someone leaving? Use{" "}
-              <Link href="/offboarding" className="underline underline-offset-2">
-                Offboarding
-              </Link>{" "}
-              instead: it signs them out and suspends the account.
-            </p>
-          </CardContent>
-        </Card>
-      </div>
+              <Button
+                disabled={!resetTarget}
+                onClick={() => {
+                  if (!isValidEmail(resetTarget)) {
+                    setResetMessage({
+                      type: "error",
+                      text: `${resetTarget} isn't a valid email address.`,
+                    });
+                    return;
+                  }
+                  setResetError(null);
+                  setResetOpen(true);
+                }}
+              >
+                <KeyRound />
+                Review &amp; reset password
+              </Button>
+            </CardContent>
+          </Card>
+        </div>
+      </PageBody>
 
       <ConfirmActionDialog
         open={createOpen}
@@ -805,7 +797,7 @@ export default function NewUser() {
           <p>
             The account takes a licence if your organisation assigns them
             automatically. Open Admin can&apos;t delete accounts, so a mistake here
-            is undone in the Google Admin console.
+            is undone in the Admin console.
           </p>
         }
       />
@@ -841,6 +833,6 @@ export default function NewUser() {
           </p>
         }
       />
-    </div>
+    </>
   );
 }

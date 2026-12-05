@@ -4,7 +4,6 @@ import { useEffect, useRef, useState } from "react";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
@@ -15,7 +14,9 @@ import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
-import { PageHeader } from "@/components/page-header";
+import { Checkbox } from "@/components/ui/checkbox";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { FeedbackAlert } from "@/components/feedback-alert";
 import {
   UserMinus,
   Search,
@@ -84,7 +85,7 @@ const STEPS: StepDefinition[] = [
     id: "vacation",
     title: "Set vacation responder",
     description:
-      "Auto-reply on incoming mail letting senders know the user has left.",
+      "Replies to incoming mail to say they have left.",
     order: 1,
     needsSuccessor: false,
     defaultEnabled: true,
@@ -93,7 +94,7 @@ const STEPS: StepDefinition[] = [
     id: "forward",
     title: "Forward email to successor",
     description:
-      "Auto-forward all new mail. Originals are archived in the source mailbox.",
+      "New mail goes to the successor. The original is archived in the leaver's mailbox.",
     order: 2,
     needsSuccessor: true,
     defaultEnabled: true,
@@ -102,7 +103,7 @@ const STEPS: StepDefinition[] = [
     id: "calendar",
     title: "Grant calendar ownership to successor",
     description:
-      "Adds the successor as an owner on the user's primary calendar (does NOT remove the source user's access — suspending later does that).",
+      "The successor becomes an owner of the leaver's primary calendar. The leaver keeps access until they are suspended.",
     order: 3,
     needsSuccessor: true,
     defaultEnabled: true,
@@ -111,7 +112,7 @@ const STEPS: StepDefinition[] = [
     id: "drive",
     title: "Transfer Drive ownership to successor",
     description:
-      "Hands every Drive item the user owns to the successor via Google's Data Transfer API. Asynchronous — can take minutes to hours.",
+      "Every Drive file the leaver owns goes to the successor. Google moves the files in the background, which can take minutes or hours. For a large transfer, check it has finished in the Admin console under Data & Migration.",
     order: 4,
     needsSuccessor: true,
     defaultEnabled: true,
@@ -121,7 +122,7 @@ const STEPS: StepDefinition[] = [
     id: "groups",
     title: "Remove from all groups",
     description:
-      "Removes the user from every group they belong to — mailing lists, access-control groups, and shared resources.",
+      "Takes the leaver out of every group they belong to: mailing lists, access groups and shared resources.",
     order: 5,
     needsSuccessor: false,
     defaultEnabled: true,
@@ -130,7 +131,7 @@ const STEPS: StepDefinition[] = [
     id: "revokeTokens",
     title: "Revoke all OAuth tokens",
     description:
-      "Disconnects every third-party app the user authorised (Slack, Zoom, etc.).",
+      "Disconnects every third-party app they authorised, such as Slack or Zoom.",
     order: 6,
     needsSuccessor: false,
     defaultEnabled: true,
@@ -139,7 +140,7 @@ const STEPS: StepDefinition[] = [
     id: "signOut",
     title: "Sign out of all sessions",
     description:
-      "Invalidates the user's active web/mobile sessions. They'll be forced to log in again — and they won't be able to, after suspension.",
+      "Ends their web and mobile sessions at once.",
     order: 7,
     needsSuccessor: false,
     defaultEnabled: true,
@@ -148,7 +149,7 @@ const STEPS: StepDefinition[] = [
     id: "suspend",
     title: "Suspend the account",
     description:
-      "Final step. The user can no longer sign in. Mail still arrives (for forwarding). Reversible by an admin if needed.",
+      "They can no longer sign in. Mail still arrives, so forwarding keeps working. An admin can lift the suspension later.",
     order: 8,
     needsSuccessor: false,
     defaultEnabled: true,
@@ -328,7 +329,7 @@ export default function Offboarding() {
       }
     } catch {
       if (seq !== lookupSeq.current) return;
-      setError("Failed to connect to the API");
+      setError("Could not reach the server.");
     } finally {
       if (seq === lookupSeq.current) setLookingUp(false);
     }
@@ -369,39 +370,39 @@ export default function Offboarding() {
    */
   function buildDiff(): DiffRow[] {
     const rows: DiffRow[] = [
-      { label: "User to offboard", after: preflight?.user.primaryEmail ?? "" },
+      { label: "Leaver", after: preflight?.user.primaryEmail ?? "" },
     ];
     if (needsSuccessor) {
       rows.push({
-        label: "Successor (mail/calendar/Drive)",
+        label: "Successor",
         after: successor.trim(),
       });
     }
     rows.push({
       label: "Steps to run",
-      after: `${selectedSteps.length} (in fixed safe order)`,
+      after: `${selectedSteps.length}, in the order below`,
     });
     for (const id of RUN_ORDER) {
       if (!enabled[id]) continue;
       const def = STEPS.find((s) => s.id === id)!;
       let detail = def.title;
       if (id === "vacation") {
-        detail = `Vacation responder ON — subject: ${JSON.stringify(vacationSubject.slice(0, 60))}`;
+        detail = `Vacation responder on, subject ${JSON.stringify(vacationSubject.slice(0, 60))}`;
       } else if (id === "forward") {
-        detail = `Forward all incoming mail to ${successor}, archive originals`;
+        detail = `Forward new mail to ${successor} and archive the originals`;
       } else if (id === "calendar") {
-        detail = `Grant ${successor} owner role on primary calendar`;
+        detail = `Make ${successor} an owner of the primary calendar`;
       } else if (id === "drive") {
-        detail = `Transfer ALL Drive items to ${successor}`;
+        detail = `Transfer every Drive file to ${successor}`;
       } else if (id === "revokeTokens") {
         detail =
           preflight?.tokenCount == null
-            ? "Revoke all OAuth tokens (count unknown — listing failed during lookup)"
+            ? "Revoke all OAuth tokens (the lookup could not count them)"
             : `Revoke ${preflight.tokenCount} OAuth token${preflight.tokenCount === 1 ? "" : "s"}`;
       } else if (id === "signOut") {
-        detail = `Sign out all active sessions`;
+        detail = "Sign out of all sessions";
       } else if (id === "suspend") {
-        detail = `Suspend the account (account can no longer sign in)`;
+        detail = "Suspend the account, so they can no longer sign in";
       }
       rows.push({
         label: def.title,
@@ -425,7 +426,7 @@ export default function Offboarding() {
       tenantIdRef.current !== pinnedTenantId ||
       preflightTenant?.id !== pinnedTenantId
     ) {
-      setDialogError("The tenant changed — look the user up again.");
+      setDialogError("The tenant changed. Look the user up again.");
       return;
     }
     // Everything the run sends is pinned here, so nothing edited on the page
@@ -467,7 +468,7 @@ export default function Offboarding() {
       if (hadFailure && TERMINAL_STEPS.has(id)) {
         newResults[id] = {
           status: "skipped",
-          message: "Not run — an earlier step failed. Resolve it and re-run.",
+          message: "Not run because an earlier step failed. Fix that, then run again.",
         };
         setResults({ ...newResults });
         continue;
@@ -508,7 +509,7 @@ export default function Offboarding() {
         };
       } catch {
         hadFailure = true;
-        newResults[id] = { status: "error", message: "Request failed" };
+        newResults[id] = { status: "error", message: "Could not reach the server." };
       }
       if (!alive.current) return;
       setResults({ ...newResults });
@@ -522,15 +523,15 @@ export default function Offboarding() {
   const statusIcon = (s: StepStatus) => {
     switch (s) {
       case "success":
-        return <CheckCircle2 className="h-4 w-4 text-success" />;
+        return <CheckCircle2 className="size-4 shrink-0 text-success" />;
       case "error":
-        return <XCircle className="h-4 w-4 text-danger" />;
+        return <XCircle className="size-4 shrink-0 text-danger" />;
       case "running":
-        return <Loader2 className="h-4 w-4 text-info animate-spin" />;
+        return <Loader2 className="size-4 shrink-0 animate-spin text-info" />;
       case "skipped":
-        return <Circle className="h-4 w-4 text-muted-foreground" />;
+        return <Circle className="size-4 shrink-0 text-muted-foreground" />;
       default:
-        return <Circle className="h-4 w-4 text-muted-foreground" />;
+        return <Circle className="size-4 shrink-0 text-muted-foreground" />;
     }
   };
 
@@ -538,26 +539,18 @@ export default function Offboarding() {
     <>
       <PageHeader
         title="Offboarding"
-        description="Run the full offboarding sequence in one go: vacation responder, forwarding, calendar/Drive transfer, revoke tokens, sign out, suspend."
+        description="Hand a leaver's mail, calendar and files to a successor, then cut off their access, in one run."
       />
 
-      {error && (
-        <Alert variant="destructive" className="mb-6">
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
-      )}
+      <PageBody width="narrow">
+        <FeedbackAlert message={error ? { type: "error", text: error } : null} />
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <Card className="lg:col-span-2">
+        <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <UserMinus className="h-5 w-5" />
+              <UserMinus />
               Plan the offboarding
             </CardTitle>
-            <CardDescription>
-              Look up the leaver, set their successor, then pick which steps to
-              run.
-            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-6">
             {/* Lookup */}
@@ -579,43 +572,28 @@ export default function Offboarding() {
                   onClick={lookup}
                   disabled={!email.trim() || lookingUp || running}
                 >
-                  {lookingUp ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Search className="h-4 w-4" />
-                  )}
+                  {lookingUp ? <Loader2 className="animate-spin" /> : <Search />}
+                  Look up
                 </Button>
               </div>
             </div>
 
             {preflight && (
               <>
-                <div className="p-4 rounded-lg border bg-muted/30 space-y-2">
-                  <p className="font-medium text-sm">{preflight.user.name.fullName}</p>
+                <div className="space-y-2 rounded-lg border bg-muted/30 p-4">
+                  <p className="text-sm font-medium">{preflight.user.name.fullName}</p>
                   <p className="text-xs text-muted-foreground">
-                    {preflight.user.primaryEmail} · {preflight.user.orgUnitPath}
+                    {preflight.user.primaryEmail}
+                    {/* The root organisational unit is "/": nothing to show. */}
+                    {preflight.user.orgUnitPath && preflight.user.orgUnitPath !== "/"
+                      ? ` · ${preflight.user.orgUnitPath}`
+                      : ""}
                   </p>
-                  <div className="flex gap-1.5 flex-wrap">
-                    {preflight.user.isAdmin && (
-                      <Badge
-                        variant="outline"
-                        className="border-primary/20 bg-primary/10 text-primary text-xs"
-                      >
-                        Super admin
-                      </Badge>
-                    )}
+                  <div className="flex flex-wrap gap-1.5">
                     {preflight.user.suspended && (
-                      <Badge
-                        variant="outline"
-                        className="border-danger/25 bg-danger/10 text-danger-fg text-xs"
-                      >
-                        Already suspended
-                      </Badge>
+                      <Badge variant="destructive">Already suspended</Badge>
                     )}
-                    <Badge
-                      variant="outline"
-                      className="border-border bg-muted text-muted-foreground text-xs"
-                    >
+                    <Badge variant="secondary">
                       {preflight.tokenCount == null
                         ? "OAuth tokens: count unavailable"
                         : `${preflight.tokenCount} OAuth token${
@@ -627,11 +605,11 @@ export default function Offboarding() {
 
                 {preflight.user.isAdmin && (
                   <Alert variant="destructive">
-                    <AlertTriangle className="h-4 w-4 text-danger" />
+                    <AlertTriangle />
                     <AlertDescription>
-                      This user is a <strong>super admin</strong>. Demote their
-                      admin role in the Google Admin Console first —
-                      Open Admin refuses to suspend an admin.
+                      This user is a <strong>super admin</strong>, and an admin
+                      cannot be offboarded here. Remove their admin role in the
+                      Admin console first.
                     </AlertDescription>
                   </Alert>
                 )}
@@ -639,9 +617,7 @@ export default function Offboarding() {
                 {/* Successor */}
                 {needsSuccessor && (
                   <div className="space-y-2">
-                    <Label htmlFor="successor">
-                      Successor (mail / calendar / Drive land here)
-                    </Label>
+                    <Label htmlFor="successor">Successor</Label>
                     <Input
                       id="successor"
                       placeholder="manager@yourdomain.com"
@@ -656,36 +632,41 @@ export default function Offboarding() {
                     />
                     {successorIsLeaver && (
                       <p className="text-xs text-danger">
-                        Successor must be different from the leaver (
+                        The successor must be someone other than the leaver (
                         {preflight.user.primaryEmail}).
                       </p>
                     )}
                     {externalConfirmNeeded && !successorIsLeaver && (
-                      <div className="space-y-1.5 rounded-lg border border-warning/30 bg-warning/8 p-3">
-                        <p className="text-xs text-warning-fg">
-                          <strong>{successor.trim()}</strong> is outside your
-                          organisation
-                          {verifiedDomains === null
-                            ? " (or the tenant's domains couldn't be checked)"
-                            : ""}
-                          . Forwarded mail, ownership of the primary calendar
-                          and every Drive file this user owns would go to an
-                          account your organisation doesn&apos;t control.
-                        </p>
-                        <Label htmlFor="externalConfirm" className="text-xs">
-                          Type the successor&apos;s address to confirm
-                        </Label>
-                        <Input
-                          id="externalConfirm"
-                          value={externalConfirm}
-                          onChange={(e) => setExternalConfirm(e.target.value)}
-                          placeholder={successor.trim()}
-                          className="font-mono text-sm"
-                          autoComplete="off"
-                          spellCheck={false}
-                          disabled={running}
-                        />
-                      </div>
+                      <>
+                        <Alert variant="warning">
+                          <AlertTriangle />
+                          <AlertDescription>
+                            <strong>{successor.trim()}</strong> is outside your
+                            organisation
+                            {verifiedDomains === null
+                              ? ", or its domains could not be checked"
+                              : ""}
+                            . The leaver&apos;s forwarded mail, primary calendar
+                            and every Drive file they own would go to an account
+                            you do not control.
+                          </AlertDescription>
+                        </Alert>
+                        <div className="space-y-1.5">
+                          <Label htmlFor="externalConfirm" className="text-xs">
+                            Type the successor&apos;s address to confirm
+                          </Label>
+                          <Input
+                            id="externalConfirm"
+                            value={externalConfirm}
+                            onChange={(e) => setExternalConfirm(e.target.value)}
+                            placeholder={successor.trim()}
+                            className="font-mono text-sm"
+                            autoComplete="off"
+                            spellCheck={false}
+                            disabled={running}
+                          />
+                        </div>
+                      </>
                     )}
                   </div>
                 )}
@@ -696,18 +677,16 @@ export default function Offboarding() {
                 <div className="space-y-2">
                   <p className="text-sm font-medium">Steps to run</p>
                   <p className="text-xs text-muted-foreground">
-                    Steps run in fixed order: settings → transfers → revoke →
-                    sign-out → suspend last. So admin operations don&apos;t
-                    fail on a suspended account.
+                    They run in the order shown, so access is cut last.
                   </p>
                   <ul className="space-y-2">
                     {STEPS.map((s) => (
                       <li
                         key={s.id}
-                        className="flex items-start gap-3 p-3 rounded-lg border bg-muted/30"
+                        className="flex items-start gap-3 rounded-lg border bg-muted/30 p-3"
                       >
-                        <input
-                          type="checkbox"
+                        <Checkbox
+                          id={`step-${s.id}`}
                           checked={enabled[s.id]}
                           onChange={(e) =>
                             setEnabled((prev) => ({
@@ -715,21 +694,19 @@ export default function Offboarding() {
                               [s.id]: e.target.checked,
                             }))
                           }
-                          className="mt-1"
+                          className="mt-0.5"
                           disabled={running}
                         />
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-sm font-medium">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <label
+                              htmlFor={`step-${s.id}`}
+                              className="cursor-pointer text-sm font-medium"
+                            >
                               {s.title}
-                            </span>
+                            </label>
                             {s.emphasis && (
-                              <Badge
-                                variant="outline"
-                                className="text-xs border-warning/30 bg-warning/10 text-warning-fg"
-                              >
-                                high impact
-                              </Badge>
+                              <Badge variant="warning">High impact</Badge>
                             )}
                             {results[s.id] && (
                               <span className="ml-auto flex items-center gap-1.5 text-xs">
@@ -738,7 +715,7 @@ export default function Offboarding() {
                               </span>
                             )}
                           </div>
-                          <p className="text-xs text-muted-foreground mt-0.5">
+                          <p className="mt-0.5 text-xs text-muted-foreground">
                             {s.description}
                           </p>
                         </div>
@@ -777,8 +754,8 @@ export default function Offboarding() {
                 )}
 
                 {runInfo && (running || Object.keys(results).length > 0) && (
-                  <p className="text-xs text-muted-foreground flex items-center gap-1.5">
-                    {running && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                    {running && <Loader2 className="size-3.5 shrink-0 animate-spin" />}
                     {running ? "Offboarding" : "Offboarded"} {runInfo.user}
                     {runInfo.tenantName ? ` in ${runInfo.tenantName}` : ""}
                     {running ? "…" : "."}
@@ -788,68 +765,37 @@ export default function Offboarding() {
                   </p>
                 )}
                 {!preflightIsCurrent && !running && (
-                  <p className="text-xs text-warning-fg">
-                    This user was looked up in{" "}
-                    {preflightTenant?.name ?? "another tenant"}. Look them up
-                    again to offboard them in the tenant shown in the sidebar.
-                  </p>
+                  <Alert variant="warning">
+                    <AlertTriangle />
+                    <AlertDescription>
+                      This user was looked up in{" "}
+                      {preflightTenant?.name ?? "another tenant"}. Look them up
+                      again to offboard them in the tenant shown in the sidebar.
+                    </AlertDescription>
+                  </Alert>
                 )}
 
+                <p className="text-sm text-muted-foreground">
+                  If a step fails, the steps already done stay applied and the
+                  account is not signed out or suspended. Fix the problem, then
+                  run the steps that are left.
+                </p>
+
                 <Button
-                  className="w-full"
-                  size="lg"
                   onClick={() => {
                     setDialogError(null);
                     setConfirmOpen(true);
                   }}
                   disabled={!canReview}
                 >
-                  <UserMinus className="mr-2 h-4 w-4" />
-                  Review &amp; Run Offboarding
+                  <UserMinus />
+                  Review &amp; run offboarding
                 </Button>
               </>
             )}
           </CardContent>
         </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle>What this does</CardTitle>
-            <CardDescription>Read this once, then trust it.</CardDescription>
-          </CardHeader>
-          <CardContent className="text-sm space-y-3 text-muted-foreground">
-            <p>
-              Offboarding orchestrates seven primitives in the right order so a
-              departing employee&apos;s mail keeps flowing, their calendar and
-              files transfer cleanly, and their access is fully cut.
-            </p>
-            <p>
-              Steps that change state on Google&apos;s side are audited
-              individually — if step 4 fails, steps 1–3 stay applied and you
-              can re-run only what&apos;s left.
-            </p>
-            <p>
-              <strong>Drive transfer is asynchronous.</strong> The API call
-              returns immediately; Google moves files in the background.
-              Verify completion in the Admin Console &gt; Data &amp; Migration
-              if the volume is large.
-            </p>
-            <p className="text-xs">
-              Required scopes:{" "}
-              <code className="bg-muted px-1 rounded">
-                admin.directory.user
-              </code>
-              ,{" "}
-              <code className="bg-muted px-1 rounded">
-                admin.directory.user.security
-              </code>
-              ,{" "}
-              <code className="bg-muted px-1 rounded">admin.datatransfer</code>
-              , plus the existing Gmail and Calendar scopes.
-            </p>
-          </CardContent>
-        </Card>
-      </div>
+      </PageBody>
 
       {preflight && (
         <ConfirmActionDialog
@@ -860,7 +806,7 @@ export default function Offboarding() {
             setConfirmOpen(o);
           }}
           title={`Offboard ${preflight.user.primaryEmail}`}
-          summary="Sequential, audited offboarding. Each step runs server-side; if any step fails, the account-cutoff steps (sign-out, suspend) are held back so you can fix it and re-run only what's left."
+          summary="The steps run one after another. If one fails, sign-out and suspension are held back so you can fix it and run what is left."
           tenant={tenant ? { name: tenant.name, adminEmail: tenant.adminEmail } : null}
           severity="high"
           confirmPhrase={preflight.user.primaryEmail}
@@ -872,14 +818,14 @@ export default function Offboarding() {
               {externalConfirmNeeded && successor.trim() && (
                 <p className="mb-2">
                   <strong>{successor.trim()}</strong> is outside this
-                  tenant&apos;s verified domains — forwarded mail, calendar
-                  ownership and the user&apos;s Drive files will be handed to an
-                  external account.
+                  tenant&apos;s verified domains: forwarded mail, calendar
+                  ownership and the leaver&apos;s Drive files will be handed to
+                  an external account.
                 </p>
               )}
               <strong>Drive transfer is irreversible without admin support.</strong>{" "}
               Suspending the account is reversible (un-suspend), but revoked
-              OAuth tokens and forced sign-outs are not — the user would
+              OAuth tokens and forced sign-outs are not: the leaver would
               re-authorise apps after un-suspension.
             </>
           }

@@ -1,6 +1,7 @@
 "use client";
 
 import { CheckCircle2, XCircle } from "lucide-react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import type { SsoTestResult } from "@/lib/sso-types";
 
 /** Next-step advice keyed by the failure codes the callback and popup emit. */
@@ -10,7 +11,7 @@ const HINTS: Record<string, string> = {
   no_email:
     "Configure the provider to include an email claim in ID tokens (Microsoft Entra ID: Token configuration → add optional claim \"email\").",
   email_unverified:
-    "Either the provider marks this address unverified, or it never sent an email_verified claim. Verify the address at the provider, configure the claim, or — if the provider's directory is the source of truth — set APP_SSO_TRUST_UNVERIFIED_EMAIL=true on the server.",
+    "Either the provider marks this address unverified, or it never sent an email_verified claim. Verify the address at the provider, configure the claim or, if the provider's directory is the source of truth, set APP_SSO_TRUST_UNVERIFIED_EMAIL=true on the server.",
   exchange_failed:
     "Check the client ID and secret, and that the redirect URI is registered exactly as shown in the wizard.",
   discovery_failed:
@@ -18,7 +19,7 @@ const HINTS: Record<string, string> = {
   idp_denied:
     "The provider refused or the sign-in was cancelled. Make sure this account is assigned to the application.",
   idp_error:
-    "The provider reported an error — the details above usually name the misconfigured setting.",
+    "The provider reported an error. The details above usually name the setting that is wrong.",
   popup_blocked: "Allow pop-ups for this site, then run the test again.",
   popup_closed: "Run the test again and complete the sign-in in the pop-up window.",
   unauthorized:
@@ -30,48 +31,43 @@ const HINTS: Record<string, string> = {
 export function SsoTestResultPanel({ result }: { result: SsoTestResult }) {
   if (result.ok) {
     return (
-      <div className="rounded-lg border border-success/25 bg-success/8 p-3 text-xs space-y-1">
-        <p className="font-semibold text-success-fg flex items-center gap-1.5">
-          <CheckCircle2 className="h-3.5 w-3.5" />
-          Sign-in test passed
-        </p>
-        <p className="text-success-fg">
-          Signed in as <code className="font-mono">{result.email}</code>
-          {result.name ? ` (${result.name})` : ""}.
-        </p>
-        {result.accessReason && (
-          <p className="text-success-fg">
-            Access granted because {result.accessReason}.
-          </p>
-        )}
-        <p className="text-success-fg/80">
-          No session was created by the test.
-        </p>
-      </div>
+      <Alert variant="success">
+        <CheckCircle2 />
+        <AlertTitle>Sign-in test passed</AlertTitle>
+        <AlertDescription className="space-y-1">
+          <div>
+            Signed in as{" "}
+            <code className="font-mono break-all">{result.email}</code>
+            {result.name ? ` (${result.name})` : ""}.
+          </div>
+          {result.accessReason && (
+            <div>Access granted because {result.accessReason}.</div>
+          )}
+          <div>No session was created by the test.</div>
+        </AlertDescription>
+      </Alert>
     );
   }
 
   const hint = result.code ? HINTS[result.code] : undefined;
   return (
-    <div className="rounded-lg border border-danger/25 bg-danger/8 p-3 text-xs space-y-1">
-      <p className="font-semibold text-danger-fg flex items-center gap-1.5">
-        <XCircle className="h-3.5 w-3.5" />
-        Sign-in test failed
-      </p>
-      <p className="text-danger-fg">
-        {result.message ?? "The test did not complete."}
-      </p>
-      {result.email && (
-        <p className="text-danger-fg">
-          Account: <code className="font-mono">{result.email}</code>
-        </p>
-      )}
-      {result.detail && (
-        <p className="text-danger-fg/90 break-all">
-          <code className="font-mono">{result.detail}</code>
-        </p>
-      )}
-      {hint && <p className="text-danger-fg pt-1">{hint}</p>}
-    </div>
+    <Alert variant="destructive">
+      <XCircle />
+      <AlertTitle>Sign-in test failed</AlertTitle>
+      <AlertDescription className="space-y-1">
+        <div>{result.message ?? "The test did not complete."}</div>
+        {result.email && (
+          <div>
+            Account: <code className="font-mono break-all">{result.email}</code>
+          </div>
+        )}
+        {result.detail && (
+          <div className="break-all">
+            <code className="font-mono text-xs">{result.detail}</code>
+          </div>
+        )}
+        {hint && <div className="pt-1">{hint}</div>}
+      </AlertDescription>
+    </Alert>
   );
 }

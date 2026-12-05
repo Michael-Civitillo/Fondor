@@ -3,6 +3,7 @@
 import type { ReactNode } from "react";
 import { Bot } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { MoreInfo } from "@/components/more-info";
 
 /** Inline markdown subset: `**bold**`, `*italic*`, and `code`. */
 function renderInline(line: string): ReactNode[] {
@@ -122,19 +123,22 @@ export function AiSummary({ text }: { text: string }) {
       <Alert variant="warning" role="note">
         <Bot />
         <AlertTitle>
-          AI narrative — advisory, not an authoritative finding
+          Written by AI: advisory, not an authoritative finding
         </AlertTitle>
         <AlertDescription>
-          Written by Gemini from tenant-controlled data (label names, delegate
-          and forwarding addresses, group names, activity parameters). Anyone
-          who can set one of those strings can influence the wording below, and
-          the model can also simply be wrong. Confirm anything that matters
-          against the underlying Gmail, Calendar and Reports data before acting.
+          <MoreInfo label="Why, and what to check" className="text-warning-fg/90">
+            <p>
+              Gemini wrote this from data that people in the tenant control:
+              label names, delegate and forwarding addresses, group names and
+              activity details. Anyone who can set one of those can influence
+              the wording, and the model can also simply be wrong. Before
+              acting, confirm anything that matters against the Gmail,
+              Calendar and activity data itself.
+            </p>
+          </MoreInfo>
         </AlertDescription>
       </Alert>
-      <div className="border-l-2 border-warning/30 pl-3">
-        <div className="prose prose-sm max-w-none">{blocks}</div>
-      </div>
+      <div className="border-l-2 border-warning/30 pl-3">{blocks}</div>
     </div>
   );
 }

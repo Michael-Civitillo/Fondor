@@ -3,18 +3,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Label } from "@/components/ui/label";
+import { Separator } from "@/components/ui/separator";
+import { FeedbackAlert } from "@/components/feedback-alert";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 import { notifyTenantsChanged } from "@/lib/tenant-client";
 import { CONFIG_BUNDLE_KIND } from "@/lib/app-config-types";
 import { cn } from "@/lib/utils";
-import {
-  AlertCircle,
-  CheckCircle2,
-  Download,
-  FileUp,
-  Loader2,
-  Upload,
-} from "lucide-react";
+import { CheckCircle2, Download, FileUp, Loader2, Upload } from "lucide-react";
 
 /**
  * Export / import of the whole Open Admin configuration (SSO settings + tenant
@@ -100,6 +97,9 @@ export function ConfigBackupPanel() {
   const [exportConfirmOpen, setExportConfirmOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  // The picked file's name, shown beside the button that stands in for the
+  // browser's own file control.
+  const [fileName, setFileName] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   // With nothing configured yet (the restore-onto-new-server case) the import
@@ -138,9 +138,10 @@ export function ConfigBackupPanel() {
     setParseError(null);
     setOutcome(null);
     setImportError(null);
+    setFileName(file?.name ?? null);
     if (!file) return;
     if (file.size > 8 * 1024 * 1024) {
-      setParseError("File is larger than 8 MB — that is not an Open Admin config bundle.");
+      setParseError("The file is larger than 8 MB, so it is not an Open Admin configuration bundle.");
       return;
     }
     const reader = new FileReader();
@@ -181,7 +182,7 @@ export function ConfigBackupPanel() {
           raw: parsed,
         });
       } catch {
-        setParseError("Could not parse the file as JSON.");
+        setParseError("This file is not valid JSON, so it is not a configuration bundle.");
       }
     };
     reader.onerror = () => setParseError("Could not read the file.");
@@ -229,6 +230,7 @@ export function ConfigBackupPanel() {
         warnings: Array.isArray(data?.warnings) ? data.warnings : [],
       });
       setPreview(null);
+      setFileName(null);
       if (fileRef.current) fileRef.current.value = "";
       setConfirmOpen(false);
       void loadStatus();
@@ -278,7 +280,7 @@ export function ConfigBackupPanel() {
       URL.revokeObjectURL(url);
       setExportConfirmOpen(false);
     } catch {
-      setExportError("Network error — nothing was exported");
+      setExportError("Could not reach the server.");
     } finally {
       setExporting(false);
     }
@@ -286,107 +288,103 @@ export function ConfigBackupPanel() {
 
   return (
     <div className="space-y-6">
-      {/* Export */}
-      <div className="rounded-lg border p-4 space-y-3">
-        <div className="flex items-center gap-2">
-          <Download className="h-4 w-4 text-muted-foreground" />
-          <p className="text-sm font-semibold">Export configuration</p>
-        </div>
-        <p className="text-xs text-muted-foreground">
-          {includeSecrets ? (
-            <>
-              Downloads one JSON file with everything: SSO settings, every
-              tenant, and the service-account key files themselves. Import it
-              on another server and the whole setup comes back — no separate
-              key copying.
-            </>
-          ) : (
-            <>
-              Downloads a sanitised bundle: SSO settings and tenants, with
-              secrets and key files stripped. Good for sharing a config
-              layout, but a restore from it needs the keys re-entered.
-            </>
-          )}
-        </p>
-        <label className="flex items-center gap-2 text-sm cursor-pointer">
-          <input
-            type="checkbox"
+      <section className="space-y-3">
+        <h3 className="text-sm font-semibold">Export</h3>
+        <label className="flex cursor-pointer items-start gap-3 text-sm">
+          <Checkbox
+            className="mt-0.5"
             checked={includeSecrets}
             onChange={(e) => setIncludeSecrets(e.target.checked)}
-            className="h-4 w-4 accent-primary"
           />
-          Include secrets (OIDC client secret, Gemini API keys, service-account key files)
+          <span>
+            <span className="font-medium">Include secrets and key files</span>
+            <span
+              className={
+                includeSecrets
+                  ? "mt-1 block text-xs text-warning-fg"
+                  : "mt-1 block text-xs text-muted-foreground"
+              }
+            >
+              {includeSecrets
+                ? "The file then contains live keys. Store it like a password."
+                : "Without them, the keys have to be entered again after a restore."}
+            </span>
+          </span>
         </label>
-        {includeSecrets && (
-          <p className="text-xs text-warning-fg">
-            The file will contain live secrets, including private keys — treat
-            it like a password and store it somewhere access-controlled.
-          </p>
-        )}
         {includeSecrets ? (
           <Button
             variant="outline"
-            size="sm"
             onClick={() => {
               setExportError(null);
               setExportConfirmOpen(true);
             }}
           >
-            <Download className="h-3.5 w-3.5 mr-1.5" />
-            Download config bundle
+            <Download />
+            Review &amp; export
           </Button>
         ) : (
           <a
             href="/api/config/export"
-            className={cn(buttonVariants({ variant: "outline", size: "sm" }))}
+            className={cn(buttonVariants({ variant: "outline" }))}
             download
           >
-            <Download className="h-3.5 w-3.5 mr-1.5" />
-            Download sanitised bundle
+            <Download />
+            Export without secrets
           </a>
         )}
-        {exportError && !exportConfirmOpen && (
-          <p className="text-xs text-danger">{exportError}</p>
-        )}
-      </div>
+        <FeedbackAlert
+          message={
+            exportError && !exportConfirmOpen
+              ? { type: "error", text: exportError }
+              : null
+          }
+        />
+      </section>
 
-      {/* Import */}
-      <div className="rounded-lg border p-4 space-y-3">
-        <div className="flex items-center gap-2">
-          <Upload className="h-4 w-4 text-muted-foreground" />
-          <p className="text-sm font-semibold">Import configuration</p>
+      <Separator />
+
+      <section className="space-y-3">
+        <h3 className="text-sm font-semibold">Import</h3>
+        <div className="space-y-2">
+          <Label htmlFor="config-bundle-file">Bundle file</Label>
+          <input
+            id="config-bundle-file"
+            ref={fileRef}
+            type="file"
+            accept="application/json,.json"
+            className="hidden"
+            onChange={(e) => onFilePicked(e.target.files?.[0] ?? null)}
+          />
+          <div className="flex items-center gap-3">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => fileRef.current?.click()}
+            >
+              <FileUp />
+              Choose file
+            </Button>
+            <span
+              className="min-w-0 truncate text-xs text-muted-foreground"
+              title={fileName ?? undefined}
+            >
+              {fileName ?? "A bundle exported from App Settings"}
+            </span>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Importing replaces the single sign-on settings and every tenant on
+            this server. It does not merge.
+          </p>
         </div>
-        <p className="text-xs text-muted-foreground">
-          Pick a bundle exported from another server and the whole setup is
-          restored — including the service-account key files, written back to
-          disk automatically. It{" "}
-          <strong>replaces</strong>{" "}
-          the SSO settings and entire tenant list here; it is not a merge.
-        </p>
-        <input
-          ref={fileRef}
-          type="file"
-          accept="application/json,.json"
-          onChange={(e) => onFilePicked(e.target.files?.[0] ?? null)}
-          className="block w-full text-xs text-muted-foreground file:mr-3 file:rounded-md file:border file:border-border file:bg-background file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-foreground hover:file:bg-muted file:cursor-pointer"
+
+        <FeedbackAlert
+          message={parseError ? { type: "error", text: parseError } : null}
         />
 
-        {parseError && (
-          <Alert variant="destructive">
-            <AlertCircle className="h-4 w-4 text-danger" />
-            <AlertDescription>
-              {parseError}
-            </AlertDescription>
-          </Alert>
-        )}
-
         {preview && (
-          <div className="rounded-lg border bg-muted/40 p-3 space-y-2 text-sm">
-            <p className="font-medium flex items-center gap-1.5">
-              <FileUp className="h-4 w-4" />
-              Bundle contents
-            </p>
-            <ul className="text-xs text-muted-foreground space-y-1">
+          <div className="space-y-3 rounded-lg border bg-muted/40 p-3 text-sm">
+            <p className="font-medium">Bundle contents</p>
+            <ul className="space-y-1 text-xs text-muted-foreground">
               <li>
                 Exported:{" "}
                 {preview.exportedAt
@@ -407,9 +405,9 @@ export function ConfigBackupPanel() {
                 )}
               </li>
               <li>
-                SSO:{" "}
+                Single sign-on:{" "}
                 {preview.ssoIssuer
-                  ? `${preview.ssoEnabled ? "enabled" : "configured but disabled"} — ${preview.ssoIssuer}`
+                  ? `${preview.ssoEnabled ? "enabled" : "configured but disabled"}, ${preview.ssoIssuer}`
                   : "not configured"}
               </li>
               {preview.ssoIssuer && preview.ssoEnabled && (
@@ -421,48 +419,38 @@ export function ConfigBackupPanel() {
                 </li>
               )}
               <li>
-                Service-account key files:{" "}
+                Service account key files:{" "}
                 {preview.credentialFileCount > 0
-                  ? `${preview.credentialFileCount} embedded (restored to disk on import)`
-                  : "none embedded"}
+                  ? `${preview.credentialFileCount} included (written to disk on import)`
+                  : "none included"}
               </li>
               <li>Secrets included: {preview.includesSecrets ? "yes" : "no"}</li>
             </ul>
-            <Button
-              size="sm"
-              variant="destructive"
-              onClick={() => void openImportDialog()}
-              disabled={importing}
-            >
-              {importing ? (
-                <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-              ) : (
-                <Upload className="h-3.5 w-3.5 mr-1.5" />
-              )}
-              Import and replace...
+            <Button onClick={() => void openImportDialog()} disabled={importing}>
+              {importing ? <Loader2 className="animate-spin" /> : <Upload />}
+              Review &amp; import
             </Button>
           </div>
         )}
 
-        {importError && !confirmOpen && (
-          <Alert variant="destructive">
-            <AlertCircle className="h-4 w-4 text-danger" />
-            <AlertDescription>
-              {importError}
-            </AlertDescription>
-          </Alert>
-        )}
+        <FeedbackAlert
+          message={
+            importError && !confirmOpen
+              ? { type: "error", text: importError }
+              : null
+          }
+        />
 
         {outcome && (
           <Alert variant="success">
-            <CheckCircle2 className="h-4 w-4 text-success" />
+            <CheckCircle2 />
             <AlertDescription>
               <p>
                 Imported {outcome.tenants} tenant
                 {outcome.tenants === 1 ? "" : "s"}
-                {outcome.sso ? " and SSO settings" : ""}
+                {outcome.sso ? " and the single sign-on settings" : ""}
                 {outcome.credentialFiles > 0
-                  ? `, restored ${outcome.credentialFiles} key file${
+                  ? `, and wrote ${outcome.credentialFiles} key file${
                       outcome.credentialFiles === 1 ? "" : "s"
                     } to disk`
                   : ""}
@@ -485,7 +473,7 @@ export function ConfigBackupPanel() {
             </AlertDescription>
           </Alert>
         )}
-      </div>
+      </section>
 
       <ConfirmActionDialog
         open={confirmOpen}
@@ -497,8 +485,8 @@ export function ConfigBackupPanel() {
         }
         summary={
           freshServer
-            ? "Nothing is configured here yet — the bundle just fills everything in."
-            : "The bundle becomes the new configuration — current SSO settings and all existing tenants are overwritten."
+            ? "Nothing is configured here yet, so the bundle just fills everything in."
+            : "The bundle becomes the new configuration. The current single sign-on settings and every existing tenant are overwritten."
         }
         tenant={null}
         changes={[
@@ -510,7 +498,7 @@ export function ConfigBackupPanel() {
             emphasis: !freshServer,
           },
           {
-            label: "SSO settings",
+            label: "Single sign-on",
             before: currentSsoIssuer ?? "not configured",
             after: preview?.ssoIssuer
               ? `${preview.ssoIssuer}${preview.ssoEnabled ? `, letting in ${preview.ssoAccess}` : ", turned off"}`
@@ -518,18 +506,18 @@ export function ConfigBackupPanel() {
             emphasis: Boolean(preview?.ssoEnabled),
           },
           {
-            label: "Service-account key files",
+            label: "Service account key files",
             after:
               (preview?.credentialFileCount ?? 0) > 0
                 ? `${preview?.credentialFileCount} written to disk`
-                : "none embedded in bundle",
+                : "none included in the bundle",
           },
         ]}
         warnings={
           freshServer ? undefined : (
             <p>
-              This cannot be undone from the UI. Consider exporting the current
-              configuration first as a fallback.
+              This cannot be undone from here. Consider exporting the current
+              configuration first, to fall back on.
               {!statusKnown &&
                 " This server's current configuration could not be read, so it is treated as configured."}
             </p>
@@ -540,7 +528,9 @@ export function ConfigBackupPanel() {
         // Overwriting a configured server keeps the typed guard.
         severity={freshServer ? "medium" : "high"}
         confirmPhrase={freshServer ? undefined : "REPLACE"}
-        confirmLabel={freshServer ? "Restore" : "Import bundle"}
+        confirmLabel={
+          importError ? "Try again" : freshServer ? "Restore" : "Import bundle"
+        }
         busy={importing}
         onConfirm={runImport}
       />
@@ -550,11 +540,11 @@ export function ConfigBackupPanel() {
         onOpenChange={(o) => !exporting && setExportConfirmOpen(o)}
         error={exportError}
         title="Export configuration with secrets"
-        summary="One file will hold every service-account private key, the OIDC client secret and every Gemini key this server has."
+        summary="One file will hold every service account private key, the single sign-on client secret and every Gemini key this server has."
         tenant={null}
         severity="high"
         confirmPhrase="EXPORT SECRETS"
-        confirmLabel="Download bundle"
+        confirmLabel={exportError ? "Try again" : "Download bundle"}
         busy={exporting}
         changes={[
           {
@@ -573,7 +563,7 @@ export function ConfigBackupPanel() {
           {
             label: "Handling",
             after:
-              "Anyone holding the file can act as this app — store it somewhere access-controlled",
+              "Anyone holding the file can act as this app. Store it like a password.",
             emphasis: true,
           },
         ]}

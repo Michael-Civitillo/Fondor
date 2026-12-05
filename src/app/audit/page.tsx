@@ -4,14 +4,13 @@ import { useEffect, useRef, useState } from "react";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
-import { PageHeader } from "@/components/page-header";
+import { PageBody, PageHeader } from "@/components/page-header";
 import { FeedbackAlert } from "@/components/feedback-alert";
 import { AiSummary } from "@/components/ai-summary";
 import { CoverageNote, readCoverage, type Coverage } from "@/components/coverage-note";
@@ -75,11 +74,11 @@ export default function Audit() {
       } else {
         setMessage({
           type: "error",
-          text: result.error || "Audit failed",
+          text: result.error || "The audit failed.",
         });
       }
     } catch {
-      setMessage({ type: "error", text: "Failed to connect to the API" });
+      setMessage({ type: "error", text: "Could not reach the server." });
     } finally {
       setLoading(false);
     }
@@ -89,27 +88,22 @@ export default function Audit() {
     <>
       <PageHeader
         title="User Audit"
-        description="Enter a user's email and get a full AI-powered breakdown of their email delegates, calendar sharing, forwarding, and potential security concerns."
+        description="An AI summary of one user's mail delegates, calendar sharing and forwarding, with anything that looks risky."
       />
 
-      <FeedbackAlert message={message} className="mb-6" />
+      <PageBody width="narrow">
+        <FeedbackAlert message={message} />
 
-      <div className="max-w-3xl space-y-6">
-        {/* Input */}
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <Shield className="h-5 w-5" />
-              Run User Audit
+              <Shield />
+              Audit a user
             </CardTitle>
-            <CardDescription>
-              Pulls email delegates, calendar sharing rules, forwarding settings,
-              and mailbox info — then summarizes it all.
-            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="space-y-2">
-              <Label htmlFor="user">User Email</Label>
+              <Label htmlFor="user">User to audit</Label>
               <div className="flex gap-2">
                 <Input
                   id="user"
@@ -118,48 +112,32 @@ export default function Audit() {
                   onChange={(e) => setUser(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && !loading && runAudit()}
                 />
-                <Button
-                  onClick={runAudit}
-                  disabled={!user.trim() || loading}
-                >
-                  {loading ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Search className="h-4 w-4" />
-                  )}
+                <Button onClick={runAudit} disabled={!user.trim() || loading}>
+                  <Search />
+                  Run audit
                 </Button>
               </div>
             </div>
+
+            {loading && (
+              <p
+                role="status"
+                className="flex items-center gap-2 text-sm text-muted-foreground"
+              >
+                <Loader2 className="size-4 shrink-0 animate-spin" />
+                Reading their Gmail and Calendar settings, then writing the
+                report…
+              </p>
+            )}
           </CardContent>
         </Card>
 
-        {/* Loading */}
-        {loading && (
-          <Card>
-            <CardContent>
-              <div className="flex flex-col items-center gap-3 py-8 text-muted-foreground">
-                <Loader2 className="h-8 w-8 animate-spin text-primary" />
-                <div className="text-center">
-                  <p className="font-medium text-foreground">
-                    Running audit...
-                  </p>
-                  <p className="text-sm">
-                    Pulling data from Gmail and Calendar APIs, then
-                    generating the report.
-                  </p>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-        )}
-
-        {/* Results */}
         {summary && (
           <Card>
             <CardHeader>
               <CardTitle className="flex items-center gap-2">
-                <FileText className="h-5 w-5" />
-                Audit Report — {summaryUser}
+                <FileText />
+                Report for {summaryUser}
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -169,7 +147,7 @@ export default function Audit() {
             </CardContent>
           </Card>
         )}
-      </div>
+      </PageBody>
     </>
   );
 }

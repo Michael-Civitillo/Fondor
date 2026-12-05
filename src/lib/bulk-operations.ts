@@ -107,7 +107,7 @@ export const OPERATIONS: Record<OperationId, OperationDef> = {
     endpoint: "/api/gws/email-transfer",
     method: "POST",
     columns: ["sourceUser", "targetUser", "action (optional)"],
-    hint: "One row per mailbox: source, forward-to target, and optionally what happens to originals (keep, archive, trash, markRead — defaults to keep).",
+    hint: "One row per mailbox: forward from, forward to, and optionally what happens to the original (keep, archive, trash or markRead; keep if left out).",
     example: "alice@yourdomain.com,bob@yourdomain.com,keep",
     toBody: (c) => ({
       sourceUser: c[0],
@@ -123,14 +123,14 @@ export const OPERATIONS: Record<OperationId, OperationDef> = {
       return null;
     },
     warning:
-      "Rows that forward to an address outside this tenant's verified domains are rejected by the server (they need the dedicated Email Transfer page's external confirmation) and will show as failed.",
+      "Rows that forward to an address outside this tenant's verified domains are refused and show as failed. Set those up on the Email Transfer page, which asks you to confirm the outside address.",
   },
   group_add: {
     label: "Add group member",
     endpoint: "/api/admin/groups/members",
     method: "POST",
     columns: ["group", "member", "role (optional)"],
-    hint: "One row per membership: the group's address, the person to add, and optionally their role (MEMBER, MANAGER or OWNER). Leave the role out to add ordinary members without touching anyone who is already in the group.",
+    hint: "One row per membership: the group's address, the person to add, and optionally their role (MEMBER, MANAGER or OWNER). Without a role, anyone already in the group is left as they are.",
     example: "all-staff@yourdomain.com,alice@yourdomain.com",
     toBody: (c) => {
       const role = c[2] ? canonical(c[2], GROUP_ROLES) : null;
@@ -152,7 +152,7 @@ export const OPERATIONS: Record<OperationId, OperationDef> = {
       return null;
     },
     warning:
-      "A row that names a role sets that role even for someone already in the group, so it can demote an owner or manager. Rows without a role never change an existing member. Rows that add someone outside this tenant's domains are refused by the server (add them on the Groups page, which asks you to confirm the outside address) and will show as failed.",
+      "A row that names a role sets that role even for someone already in the group, so it can demote an owner or manager. Rows without a role never change an existing member. Rows that add someone outside this tenant's domains are refused and show as failed: add them on the Groups page, which asks you to confirm the outside address.",
   },
   group_remove: {
     label: "Remove group member",
@@ -174,7 +174,7 @@ export const OPERATIONS: Record<OperationId, OperationDef> = {
     endpoint: "/api/gws/calendar-delegation",
     method: "POST",
     columns: ["calendar", "shareWith", "role (optional)"],
-    hint: "One row per share: whose calendar, who gets access, and optionally how much (freeBusyReader, reader or writer — defaults to reader). To make someone an owner, use the Calendar Delegation page.",
+    hint: "One row per share: whose calendar, who gets access, and optionally how much (freeBusyReader, reader or writer; reader if left out).",
     example: "alice@yourdomain.com,bob@yourdomain.com,reader",
     toBody: (c) => ({
       calendarId: c[0],
@@ -199,7 +199,7 @@ export const OPERATIONS: Record<OperationId, OperationDef> = {
     endpoint: "/api/offboarding/step",
     method: "POST",
     columns: ["user"],
-    hint: "One account per row. Each is signed out and can't sign in again until it is re-enabled. Mail still arrives and nothing is deleted. For someone leaving for good, Offboarding does more (forwarding, transfers, group removal).",
+    hint: "One account per row. Each is locked out until it is re-enabled; mail still arrives and nothing is deleted. For someone leaving for good, use Offboarding.",
     example: "alice@yourdomain.com",
     toBody: (c) => ({ step: "suspend", user: c[0], confirm: c[0] }),
     validateRow: (c) => singleEmail(c, "user"),

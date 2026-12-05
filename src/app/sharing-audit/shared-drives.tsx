@@ -10,21 +10,24 @@ import {
 } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { MoreInfo } from "@/components/more-info";
 import {
   AlertTriangle,
-  ChevronDown,
   ChevronRight,
   Download,
   FolderTree,
   Loader2,
   PlayCircle,
   X,
+  XCircle,
 } from "lucide-react";
+import { cn } from "@/lib/utils";
 import { tfetch, tenantPinProblem } from "@/lib/tenant-client";
 import { googleLink } from "@/lib/google-links";
 
 /**
- * Shared drives, for the External Sharing Audit.
+ * Shared drives, for the Sharing Audit.
  *
  * The per-user audit on this page looks at files people own. A file in a
  * shared drive is owned by the drive, so that audit never sees it. This
@@ -357,7 +360,7 @@ export function SharedDrivesAudit({ tenantId }: { tenantId: string | null }) {
           setDone(true);
         }
       } else {
-        setError("Failed to connect to the API");
+        setError("Could not reach the server.");
         setStopped("failed");
         setDone(true);
       }
@@ -405,28 +408,37 @@ export function SharedDrivesAudit({ tenantId }: { tenantId: string | null }) {
       <Card data-testid="shared-drives-card">
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <FolderTree className="h-5 w-5" />
+            <FolderTree />
             Audit shared drives
           </CardTitle>
-          <CardDescription>
-            The audits above look at files people own. Files in a shared drive
-            belong to the drive, so they are checked here: who outside your
-            organisation is a member of each drive, and which files inside are
-            shared outside on top of that. Read-only. To change what it finds,
-            use the drive&apos;s Manage members and each file&apos;s Share
-            dialog in Google Drive.
+          <CardDescription className="space-y-2">
+            <p>
+              Checks every shared drive for members from outside the
+              organisation, and for files shared outside on top of that.
+              Read-only.
+            </p>
+            <MoreInfo>
+              <p>
+                The audits above look at files people own. Files in a shared
+                drive belong to the drive, so they are checked here.
+              </p>
+              <p>
+                To change what it finds, use the drive&apos;s Manage members
+                and each file&apos;s Share dialog in Google Drive.
+              </p>
+            </MoreInfo>
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="flex flex-wrap items-center gap-2">
             {scanning ? (
-              <Button variant="secondary" onClick={cancel}>
-                <X className="h-4 w-4" />
+              <Button variant="outline" onClick={cancel}>
+                <X />
                 Cancel
               </Button>
             ) : (
               <Button onClick={() => void run()}>
-                <PlayCircle className="h-4 w-4" />
+                <PlayCircle />
                 {started ? "Scan again" : "Scan shared drives"}
               </Button>
             )}
@@ -452,14 +464,15 @@ export function SharedDrivesAudit({ tenantId }: { tenantId: string | null }) {
                 )
               }
             >
-              <Download className="h-4 w-4" />
+              <Download />
               Export CSV
             </Button>
           </div>
           {error && (
-            <p className="text-sm text-danger-fg break-words" role="alert">
-              {error}
-            </p>
+            <Alert variant="destructive">
+              <XCircle />
+              <AlertDescription className="break-words">{error}</AlertDescription>
+            </Alert>
           )}
           {started && (
             <div
@@ -467,9 +480,16 @@ export function SharedDrivesAudit({ tenantId }: { tenantId: string | null }) {
               role="status"
               data-testid="shared-drives-status"
             >
-              {scanning && <Loader2 className="h-4 w-4 animate-spin" />}
+              {scanning && <Loader2 className="size-4 animate-spin" />}
               <span>{summary()}</span>
             </div>
+          )}
+          {done && !scanning && drives.length === 0 && !error && (
+            <p className="text-sm text-muted-foreground">
+              {stopped === "cancelled"
+                ? "Cancelled before any shared drive was listed."
+                : "This tenant has no shared drives."}
+            </p>
           )}
         </CardContent>
       </Card>
@@ -507,14 +527,6 @@ export function SharedDrivesAudit({ tenantId }: { tenantId: string | null }) {
             )}
           </CardContent>
         </Card>
-      )}
-
-      {done && !scanning && drives.length === 0 && !error && (
-        <p className="text-sm text-muted-foreground">
-          {stopped === "cancelled"
-            ? "Cancelled before any shared drive was listed."
-            : "This tenant has no shared drives."}
-        </p>
       )}
     </>
   );
@@ -578,11 +590,12 @@ const DriveRow = memo(function DriveRow({
         </div>
         <span className="flex shrink-0 items-center text-muted-foreground">
           {d.state === "scanning" ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
-          ) : isOpen ? (
-            <ChevronDown className="h-4 w-4" />
+            <Loader2 className="size-4 animate-spin" />
           ) : (
-            <ChevronRight className="h-4 w-4" />
+            <ChevronRight
+              aria-hidden
+              className={cn("size-4 transition-transform", isOpen && "rotate-90")}
+            />
           )}
         </span>
       </button>

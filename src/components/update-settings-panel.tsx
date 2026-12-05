@@ -1,8 +1,11 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { ExternalLink, Loader2, RefreshCw } from "lucide-react";
+import { Checkbox } from "@/components/ui/checkbox";
+import { FeedbackAlert } from "@/components/feedback-alert";
+import { ArrowUpCircle, ExternalLink, Loader2, RefreshCw, XCircle } from "lucide-react";
 import { UPDATE_STATUS_EVENT } from "./update-notice";
 
 interface UpdateStatus {
@@ -76,61 +79,74 @@ export function UpdateSettingsPanel() {
 
   return (
     <div className="space-y-4 text-sm" data-testid="update-settings">
-      <p>
-        This is version{" "}
-        <span className="font-medium" data-testid="running-version">
-          {status?.current ?? "..."}
-        </span>
-        .
-      </p>
+      {status ? (
+        <p>
+          This is version{" "}
+          <span className="font-medium" data-testid="running-version">
+            {status.current}
+          </span>
+          .
+        </p>
+      ) : (
+        !failure && (
+          <p className="flex items-center gap-2 text-muted-foreground">
+            <Loader2 className="size-4 animate-spin" />
+            Loading…
+          </p>
+        )
+      )}
 
-      <label className="flex items-start gap-2">
-        <input
-          type="checkbox"
-          className="mt-1"
+      <label className="flex items-start gap-3">
+        <Checkbox
+          className="mt-0.5"
           checked={status?.enabled ?? false}
           disabled={!status || busy}
           onChange={(e) => void send({ enabled: e.target.checked })}
           data-testid="update-check-toggle"
         />
         <span>
-          Tell me when a newer version is out
-          <span className="block text-xs text-muted-foreground">
-            Off unless you tick this. When on, Open Admin asks GitHub about
-            twice a day which release is the newest. The request says nothing
-            about your organisation, your tenants or you. Nothing is downloaded
-            or installed: you get a link, here and at the bottom of the menu.
+          <span className="font-medium">Tell me when a newer version is out</span>
+          <span className="mt-1 block text-xs text-muted-foreground">
+            Open Admin asks GitHub about twice a day which release is the
+            newest. The request says nothing about your organisation, your
+            tenants or you. Nothing is downloaded or installed: you get a link.
           </span>
         </span>
       </label>
 
       {status?.enabled && (
-        <div className="space-y-2 rounded-lg border bg-muted/30 p-3" data-testid="update-status">
+        <div className="space-y-3" data-testid="update-status">
           {status.error ? (
-            <p className="text-danger-fg">Could not check: {status.error}</p>
+            <Alert variant="destructive">
+              <XCircle />
+              <AlertDescription>Could not check: {status.error}</AlertDescription>
+            </Alert>
           ) : status.updateAvailable && status.latest ? (
-            <p>
-              <span className="font-medium">{`Version ${status.latest} is out.`}</span>{" "}
-              <a
-                href={status.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 underline underline-offset-2"
-              >
-                Open the download page
-                <ExternalLink className="h-3 w-3" />
-              </a>
-            </p>
+            <Alert variant="info">
+              <ArrowUpCircle />
+              <AlertDescription className="space-y-1">
+                <div>
+                  <span className="font-medium">{`Version ${status.latest} is out.`}</span>{" "}
+                  <a
+                    href={status.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1"
+                  >
+                    Open the download page
+                    <ExternalLink className="size-3" />
+                  </a>
+                </div>
+                <div className="text-xs">
+                  To update, download the new file and use it in place of the
+                  old one. Your tenants and settings are kept.
+                </div>
+              </AlertDescription>
+            </Alert>
           ) : status.latest ? (
-            <p>{`You have the newest version (${status.latest} is the latest release).`}</p>
+            <p>You have the newest version.</p>
           ) : (
-            <p className="text-muted-foreground">{busy ? "Checking..." : "Not checked yet."}</p>
-          )}
-          {status.updateAvailable && (
-            <p className="text-xs text-muted-foreground">
-              To update, download the new file and use it in place of the old
-              one. Your tenants and settings are kept.
-            </p>
+            <p className="text-muted-foreground">{busy ? "Checking…" : "Not checked yet."}</p>
           )}
           <div className="flex flex-wrap items-center gap-3">
             <Button
@@ -139,11 +155,7 @@ export function UpdateSettingsPanel() {
               disabled={busy}
               onClick={() => void send({ check: true })}
             >
-              {busy ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5" />
-              )}
+              {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
               Check now
             </Button>
             {status.checkedAt && (
@@ -155,7 +167,7 @@ export function UpdateSettingsPanel() {
         </div>
       )}
 
-      {failure && <p className="text-xs text-danger-fg">{failure}</p>}
+      <FeedbackAlert message={failure ? { type: "error", text: failure } : null} />
     </div>
   );
 }

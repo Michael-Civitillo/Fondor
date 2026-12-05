@@ -7,28 +7,30 @@ import {
   tenantStateGeneration,
   useCurrentTenant,
 } from "@/lib/tenant-client";
+import Link from "next/link";
 import {
   Card,
+  CardAction,
   CardContent,
   CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
-import { Alert, AlertDescription } from "@/components/ui/alert";
-import { PageHeader } from "@/components/page-header";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { EmptyState } from "@/components/empty-state";
+import { FeedbackAlert } from "@/components/feedback-alert";
 import {
   Building2,
   Plus,
   Trash2,
   Pencil,
   Check,
-  X,
-  AlertCircle,
+  ArrowRight,
   ArrowRightLeft,
   ShieldCheck,
   Loader2,
@@ -75,6 +77,9 @@ export default function TenantsPage() {
     activeTenantId: null,
   });
   const [loading, setLoading] = useState(true);
+  // Whether the list has ever arrived. Until it has, an empty list means
+  // "not known", not "no tenants".
+  const [loaded, setLoaded] = useState(false);
   const [adding, setAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<TenantForm>(defaultForm());
@@ -83,6 +88,8 @@ export default function TenantsPage() {
   const [saving, setSaving] = useState(false);
   const [switching, setSwitching] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Tenant | null>(null);
+  // A failed delete is shown in the dialog that started it.
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [preflightByTenant, setPreflightByTenant] = useState<
     Record<string, PreflightState>
   >({});
@@ -91,8 +98,7 @@ export default function TenantsPage() {
   // it without this page knowing, so the "Active" badge follows it.
   const { id: currentTenantId } = useCurrentTenant();
 
-  const load = useCallback(() => {
-    setLoading(true);
+  const fetchTenants = useCallback(() => {
     // Snapshot the tenant-state generation before the round trip: if a switch
     // lands while this list is in flight (the sidebar, another tab's
     // re-sync, a Switch button here), the answer describes the tenant that
@@ -110,6 +116,7 @@ export default function TenantsPage() {
         const tenants: Tenant[] = data.tenants ?? [];
         const activeId: string | null = data.activeTenantId ?? null;
         setState({ tenants, activeTenantId: activeId });
+        setLoaded(true);
         if (tenantStateGeneration() !== genBefore) return;
         // Keep the module-scoped current tenant (used by tfetch's x-tenant-id
         // header and confirm dialogs) in sync with the server's active tenant.
@@ -120,13 +127,19 @@ export default function TenantsPage() {
           activeId ? tenants.find((t) => t.id === activeId) ?? null : null
         );
       })
-      .catch(() => setError("Failed to load tenants"))
+      .catch(() => setError("Could not load the tenants."))
       .finally(() => setLoading(false));
   }, []);
 
+  const load = useCallback(() => {
+    setLoading(true);
+    return fetchTenants();
+  }, [fetchTenants]);
+
+  // `loading` starts out true, so the first load only has to fetch.
   useEffect(() => {
-    load();
-  }, [load]);
+    void fetchTenants();
+  }, [fetchTenants]);
 
   function updateForm(
     f: TenantForm,
@@ -139,9 +152,9 @@ export default function TenantsPage() {
 
   async function handleAdd() {
     setError(null);
-    if (!form.name.trim()) return setError("Name is required");
+    if (!form.name.trim()) return setError("Display name is required");
     if (!form.credentialsFile.trim())
-      return setError("Credentials file path is required");
+      return setError("Service account JSON path is required");
     if (!form.adminEmail.trim()) return setError("Admin email is required");
 
     setSaving(true);
@@ -164,7 +177,7 @@ export default function TenantsPage() {
       load();
       notifyTenantsChanged();
     } catch {
-      setError("Network error — tenant not saved");
+      setError("Could not reach the server.");
     } finally {
       setSaving(false);
     }
@@ -172,9 +185,9 @@ export default function TenantsPage() {
 
   async function handleUpdate(id: string) {
     setError(null);
-    if (!editForm.name.trim()) return setError("Name is required");
+    if (!editForm.name.trim()) return setError("Display name is required");
     if (!editForm.credentialsFile.trim())
-      return setError("Credentials file path is required");
+      return setError("Service account JSON path is required");
     if (!editForm.adminEmail.trim()) return setError("Admin email is required");
 
     setSaving(true);
@@ -198,7 +211,7 @@ export default function TenantsPage() {
       load();
       notifyTenantsChanged();
     } catch {
-      setError("Network error — changes not saved");
+      setError("Could not reach the server.");
     } finally {
       setSaving(false);
     }
@@ -209,6 +222,7 @@ export default function TenantsPage() {
     // Clear a stale banner (matching handleAdd/handleUpdate) so a message from
     // an earlier failed attempt can't outlive a retry that succeeds.
     setError(null);
+    setDeleteError(null);
     try {
       const res = await fetch(`/api/tenants/${id}`, { method: "DELETE" });
       if (res.ok) {
@@ -220,10 +234,10 @@ export default function TenantsPage() {
         notifyTenantsChanged();
       } else {
         const data = await res.json();
-        setError(data.error ?? "Failed to delete tenant");
+        setDeleteError(data.error ?? "Failed to delete tenant");
       }
     } catch {
-      setError("Network error — tenant not deleted");
+      setDeleteError("Could not reach the server.");
     } finally {
       setSaving(false);
     }
@@ -251,14 +265,14 @@ export default function TenantsPage() {
         setError(data.error ?? "Failed to switch tenant");
       }
     } catch {
-      setError("Network error — could not switch tenant");
+      setError("Could not reach the server.");
     } finally {
       setSwitching(null);
     }
   }
 
   // `fresh` skips the server's short per-tenant cache. A retry means the
-  // operator just changed something in Admin Console and wants the real answer,
+  // operator just changed something in the Admin console and wants the real answer,
   // not the one from ten seconds ago.
   async function runPreflight(tenantId: string, fresh = false) {
     setPreflightByTenant((prev) => ({ ...prev, [tenantId]: { kind: "loading" } }));
@@ -275,7 +289,7 @@ export default function TenantsPage() {
           ...prev,
           [tenantId]: {
             kind: "error",
-            message: json.error ?? "Preflight failed",
+            message: json.error ?? "The scope check failed.",
           },
         }));
         return;
@@ -284,12 +298,12 @@ export default function TenantsPage() {
         ...prev,
         [tenantId]: { kind: "ok", data: json.data as PreflightResult },
       }));
-    } catch (e) {
+    } catch {
       setPreflightByTenant((prev) => ({
         ...prev,
         [tenantId]: {
           kind: "error",
-          message: e instanceof Error ? e.message : "Network error",
+          message: "Could not reach the server.",
         },
       }));
     }
@@ -321,34 +335,24 @@ export default function TenantsPage() {
     <>
       <PageHeader
         title="Tenants"
-        description="Manage multiple Google Workspace environments and switch between them instantly."
+        description="Add the Google Workspace environments you manage and choose which one to work in."
       />
 
-      <div className="max-w-3xl space-y-6">
-        {error && (
-          <Alert variant="destructive">
-            <AlertCircle className="h-4 w-4 text-danger" />
-            <AlertDescription>
-              {error}
-            </AlertDescription>
-          </Alert>
-        )}
+      <PageBody width="narrow">
+        <FeedbackAlert message={error ? { type: "error", text: error } : null} />
 
-        {/* Tenant list */}
         <Card>
           <CardHeader>
-            <div className="flex items-center justify-between">
-              <div>
-                <CardTitle className="flex items-center gap-2">
-                  <Building2 className="h-5 w-5" />
-                  Configured Tenants
-                </CardTitle>
-                <CardDescription className="mt-1">
-                  Switch tenants to work in different Google Workspace
-                  environments. No data carries over between tenants.
-                </CardDescription>
-              </div>
-              {!adding && (
+            <CardTitle className="flex items-center gap-2">
+              <Building2 />
+              Configured tenants
+            </CardTitle>
+            <CardDescription>
+              Everything you do runs in the active tenant. Nothing carries over
+              between tenants.
+            </CardDescription>
+            {!adding && (
+              <CardAction>
                 <Button
                   size="sm"
                   onClick={() => {
@@ -356,58 +360,50 @@ export default function TenantsPage() {
                     setError(null);
                   }}
                 >
-                  <Plus className="h-4 w-4 mr-1.5" />
-                  Add Tenant
+                  <Plus />
+                  Add tenant
                 </Button>
-              )}
-            </div>
+              </CardAction>
+            )}
           </CardHeader>
 
           <CardContent className="space-y-3">
             {loading ? (
-              <p className="text-sm text-muted-foreground py-4 text-center">
-                Loading…
-              </p>
-            ) : state.tenants.length === 0 && !adding ? (
-              <div className="py-8 text-center">
-                <Building2 className="h-8 w-8 text-muted-foreground mx-auto mb-3" />
-                <p className="text-sm text-muted-foreground">
-                  No tenants configured yet.
-                </p>
-                <p className="text-xs text-muted-foreground mt-1 max-w-sm mx-auto">
-                  First time here? The guided walkthrough will take you through the CLI install, service account setup, and adding your tenant.
-                </p>
-                <div className="mt-4 flex items-center justify-center gap-2">
-                  <Button
-                    size="sm"
-                    onClick={() => {
-                      window.location.href = "/setup";
-                    }}
-                  >
-                    <Plus className="h-4 w-4 mr-1.5" />
-                    Start guided onboarding
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setAdding(true)}
-                  >
-                    Or add manually
-                  </Button>
-                </div>
+              <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" />
+                Loading tenants…
               </div>
+            ) : state.tenants.length === 0 && !adding ? (
+              // After a failed load the banner above says so; this stays blank.
+              loaded && (
+                <div className="pb-4 text-center">
+                  <EmptyState className="pb-4">
+                    No tenants yet. Add one here, or let the Setup guide walk
+                    you through it.
+                  </EmptyState>
+                  <Link
+                    href="/setup"
+                    className={cn(buttonVariants({ variant: "outline", size: "sm" }))}
+                  >
+                    Open the Setup guide
+                    <ArrowRight />
+                  </Link>
+                </div>
+              )
             ) : (
               state.tenants.map((tenant, idx) => {
                 const tc = tenantColorClasses(tenant.color);
                 const isActive =
                   tenant.id === (currentTenantId ?? state.activeTenantId);
                 const isEditing = editingId === tenant.id;
+                const preflight = preflightByTenant[tenant.id];
 
                 return (
                   <div key={tenant.id}>
                     {idx > 0 && <Separator className="mb-3" />}
                     {isEditing ? (
                       <TenantFormFields
+                        idPrefix="edit-tenant"
                         form={editForm}
                         onChange={(key, val) =>
                           updateForm(editForm, setEditForm, key, val)
@@ -422,104 +418,105 @@ export default function TenantsPage() {
                         saveLabel="Save changes"
                       />
                     ) : (
-                      <div className="flex items-start gap-3">
-                        <span
-                          className={cn(
-                            "mt-0.5 h-3 w-3 rounded-full shrink-0",
-                            tc.dot
-                          )}
-                        />
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <p className="text-sm font-semibold">
-                              {tenant.name}
-                            </p>
-                            {isActive && (
-                              <Badge
-                                variant="outline"
-                                className={cn(
-                                  "text-xs",
-                                  tc.bg,
-                                  tc.text,
-                                  tc.border
-                                )}
-                              >
-                                Active
-                              </Badge>
+                      <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
+                        <div className="flex min-w-0 flex-1 basis-56 items-start gap-3">
+                          <span
+                            aria-hidden
+                            className={cn(
+                              "mt-1 size-3 shrink-0 rounded-full",
+                              tc.dot
                             )}
+                          />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <p className="text-sm font-semibold">
+                                {tenant.name}
+                              </p>
+                              {isActive && (
+                                <Badge
+                                  variant="outline"
+                                  className={cn(tc.bg, tc.text, tc.border)}
+                                >
+                                  Active
+                                </Badge>
+                              )}
+                            </div>
+                            <p
+                              className="mt-0.5 truncate text-xs text-muted-foreground"
+                              title={tenant.adminEmail}
+                            >
+                              {tenant.adminEmail}
+                            </p>
+                            <p
+                              className="truncate font-mono text-xs text-muted-foreground"
+                              title={tenant.credentialsFile}
+                            >
+                              {tenant.credentialsFile}
+                            </p>
                           </div>
-                          <p className="text-xs text-muted-foreground mt-0.5 truncate">
-                            {tenant.adminEmail}
-                          </p>
-                          <p className="text-xs text-muted-foreground truncate">
-                            {tenant.credentialsFile}
-                          </p>
                         </div>
-                        <div className="flex items-center gap-1 shrink-0">
+                        <div className="flex shrink-0 items-center gap-1">
                           {!isActive && (
                             <Button
                               variant="outline"
                               size="sm"
+                              aria-label={`Switch to ${tenant.name}`}
                               onClick={() => handleActivate(tenant.id)}
                               // One switch at a time: two in flight can land
                               // in either order and leave the app on the one
                               // clicked first.
                               disabled={switching !== null}
-                              className="h-8 text-xs"
                             >
-                              <ArrowRightLeft className="h-3.5 w-3.5 mr-1" />
-                              {switching === tenant.id
-                                ? "Switching…"
-                                : "Switch"}
+                              {switching === tenant.id ? (
+                                <Loader2 className="animate-spin" />
+                              ) : (
+                                <ArrowRightLeft />
+                              )}
+                              Switch
                             </Button>
                           )}
                           <Button
                             variant="outline"
                             size="sm"
                             onClick={() => {
-                              const cur = preflightByTenant[tenant.id];
-                              if (cur) dismissPreflight(tenant.id);
+                              if (preflight) dismissPreflight(tenant.id);
                               else void runPreflight(tenant.id);
                             }}
-                            disabled={
-                              preflightByTenant[tenant.id]?.kind === "loading"
-                            }
-                            className="h-8 text-xs"
-                            title="Verify that every OAuth scope Open Admin needs is authorized in Domain-Wide Delegation"
+                            disabled={preflight?.kind === "loading"}
+                            title="Check that every scope Open Admin needs is authorised in domain-wide delegation"
                           >
-                            {preflightByTenant[tenant.id]?.kind === "loading" ? (
-                              <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
+                            {preflight?.kind === "loading" ? (
+                              <Loader2 className="animate-spin" />
                             ) : (
-                              <ShieldCheck className="h-3.5 w-3.5 mr-1" />
+                              <ShieldCheck />
                             )}
-                            {preflightByTenant[tenant.id]
-                              ? "Hide scopes"
-                              : "Test scopes"}
+                            {preflight ? "Hide scopes" : "Test scopes"}
                           </Button>
                           <Button
                             variant="ghost"
-                            size="sm"
+                            size="icon-sm"
+                            aria-label={`Edit ${tenant.name}`}
                             onClick={() => startEdit(tenant)}
-                            className="h-8 w-8 p-0"
                           >
-                            <Pencil className="h-3.5 w-3.5" />
-                            <span className="sr-only">Edit</span>
+                            <Pencil />
                           </Button>
                           <Button
                             variant="ghost"
-                            size="sm"
-                            onClick={() => setDeleteTarget(tenant)}
-                            className="h-8 w-8 p-0 text-danger hover:bg-danger/10 hover:text-danger"
+                            size="icon-sm"
+                            aria-label={`Delete ${tenant.name}`}
+                            onClick={() => {
+                              setDeleteError(null);
+                              setDeleteTarget(tenant);
+                            }}
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            <span className="sr-only">Delete</span>
+                            <Trash2 className="text-danger" />
                           </Button>
                         </div>
                       </div>
                     )}
-                    {preflightByTenant[tenant.id] && !isEditing && (
+                    {preflight && !isEditing && (
                       <ScopePreflightPanel
-                        state={preflightByTenant[tenant.id]}
+                        state={preflight}
                         onRetry={() => void runPreflight(tenant.id, true)}
                       />
                     )}
@@ -528,13 +525,13 @@ export default function TenantsPage() {
               })
             )}
 
-            {/* Add tenant form */}
             {adding && (
               <>
                 {state.tenants.length > 0 && <Separator />}
-                <div>
-                  <p className="text-sm font-semibold mb-3">New Tenant</p>
+                <div className="space-y-3">
+                  <p className="text-sm font-semibold">New tenant</p>
                   <TenantFormFields
+                    idPrefix="new-tenant"
                     form={form}
                     onChange={(key, val) =>
                       updateForm(form, setForm, key, val)
@@ -553,50 +550,29 @@ export default function TenantsPage() {
             )}
           </CardContent>
         </Card>
-
-        {/* Info card */}
-        <Card>
-          <CardContent>
-            <div className="space-y-3 text-sm text-muted-foreground">
-              <p className="font-medium text-foreground">
-                How tenant switching works
-              </p>
-              <ul className="space-y-1.5 list-disc list-inside">
-                <li>
-                  Each tenant has its own service account credentials and admin
-                  email.
-                </li>
-                <li>
-                  Switching tenants immediately changes which Google Workspace
-                  environment all commands run against.
-                </li>
-                <li>
-                  Nothing carries over — delegations, audits, and transfers
-                  always target the active tenant.
-                </li>
-                <li>
-                  The active tenant is shown at all times in the sidebar.
-                </li>
-              </ul>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
+      </PageBody>
 
       <ConfirmActionDialog
         open={!!deleteTarget}
-        onOpenChange={(o) => !saving && !o && setDeleteTarget(null)}
+        onOpenChange={(o) => {
+          if (saving || o) return;
+          setDeleteError(null);
+          setDeleteTarget(null);
+        }}
         title="Delete tenant"
-        summary="This only removes the tenant from Open Admin. It does NOT modify Google Workspace."
+        summary="This only removes the tenant from Open Admin. Nothing changes in Google Workspace."
         tenant={null}
         severity="medium"
-        confirmLabel="Delete tenant"
+        confirmLabel={deleteError ? "Try again" : "Delete tenant"}
         busy={saving}
+        error={deleteError}
         changes={[
-          { label: "Tenant name", after: deleteTarget?.name ?? "" },
+          { label: "Display name", after: deleteTarget?.name ?? "" },
           { label: "Admin email", after: deleteTarget?.adminEmail ?? "" },
-          { label: "Credentials path", after: deleteTarget?.credentialsFile ?? "" },
-          { label: "Affects Google Workspace?", after: "No — config-only delete" },
+          {
+            label: "Service account JSON path",
+            after: deleteTarget?.credentialsFile ?? "",
+          },
         ]}
         onConfirm={() => {
           if (deleteTarget) void handleDelete(deleteTarget.id);
@@ -607,6 +583,7 @@ export default function TenantsPage() {
 }
 
 function TenantFormFields({
+  idPrefix,
   form,
   onChange,
   onSave,
@@ -614,6 +591,8 @@ function TenantFormFields({
   saving,
   saveLabel,
 }: {
+  /** Keeps field ids apart when the add and edit forms are both open. */
+  idPrefix: string;
   form: TenantForm;
   onChange: (key: keyof TenantForm, value: string) => void;
   onSave: () => void;
@@ -622,36 +601,42 @@ function TenantFormFields({
   saveLabel: string;
 }) {
   return (
-    <div className="space-y-4 p-4 rounded-lg border bg-muted/30">
-      <div className="grid grid-cols-2 gap-4">
-        <div className="space-y-1.5">
-          <Label htmlFor="t-name" className="text-xs">
+    <div className="space-y-4 rounded-lg border bg-muted/30 p-4">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <div className="space-y-2">
+          <Label htmlFor={`${idPrefix}-name`}>
             Display name <span className="text-danger">*</span>
           </Label>
           <Input
-            id="t-name"
+            id={`${idPrefix}-name`}
             value={form.name}
             onChange={(e) => onChange("name", e.target.value)}
             placeholder="Production"
-            className="h-8 text-sm"
           />
         </div>
-        <div className="space-y-1.5">
-          <Label className="text-xs">Color</Label>
-          <div className="flex gap-1.5 pt-1">
+        <div className="space-y-2">
+          <Label id={`${idPrefix}-colour`}>Colour</Label>
+          <div
+            role="group"
+            aria-labelledby={`${idPrefix}-colour`}
+            className="flex h-9 items-center gap-2"
+          >
             {TENANT_COLORS.map((color) => {
               const tc = TENANT_COLOR_CLASSES[color];
+              const selected = form.color === color;
               return (
                 <button
                   key={color}
                   type="button"
                   onClick={() => onChange("color", color)}
                   title={color}
+                  aria-label={color}
+                  aria-pressed={selected}
                   className={cn(
-                    "h-5 w-5 rounded-full transition-transform",
+                    "size-5 rounded-full outline-none transition-transform focus-visible:ring-3 focus-visible:ring-ring/40",
                     tc.dot,
-                    form.color === color
-                      ? "ring-2 ring-offset-1 ring-foreground scale-125"
+                    selected
+                      ? "scale-125 ring-2 ring-foreground ring-offset-1"
                       : "hover:scale-110"
                   )}
                 />
@@ -661,43 +646,48 @@ function TenantFormFields({
         </div>
       </div>
 
-      <div className="space-y-1.5">
-        <Label htmlFor="t-creds" className="text-xs">
+      <div className="space-y-2">
+        <Label htmlFor={`${idPrefix}-creds`}>
           Service account JSON path <span className="text-danger">*</span>
         </Label>
         <Input
-          id="t-creds"
+          id={`${idPrefix}-creds`}
           value={form.credentialsFile}
           onChange={(e) => onChange("credentialsFile", e.target.value)}
-          placeholder="Absolute path to .json key (e.g. /Users/me/key.json or C:\\creds\\key.json)"
-          className="h-8 text-sm font-mono"
+          placeholder="/Users/me/key.json"
+          className="font-mono"
+          spellCheck={false}
         />
+        <p className="text-xs text-muted-foreground">
+          The full path to the key file on this server, such as{" "}
+          <code className="font-mono">/Users/me/key.json</code> or{" "}
+          <code className="font-mono">C:\creds\key.json</code>.
+        </p>
       </div>
 
-      <div className="space-y-1.5">
-        <Label htmlFor="t-admin" className="text-xs">
+      <div className="space-y-2">
+        <Label htmlFor={`${idPrefix}-admin`}>
           Admin email <span className="text-danger">*</span>
         </Label>
         <Input
-          id="t-admin"
+          id={`${idPrefix}-admin`}
           type="email"
           value={form.adminEmail}
           onChange={(e) => onChange("adminEmail", e.target.value)}
           placeholder="admin@yourdomain.com"
-          className="h-8 text-sm"
         />
         <p className="text-xs text-muted-foreground">
-          Super admin email the service account will impersonate.
+          The super admin account Open Admin acts as.
         </p>
       </div>
 
-      <div className="space-y-1.5">
-        <Label htmlFor="t-gemini" className="text-xs">
+      <div className="space-y-2">
+        <Label htmlFor={`${idPrefix}-gemini`}>
           Gemini API key{" "}
-          <span className="text-muted-foreground">(optional)</span>
+          <span className="font-normal text-muted-foreground">(optional)</span>
         </Label>
         <Input
-          id="t-gemini"
+          id={`${idPrefix}-gemini`}
           // A secret: masked on screen, and kept out of the browser's form
           // history. It is cleared from the page once saved.
           type="password"
@@ -705,24 +695,21 @@ function TenantFormFields({
           spellCheck={false}
           value={form.geminiApiKey}
           onChange={(e) => onChange("geminiApiKey", e.target.value)}
-          placeholder="Leave blank to keep current / use GOOGLE_GENERATIVE_AI_API_KEY env var"
-          className="h-8 text-sm"
         />
+        <p className="text-xs text-muted-foreground">
+          Leave blank to keep the saved key. With none saved, the server&apos;s{" "}
+          <code className="font-mono">GOOGLE_GENERATIVE_AI_API_KEY</code> is
+          used.
+        </p>
       </div>
 
-      <div className="flex justify-end gap-2 pt-1">
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={onCancel}
-          disabled={saving}
-        >
-          <X className="h-3.5 w-3.5 mr-1.5" />
-          Cancel
+      <div className="flex flex-wrap gap-2">
+        <Button onClick={onSave} disabled={saving}>
+          {saving ? <Loader2 className="animate-spin" /> : <Check />}
+          {saveLabel}
         </Button>
-        <Button size="sm" onClick={onSave} disabled={saving}>
-          <Check className="h-3.5 w-3.5 mr-1.5" />
-          {saving ? "Saving…" : saveLabel}
+        <Button variant="outline" onClick={onCancel} disabled={saving}>
+          Cancel
         </Button>
       </div>
     </div>

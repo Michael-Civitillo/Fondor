@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import {
   Card,
   CardContent,
@@ -14,12 +14,15 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { PageHeader } from "@/components/page-header";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { EmptyState } from "@/components/empty-state";
 import { FeedbackAlert } from "@/components/feedback-alert";
 import { AiSummary } from "@/components/ai-summary";
 import { CoverageNote, readCoverage, type Coverage } from "@/components/coverage-note";
 import {
   Activity,
+  ArrowDown,
+  ChevronRight,
   Loader2,
   Search,
   Download,
@@ -27,6 +30,7 @@ import {
   FileText,
 } from "lucide-react";
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
+import { cn } from "@/lib/utils";
 
 interface ActivityEvent {
   time: string;
@@ -38,6 +42,16 @@ interface ActivityEvent {
 }
 
 type AppTab = "login" | "admin";
+
+/**
+ * Google's names for events and their details ("login_failure",
+ * "CHANGE_PASSWORD"), as words: "Login failure", "Change password". The name
+ * itself stays in the CSV and in the tooltip.
+ */
+function readable(raw: string): string {
+  const words = raw.replace(/[_\s]+/g, " ").trim().toLowerCase();
+  return words ? words[0].toUpperCase() + words.slice(1) : "";
+}
 
 function csvCell(c: string): string {
   let v = c;
@@ -203,12 +217,12 @@ export default function ActivityReports() {
       } else {
         setMessage({
           type: "error",
-          text: result.error || "Failed to load activity",
+          text: result.error || "Could not load the activity.",
         });
       }
     } catch {
       if (eventsSeqRef.current !== seq) return;
-      setMessage({ type: "error", text: "Failed to connect to the API" });
+      setMessage({ type: "error", text: "Could not reach the server." });
     } finally {
       // Only the latest request owns the spinner: a superseded response (tab
       // switched, newer load issued) must not re-enable the button while the
@@ -248,11 +262,11 @@ export default function ActivityReports() {
       } else {
         setMessage({
           type: "error",
-          text: result.error || "Failed to generate the digest",
+          text: result.error || "The digest could not be written.",
         });
       }
     } catch {
-      setMessage({ type: "error", text: "Failed to connect to the API" });
+      setMessage({ type: "error", text: "Could not reach the server." });
     } finally {
       setDigestLoading(false);
     }
@@ -267,40 +281,40 @@ export default function ActivityReports() {
     });
   };
 
-  const eventBadgeClass = (name: string) => {
+  const eventBadgeVariant = (name: string) => {
     const n = name.toLowerCase();
-    if (n.includes("fail") || n.includes("suspicious")) {
-      return "border-danger/40 text-danger-fg";
-    }
-    if (n.includes("challenge") || n.includes("verification")) {
-      return "border-warning/40 text-warning-fg";
-    }
-    return "";
+    if (n.includes("fail") || n.includes("suspicious")) return "destructive";
+    if (n.includes("challenge") || n.includes("verification")) return "warning";
+    return "outline";
+  };
+
+  const loadOnEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter" && !loading) void loadEvents(false);
   };
 
   return (
     <>
       <PageHeader
         title="Activity Reports"
-        description="Sign-in and Admin Console activity from Google's Reports API. Data can lag by minutes to hours — an empty list doesn't always mean no activity."
+        description="Sign-in and Admin console activity as Google reports it, which can be minutes to hours behind."
       />
 
-      <FeedbackAlert message={message} className="mb-6" />
+      <PageBody>
+        <FeedbackAlert message={message} />
 
-      <div className="space-y-6">
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <Sparkles className="h-5 w-5" />
-              Security Digest
+              <Sparkles />
+              Security digest
             </CardTitle>
             <CardDescription>
-              A Gemini summary of recent sign-in and admin activity: suspicious
-              logins, elevated changes, and recommended follow-ups.
+              An AI summary of recent sign-ins and admin changes, with anything
+              that looks suspicious.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
-            <div className="flex items-end gap-2">
+            <div className="flex flex-wrap items-end gap-2">
               <div className="space-y-2">
                 <Label htmlFor="digest-days">Days to cover</Label>
                 <Input
@@ -314,39 +328,29 @@ export default function ActivityReports() {
                 />
               </div>
               <Button onClick={generateDigest} disabled={digestLoading}>
-                {digestLoading ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Sparkles className="h-4 w-4" />
-                )}
+                <Sparkles />
                 Generate digest
               </Button>
             </div>
 
             {digestLoading && (
-              <div className="flex flex-col items-center gap-3 py-8 text-muted-foreground">
-                <Loader2 className="h-8 w-8 animate-spin text-primary" />
-                <div className="text-center">
-                  <p className="font-medium text-foreground">
-                    Generating digest...
-                  </p>
-                  <p className="text-sm">
-                    Pulling activity from the Reports API, then summarizing.
-                  </p>
-                </div>
-              </div>
+              <p
+                role="status"
+                className="flex items-center gap-2 text-sm text-muted-foreground"
+              >
+                <Loader2 className="size-4 shrink-0 animate-spin" />
+                Reading recent activity, then writing the digest…
+              </p>
             )}
 
             {digest && (
               <>
                 <Separator />
-                <div>
-                  <div className="flex items-center gap-2 mb-2">
-                    <FileText className="h-4 w-4" />
-                    <p className="text-sm font-medium">
-                      Security Digest — {digestMeta}
-                    </p>
-                  </div>
+                <div className="max-w-3xl space-y-3">
+                  <p className="flex items-center gap-2 text-sm font-medium">
+                    <FileText className="size-4 shrink-0 text-primary" />
+                    {digestMeta}
+                  </p>
                   <CoverageNote gaps={digestGaps} />
                   {/* AiSummary carries the "advisory, verify it" callout itself. */}
                   <AiSummary text={digest} />
@@ -359,25 +363,24 @@ export default function ActivityReports() {
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <Activity className="h-5 w-5" />
-              Browse Events
+              <Activity />
+              Browse events
             </CardTitle>
-            <CardDescription>
-              Raw activity events, newest first. Filter by user and lookback
-              window.
-            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <Tabs value={tab} onValueChange={switchTab}>
               <TabsList>
                 <TabsTrigger value="login">Sign-ins</TabsTrigger>
-                <TabsTrigger value="admin">Admin Console</TabsTrigger>
+                <TabsTrigger value="admin">Admin console</TabsTrigger>
               </TabsList>
               <TabsContent value={tab} className="mt-4 space-y-4">
                 <div className="flex flex-wrap items-end gap-2">
                   <div className="space-y-2">
                     <Label htmlFor="user-filter">
-                      User (optional{tab === "admin" ? ", actor" : ""})
+                      {tab === "admin" ? "Admin" : "User"}{" "}
+                      <span className="font-normal text-muted-foreground">
+                        (optional)
+                      </span>
                     </Label>
                     <Input
                       id="user-filter"
@@ -385,30 +388,28 @@ export default function ActivityReports() {
                       className="w-64"
                       value={userFilter}
                       onChange={(e) => setUserFilter(e.target.value)}
+                      onKeyDown={loadOnEnter}
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="days">Days</Label>
+                    <Label htmlFor="days">Days to cover</Label>
                     <Input
                       id="days"
                       type="number"
                       min={1}
                       max={180}
-                      className="w-24"
+                      className="w-28"
                       value={days}
                       onChange={(e) => setDays(e.target.value)}
+                      onKeyDown={loadOnEnter}
                     />
                   </div>
                   <Button onClick={() => loadEvents(false)} disabled={loading}>
-                    {loading ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Search className="h-4 w-4" />
-                    )}
+                    {loading ? <Loader2 className="animate-spin" /> : <Search />}
                     Load events
                   </Button>
                   <Button
-                    variant="secondary"
+                    variant="outline"
                     onClick={() =>
                       // While more pages exist the file holds only what has
                       // been loaded: say so in its name, so it is never taken
@@ -420,73 +421,111 @@ export default function ActivityReports() {
                     }
                     disabled={events.length === 0}
                   >
-                    <Download className="h-4 w-4" />
+                    <Download />
                     {pageToken ? "Export CSV (loaded so far)" : "Export CSV"}
                   </Button>
                 </div>
 
                 {events.length === 0 ? (
-                  <div className="text-center py-8 text-muted-foreground text-sm">
+                  <EmptyState>
                     {searched && !loading
-                      ? "No events in this window (Reports data can lag by minutes to hours)"
-                      : "Load events to browse activity"}
-                  </div>
+                      ? "Google has reported no events in this window."
+                      : "Load events to see activity."}
+                  </EmptyState>
                 ) : (
                   <div className="space-y-2">
                     <p className="text-xs text-muted-foreground">
                       {events.length.toLocaleString()} event
-                      {events.length === 1 ? "" : "s"} loaded
-                      {pageToken ? " — more in this window, not loaded yet" : ""}
+                      {events.length === 1 ? "" : "s"} loaded, newest first.
+                      {pageToken
+                        ? " More in this window are not loaded yet."
+                        : ""}
                     </p>
-                    {events.map((e, i) => (
-                      <div key={i} className="rounded-lg border bg-muted/30">
-                        <button
-                          type="button"
-                          onClick={() => toggleExpanded(i)}
-                          className="w-full flex items-center justify-between gap-3 p-3 text-left"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <p className="text-sm font-medium">{e.actor}</p>
-                              <Badge
-                                variant="outline"
-                                className={eventBadgeClass(e.eventName)}
+                    {events.map((e, i) => {
+                      const open = expanded.has(i);
+                      const line = (
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-sm font-medium">{e.actor}</p>
+                            <Badge
+                              variant={eventBadgeVariant(e.eventName)}
+                              title={e.eventName || undefined}
+                            >
+                              {readable(e.eventName) || "Event"}
+                            </Badge>
+                            {e.eventType && (
+                              <span
+                                className="text-xs text-muted-foreground"
+                                title={e.eventType}
                               >
-                                {e.eventName || "(event)"}
-                              </Badge>
-                              {e.eventType && (
-                                <span className="text-xs text-muted-foreground">
-                                  {e.eventType}
-                                </span>
-                              )}
+                                {readable(e.eventType)}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-xs text-muted-foreground">
+                            {e.time ? new Date(e.time).toLocaleString() : "—"}
+                            {e.ip && ` · ${e.ip}`}
+                          </p>
+                        </div>
+                      );
+                      return (
+                        <div key={i} className="rounded-lg border bg-muted/30">
+                          {e.params ? (
+                            <button
+                              type="button"
+                              onClick={() => toggleExpanded(i)}
+                              aria-expanded={open}
+                              className="flex w-full items-center gap-3 rounded-lg p-3 text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/40"
+                            >
+                              <ChevronRight
+                                aria-hidden
+                                className={cn(
+                                  "size-4 shrink-0 text-muted-foreground transition-transform",
+                                  open && "rotate-90"
+                                )}
+                              />
+                              {line}
+                            </button>
+                          ) : (
+                            // Nothing more to show for this event, so nothing
+                            // to open: the gap keeps its text in line.
+                            <div className="flex items-center gap-3 p-3">
+                              <span aria-hidden className="size-4 shrink-0" />
+                              {line}
                             </div>
-                            <p className="text-xs text-muted-foreground mt-0.5">
-                              {e.time ? new Date(e.time).toLocaleString() : "—"}
-                              {e.ip && ` · ${e.ip}`}
-                            </p>
-                          </div>
-                        </button>
-                        {expanded.has(i) && e.params && (
-                          <div className="px-3 pb-3">
-                            <pre className="text-xs bg-muted/50 rounded-md p-3 overflow-auto max-h-80 whitespace-pre-wrap break-words">
-                              {JSON.stringify(e.params, null, 2)}
-                            </pre>
-                          </div>
-                        )}
-                      </div>
-                    ))}
+                          )}
+                          {open && e.params && (
+                            <dl className="mx-3 mb-3 grid max-h-80 grid-cols-[auto_1fr] gap-x-4 gap-y-1 overflow-auto rounded-md bg-muted/50 p-3 text-xs">
+                              {Object.entries(e.params).map(([name, value]) => (
+                                <Fragment key={name}>
+                                  <dt className="text-muted-foreground" title={name}>
+                                    {readable(name)}
+                                  </dt>
+                                  <dd className="min-w-0 break-words font-mono">
+                                    {value}
+                                  </dd>
+                                </Fragment>
+                              ))}
+                            </dl>
+                          )}
+                        </div>
+                      );
+                    })}
                     {pageToken && (
-                      <Button
-                        variant="outline"
-                        className="w-full"
-                        onClick={() => loadEvents(true)}
-                        disabled={loading}
-                      >
-                        {loading ? (
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                        ) : null}
-                        Load more events
-                      </Button>
+                      <div className="flex justify-center pt-2">
+                        <Button
+                          variant="outline"
+                          onClick={() => loadEvents(true)}
+                          disabled={loading}
+                        >
+                          {loading ? (
+                            <Loader2 className="animate-spin" />
+                          ) : (
+                            <ArrowDown />
+                          )}
+                          Load more events
+                        </Button>
+                      </div>
                     )}
                   </div>
                 )}
@@ -494,7 +533,7 @@ export default function ActivityReports() {
             </Tabs>
           </CardContent>
         </Card>
-      </div>
+      </PageBody>
     </>
   );
 }

@@ -3,15 +3,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Card,
+  CardAction,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { PageHeader } from "@/components/page-header";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { EmptyState } from "@/components/empty-state";
+import { FeedbackAlert } from "@/components/feedback-alert";
+import { MoreInfo } from "@/components/more-info";
 import { CopyButton } from "@/components/copy-button";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 import { SsoSetupWizard } from "@/components/sso-setup-wizard";
@@ -31,8 +34,7 @@ import {
   type SsoTestResult,
 } from "@/lib/sso-types";
 import {
-  AlertCircle,
-  CheckCircle2,
+  AlertTriangle,
   KeyRound,
   Loader2,
   Pencil,
@@ -40,7 +42,6 @@ import {
   PowerOff,
   ShieldCheck,
   Trash2,
-  XCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -49,6 +50,13 @@ type TestState =
   | { kind: "running" }
   | { kind: "done"; result: SsoTestResult };
 
+/** What to say about a request that failed. */
+function problem(e: unknown, fallback: string): string {
+  // fetch rejects with a TypeError when the server can't be reached at all.
+  if (e instanceof TypeError) return "Could not reach the server.";
+  return e instanceof Error ? e.message : fallback;
+}
+
 export default function SsoPage() {
   const [data, setData] = useState<SsoConfigResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -56,6 +64,8 @@ export default function SsoPage() {
   const [wizardOpen, setWizardOpen] = useState(false);
   const [busy, setBusy] = useState<"enable" | "disable" | "remove" | null>(null);
   const [confirm, setConfirm] = useState<"enable" | "remove" | null>(null);
+  // A failed enable or remove is shown in the dialog that started it.
+  const [dialogError, setDialogError] = useState<string | null>(null);
   const [test, setTest] = useState<TestState>({ kind: "idle" });
   const cancelTestRef = useRef<() => void>(() => {});
 
@@ -65,7 +75,7 @@ export default function SsoPage() {
       setData(await loadSsoConfig());
       setError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load the configuration");
+      setError(problem(e, "The configuration could not be loaded."));
     } finally {
       setLoading(false);
     }
@@ -84,15 +94,21 @@ export default function SsoPage() {
   }
 
   async function setEnabled(enabled: boolean, confirmPhrase?: string) {
+    // Enabling with the password form off goes through the dialog, so that
+    // is where its failure belongs.
+    const fromDialog = confirmPhrase !== undefined;
     setBusy(enabled ? "enable" : "disable");
     setError(null);
+    setDialogError(null);
     try {
       applySaved(
         await saveSsoConfig(confirmPhrase ? { enabled, confirm: confirmPhrase } : { enabled })
       );
       setConfirm(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to update");
+      const text = problem(e, "Failed to update");
+      if (fromDialog) setDialogError(text);
+      else setError(text);
     } finally {
       setBusy(null);
     }
@@ -101,16 +117,29 @@ export default function SsoPage() {
   async function remove() {
     setBusy("remove");
     setError(null);
+    setDialogError(null);
     try {
       await removeSsoConfig();
       setConfirm(null);
       setTest({ kind: "idle" });
       await load();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to remove");
+      setDialogError(problem(e, "Failed to remove"));
     } finally {
       setBusy(null);
     }
+  }
+
+  function openConfirm(which: "enable" | "remove") {
+    setError(null);
+    setDialogError(null);
+    setConfirm(which);
+  }
+
+  function closeConfirm(open: boolean) {
+    if (busy !== null || open) return;
+    setDialogError(null);
+    setConfirm(null);
   }
 
   function startTest() {
@@ -128,281 +157,242 @@ export default function SsoPage() {
   // Turning the password form off is the one lockout-capable switch: demand a
   // passing test first, and a typed confirmation on top.
   const enableNeedsTest = !!config && !config.passwordLoginEnabled && !config.lastTest?.ok;
+  const lastTest = config?.lastTest ?? null;
 
   return (
     <>
       <PageHeader
         title="Single Sign-On"
-        description="Let admins sign in with your identity provider through OpenID Connect, instead of (or alongside) the shared password."
+        description="Let admins sign in with your identity provider as well as, or instead of, the shared password."
       />
 
-      <div className="max-w-3xl space-y-6">
-        {error && (
-          <Alert variant="destructive">
-            <AlertCircle className="h-4 w-4 text-danger" />
-            <AlertDescription>
-              {error}
-            </AlertDescription>
-          </Alert>
-        )}
+      <PageBody width="narrow">
+        <FeedbackAlert message={error ? { type: "error", text: error } : null} />
 
         {envDisabled && (
           <Alert variant="warning">
-            <AlertCircle className="h-4 w-4 text-warning" />
+            <AlertTriangle />
             <AlertDescription>
-              <code className="font-mono">APP_SSO_DISABLED=true</code> is set on the
-              server, so single sign-on is switched off and password login is
-              available regardless of the configuration below.
+              <code className="font-mono">APP_SSO_DISABLED=true</code> is set on
+              the server: single sign-on is off and password sign-in is on,
+              whatever is configured below.
             </AlertDescription>
           </Alert>
         )}
 
-        <Card>
-          <CardHeader>
-            <div className="flex items-start justify-between gap-4">
-              <div>
-                <CardTitle className="flex items-center gap-2">
-                  <KeyRound className="h-5 w-5" />
-                  Identity provider
-                </CardTitle>
-                <CardDescription className="mt-1">
-                  {config
-                    ? "The OpenID Connect client the login page uses."
-                    : "Not configured — the login page only offers the password form."}
-                </CardDescription>
-              </div>
+        {/* After a failed load the banner above says so; there is no card. */}
+        {(data || loading) && (
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <KeyRound />
+                Identity provider
+              </CardTitle>
               {config && (
-                <Badge
-                  variant="outline"
-                  className={cn(
-                    "shrink-0",
-                    live
-                      ? "border-success/25 bg-success/10 text-success-fg"
-                      : "border-border bg-muted text-muted-foreground"
-                  )}
-                  data-testid="sso-status-badge"
-                >
-                  {live ? "Enabled" : envDisabled ? "Disabled by server" : "Disabled"}
-                </Badge>
+                <CardAction>
+                  <Badge
+                    variant={live ? "success" : envDisabled ? "warning" : "secondary"}
+                    data-testid="sso-status-badge"
+                  >
+                    {live ? "Enabled" : envDisabled ? "Disabled by server" : "Disabled"}
+                  </Badge>
+                </CardAction>
               )}
-            </div>
-          </CardHeader>
+            </CardHeader>
 
-          <CardContent className="space-y-4">
-            {loading && !data ? (
-              <p className="text-sm text-muted-foreground py-4 text-center">Loading…</p>
-            ) : !config ? (
-              <div className="py-8 text-center">
-                <KeyRound className="h-8 w-8 text-muted-foreground mx-auto mb-3" />
-                <p className="text-sm text-muted-foreground">
-                  No identity provider connected yet.
-                </p>
-                <p className="text-xs text-muted-foreground mt-1 max-w-sm mx-auto">
-                  The setup wizard walks through registering Open Admin with
-                  Google, Microsoft Entra ID, Okta or any other OpenID Connect
-                  provider, tests a real sign-in, and only then enables it.
-                </p>
-                <Button
-                  size="sm"
-                  className="mt-4"
-                  onClick={() => setWizardOpen(true)}
-                  data-testid="sso-setup"
-                >
-                  <KeyRound className="h-4 w-4 mr-1.5" />
-                  Set up single sign-on
-                </Button>
-              </div>
-            ) : (
-              <>
-                <dl className="divide-y rounded-lg border text-sm">
-                  <Row label="Provider" value={preset?.label ?? config.provider} />
-                  <Row label="Login button" value={`Continue with ${config.displayName}`} />
-                  <Row label="Issuer" value={config.issuer} mono />
-                  <Row label="Client ID" value={config.clientId} mono />
-                  <Row
-                    label="Client secret"
-                    value={config.hasClientSecret ? "stored" : "missing"}
-                  />
-                  <Row
-                    label="Redirect URI"
-                    value={config.redirectUri}
-                    mono
-                    action={<CopyButton value={config.redirectUri} />}
-                  />
-                  <Row
-                    label="Allowed domains"
-                    value={
-                      config.allowedDomains.length
-                        ? config.allowedDomains.join(", ")
-                        : "none"
-                    }
-                    mono={config.allowedDomains.length > 0}
-                  />
-                  <Row
-                    label="Allowed addresses"
-                    value={
-                      config.allowedEmails.length
-                        ? config.allowedEmails.join(", ")
-                        : "none"
-                    }
-                    mono={config.allowedEmails.length > 0}
-                  />
-                  {config.allowAnyIdpUser && (
-                    <Row label="Any provider account" value="allowed" />
-                  )}
-                  <Row
-                    label="Password fallback"
-                    value={config.passwordLoginEnabled ? "on" : "off (single sign-on only)"}
-                  />
-                  <Row
-                    label="Last test"
-                    value={
-                      config.lastTest
-                        ? `${config.lastTest.ok ? "passed" : "failed"} · ${formatTimestamp(
-                            config.lastTest.at
-                          )}${config.lastTest.email ? ` · ${config.lastTest.email}` : ""}${
-                            !config.lastTest.ok && config.lastTest.error
-                              ? ` · ${config.lastTest.error}`
-                              : ""
-                          }`
-                        : "never"
-                    }
-                    icon={
-                      config.lastTest ? (
-                        config.lastTest.ok ? (
-                          <CheckCircle2 className="h-4 w-4 text-success" />
-                        ) : (
-                          <XCircle className="h-4 w-4 text-danger" />
-                        )
-                      ) : undefined
-                    }
-                  />
-                </dl>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setWizardOpen(true)}
-                    disabled={busy !== null}
-                  >
-                    <Pencil className="h-3.5 w-3.5 mr-1.5" />
-                    Edit
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={startTest}
-                    disabled={test.kind === "running" || busy !== null}
-                    data-testid="sso-page-test"
-                  >
-                    {test.kind === "running" ? (
-                      <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-                    ) : (
-                      <ShieldCheck className="h-3.5 w-3.5 mr-1.5" />
-                    )}
-                    {test.kind === "running" ? "Waiting for the pop-up…" : "Test sign-in"}
-                  </Button>
-                  {config.enabled ? (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => void setEnabled(false)}
-                      disabled={busy !== null}
-                      data-testid="sso-disable"
-                    >
-                      {busy === "disable" ? (
-                        <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-                      ) : (
-                        <PowerOff className="h-3.5 w-3.5 mr-1.5" />
-                      )}
-                      Disable
-                    </Button>
-                  ) : (
-                    <Button
-                      size="sm"
-                      onClick={() =>
-                        config.passwordLoginEnabled
-                          ? void setEnabled(true)
-                          : setConfirm("enable")
-                      }
-                      disabled={busy !== null || enableNeedsTest}
-                      title={
-                        enableNeedsTest
-                          ? "Password sign-in is off in this configuration — run a passing test sign-in first"
-                          : undefined
-                      }
-                      data-testid="sso-page-enable"
-                    >
-                      {busy === "enable" ? (
-                        <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-                      ) : (
-                        <Power className="h-3.5 w-3.5 mr-1.5" />
-                      )}
-                      Enable
-                    </Button>
-                  )}
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => setConfirm("remove")}
-                    disabled={busy !== null}
-                    className="text-danger hover:bg-danger/10 hover:text-danger ml-auto"
-                  >
-                    <Trash2 className="h-3.5 w-3.5 mr-1.5" />
-                    Remove
+            <CardContent className="space-y-4">
+              {!data ? (
+                <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
+                  <Loader2 className="size-4 animate-spin" />
+                  Loading the configuration…
+                </div>
+              ) : !config ? (
+                <div className="pb-4 text-center">
+                  <EmptyState className="pb-4">
+                    No identity provider is connected. Setup works with Google,
+                    Microsoft Entra ID, Okta or any other OpenID Connect provider.
+                  </EmptyState>
+                  <Button onClick={() => setWizardOpen(true)} data-testid="sso-setup">
+                    <KeyRound />
+                    Set up single sign-on
                   </Button>
                 </div>
+              ) : (
+                <>
+                  <dl className="divide-y rounded-lg border text-sm">
+                    <Row label="Provider" value={preset?.label ?? config.provider} />
+                    <Row label="Login button" value={`Continue with ${config.displayName}`} />
+                    <Row label="Issuer" value={config.issuer} mono />
+                    <Row label="Client ID" value={config.clientId} mono />
+                    <Row
+                      label="Client secret"
+                      value={config.hasClientSecret ? "Stored" : "Missing"}
+                    />
+                    <Row
+                      label="Redirect URI"
+                      value={config.redirectUri}
+                      mono
+                      action={<CopyButton value={config.redirectUri} />}
+                    />
+                    <Row
+                      label="Allowed domains"
+                      value={
+                        config.allowedDomains.length
+                          ? config.allowedDomains.join(", ")
+                          : "None"
+                      }
+                      mono={config.allowedDomains.length > 0}
+                    />
+                    <Row
+                      label="Allowed addresses"
+                      value={
+                        config.allowedEmails.length
+                          ? config.allowedEmails.join(", ")
+                          : "None"
+                      }
+                      mono={config.allowedEmails.length > 0}
+                    />
+                    {config.allowAnyIdpUser && (
+                      <Row label="Any provider account" value="Allowed" />
+                    )}
+                    <Row
+                      label="Password sign-in"
+                      value={config.passwordLoginEnabled ? "On" : "Off (single sign-on only)"}
+                    />
+                    <Row
+                      label="Last test"
+                      badge={
+                        lastTest ? (
+                          <Badge
+                            variant={lastTest.ok ? "success" : "destructive"}
+                            className="mr-2 align-middle"
+                          >
+                            {lastTest.ok ? "Passed" : "Failed"}
+                          </Badge>
+                        ) : undefined
+                      }
+                      value={
+                        lastTest
+                          ? `${formatTimestamp(lastTest.at)}${
+                              lastTest.email ? ` · ${lastTest.email}` : ""
+                            }${!lastTest.ok && lastTest.error ? ` · ${lastTest.error}` : ""}`
+                          : "Never"
+                      }
+                    />
+                  </dl>
 
-                {enableNeedsTest && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {config.enabled ? (
+                      <Button
+                        variant="outline"
+                        onClick={() => void setEnabled(false)}
+                        disabled={busy !== null}
+                        data-testid="sso-disable"
+                      >
+                        {busy === "disable" ? (
+                          <Loader2 className="animate-spin" />
+                        ) : (
+                          <PowerOff />
+                        )}
+                        Disable
+                      </Button>
+                    ) : (
+                      <Button
+                        onClick={() =>
+                          config.passwordLoginEnabled
+                            ? void setEnabled(true)
+                            : openConfirm("enable")
+                        }
+                        disabled={busy !== null || enableNeedsTest}
+                        data-testid="sso-page-enable"
+                      >
+                        {busy === "enable" ? (
+                          <Loader2 className="animate-spin" />
+                        ) : (
+                          <Power />
+                        )}
+                        {config.passwordLoginEnabled ? "Enable" : "Review & enable"}
+                      </Button>
+                    )}
+                    <Button
+                      variant="outline"
+                      onClick={startTest}
+                      disabled={test.kind === "running" || busy !== null}
+                      data-testid="sso-page-test"
+                    >
+                      {test.kind === "running" ? (
+                        <Loader2 className="animate-spin" />
+                      ) : (
+                        <ShieldCheck />
+                      )}
+                      {test.kind === "running" ? "Waiting for the pop-up…" : "Test sign-in"}
+                    </Button>
+                    <Button
+                      variant="outline"
+                      onClick={() => setWizardOpen(true)}
+                      disabled={busy !== null}
+                    >
+                      <Pencil />
+                      Edit
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      onClick={() => openConfirm("remove")}
+                      disabled={busy !== null}
+                      className="ml-auto"
+                    >
+                      <Trash2 className="text-danger" />
+                      Review &amp; remove
+                    </Button>
+                  </div>
+
+                  {enableNeedsTest && !config.enabled && (
+                    <p className="text-xs text-muted-foreground">
+                      Password sign-in is off in this configuration, so a test
+                      sign-in must pass before it can be enabled.
+                    </p>
+                  )}
+
                   <p className="text-xs text-muted-foreground">
-                    This configuration turns password sign-in off, so a passing
-                    test sign-in is required before it can be enabled.
+                    Locked out? Set{" "}
+                    <code className="font-mono">APP_SSO_DISABLED=true</code> on the
+                    server, or delete the configuration file, to get the password
+                    form back.
                   </p>
-                )}
 
-                {test.kind === "done" && <SsoTestResultPanel result={test.result} />}
-              </>
-            )}
-          </CardContent>
-        </Card>
+                  {test.kind === "done" && <SsoTestResultPanel result={test.result} />}
+                </>
+              )}
 
-        <Card>
-          <CardContent>
-            <div className="space-y-3 text-sm text-muted-foreground">
-              <p className="font-medium text-foreground">How single sign-on works here</p>
-              <ul className="space-y-1.5 list-disc list-inside">
-                <li>
-                  The login page sends the browser to your provider (authorization
-                  code flow with PKCE); the provider sends it back with a signed ID
-                  token that the server verifies against the provider&apos;s
-                  published keys.
-                </li>
-                <li>
-                  The email in that token is checked against the allowed domains
-                  and addresses. Anyone who passes gets the same 12-hour session
-                  as a password login, and audit-log entries record their email.
-                </li>
-                <li>
-                  Signing out of Open Admin does not sign out of the provider.
-                </li>
-                <li>
-                  The configuration (including the client secret) lives in{" "}
-                  <code className="font-mono text-xs">{data?.configPath || "sso.json"}</code>{" "}
-                  with owner-only permissions. Point{" "}
-                  <code className="font-mono text-xs">SSO_CONFIG_PATH</code> elsewhere
-                  to relocate it.
-                </li>
-                <li>
-                  Locked out? Set <code className="font-mono text-xs">APP_SSO_DISABLED=true</code>{" "}
-                  on the server (or delete the file) to switch single sign-on off and
-                  bring the password form back.
-                </li>
-              </ul>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
+              {data && (
+                <MoreInfo label="How single sign-on works here">
+                  <p>
+                    The login page sends the browser to your provider, which sends
+                    it back with a signed token (the OpenID Connect authorisation
+                    code flow, with PKCE). The server checks that token against
+                    the provider&apos;s published keys.
+                  </p>
+                  <p>
+                    The email in the token is checked against the allowed domains
+                    and addresses. Anyone who passes gets the same 12-hour session
+                    as a password sign-in, and the audit log records their email.
+                  </p>
+                  <p>Signing out of Open Admin does not sign out of the provider.</p>
+                  <p>
+                    The configuration, client secret included, is kept in{" "}
+                    <code className="font-mono break-all">
+                      {data.configPath || "sso.json"}
+                    </code>
+                    , readable only by the account the server runs as. Set{" "}
+                    <code className="font-mono">SSO_CONFIG_PATH</code> to keep it
+                    somewhere else.
+                  </p>
+                </MoreInfo>
+              )}
+            </CardContent>
+          </Card>
+        )}
+      </PageBody>
 
       <SsoSetupWizard
         open={wizardOpen}
@@ -416,14 +406,15 @@ export default function SsoPage() {
 
       <ConfirmActionDialog
         open={confirm === "enable"}
-        onOpenChange={(o) => busy === null && !o && setConfirm(null)}
+        onOpenChange={closeConfirm}
         title="Enable single sign-on"
-        summary="This configuration turns the password form off: from now on only accounts your identity provider vouches for (and the allowlist accepts) can sign in."
+        summary="This configuration turns password sign-in off: from now on only accounts your identity provider vouches for, and the allowlist accepts, can sign in."
         tenant={null}
         severity="high"
         confirmPhrase={SSO_ONLY_CONFIRM_PHRASE}
-        confirmLabel="Enable single sign-on"
+        confirmLabel={dialogError ? "Try again" : "Enable single sign-on"}
         busy={busy === "enable"}
+        error={confirm === "enable" ? dialogError : null}
         changes={[
           { label: "Login page", before: "password form", after: `Continue with ${config?.displayName ?? "…"}`, emphasis: true },
           { label: "Password sign-in", before: "on", after: "off" },
@@ -440,13 +431,14 @@ export default function SsoPage() {
 
       <ConfirmActionDialog
         open={confirm === "remove"}
-        onOpenChange={(o) => busy === null && !o && setConfirm(null)}
+        onOpenChange={closeConfirm}
         title="Remove single sign-on"
-        summary="Deletes the identity provider configuration from this server. Nothing changes at the provider; password login stays available."
+        summary="Deletes the identity provider configuration from this server. Nothing changes at the provider, and password sign-in stays available."
         tenant={null}
         severity="medium"
-        confirmLabel="Remove configuration"
+        confirmLabel={dialogError ? "Try again" : "Remove configuration"}
         busy={busy === "remove"}
+        error={confirm === "remove" ? dialogError : null}
         changes={[
           { label: "Provider", after: preset?.label ?? "" },
           { label: "Issuer", after: config?.issuer ?? "" },
@@ -463,21 +455,24 @@ function Row({
   value,
   mono,
   action,
-  icon,
+  badge,
 }: {
   label: string;
   value: string;
   mono?: boolean;
   action?: React.ReactNode;
-  icon?: React.ReactNode;
+  /** A status pill shown before the value. */
+  badge?: React.ReactNode;
 }) {
   return (
-    <div className="flex items-start justify-between gap-4 px-3 py-2">
-      <dt className="text-xs text-muted-foreground w-32 shrink-0 pt-0.5">{label}</dt>
-      <dd className="flex items-start justify-end gap-2 min-w-0 flex-1 text-right">
-        {icon && <span className="shrink-0 pt-0.5">{icon}</span>}
-        <span className={cn("break-all", mono && "font-mono text-xs pt-0.5")}>{value}</span>
-        {action && <span className="shrink-0">{action}</span>}
+    <div className="grid gap-x-4 gap-y-0.5 px-3 py-2 sm:grid-cols-[9.5rem_1fr]">
+      <dt className="text-xs text-muted-foreground sm:pt-0.5">{label}</dt>
+      <dd className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+        <span className={cn("min-w-0 break-words", mono && "font-mono text-xs")}>
+          {badge}
+          {value}
+        </span>
+        {action}
       </dd>
     </div>
   );

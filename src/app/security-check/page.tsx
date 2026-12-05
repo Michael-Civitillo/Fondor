@@ -11,13 +11,15 @@ import {
 } from "@/components/ui/card";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { PageHeader } from "@/components/page-header";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { EmptyState } from "@/components/empty-state";
+import { MoreInfo } from "@/components/more-info";
 import { FeedbackAlert, type Feedback } from "@/components/feedback-alert";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 import {
   AlertTriangle,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
   CircleDashed,
   Clock,
@@ -31,6 +33,7 @@ import {
   ShieldCheck,
   Waypoints,
   X,
+  XCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { tfetch, useCurrentTenant, tenantPinProblem } from "@/lib/tenant-client";
@@ -351,15 +354,12 @@ function Tile({
   );
 }
 
-function Empty({ children }: { children: React.ReactNode }) {
-  return (
-    <div className="py-8 text-center text-sm text-muted-foreground">{children}</div>
-  );
-}
-
 function Person({ name, user }: { name: string; user: string }) {
+  const text = name ? `${name} · ${user}` : user;
   return (
-    <p className="truncate text-sm font-medium">{name ? `${name} · ${user}` : user}</p>
+    <p className="truncate text-sm font-medium" title={text}>
+      {text}
+    </p>
   );
 }
 
@@ -507,7 +507,7 @@ export default function SecurityCheck() {
         if (result.success) onData(result.data as T);
         else onError(result.error || fallback);
       } catch {
-        if (current() && !ac.signal.aborted) onError("Failed to connect to the API");
+        if (current() && !ac.signal.aborted) onError("Could not reach the server.");
       } finally {
         if (current()) setLoading(false);
       }
@@ -643,7 +643,7 @@ export default function SecurityCheck() {
           type: "error",
           text:
             pages === 0
-              ? "Failed to connect to the API"
+              ? "Could not reach the server."
               : "The connection dropped part-way through. What was found before that is shown below.",
         });
         if (pages > 0) {
@@ -709,7 +709,7 @@ export default function SecurityCheck() {
             : `Turned off forwarding from ${f.user} to ${f.target}`,
       });
     } catch {
-      setFixError("Failed to connect to the API");
+      setFixError("Could not reach the server.");
     } finally {
       setFixBusy(false);
     }
@@ -752,7 +752,7 @@ export default function SecurityCheck() {
       }
     } catch {
       failed += users.length - revoked.length - failed;
-      firstError ??= "Failed to connect to the API";
+      firstError ??= "Could not reach the server.";
     } finally {
       setFixBusy(false);
     }
@@ -801,7 +801,7 @@ export default function SecurityCheck() {
       else setOwnKeyError(result.error || "The key could not be tested");
     } catch {
       if (tenantIdRef.current === pinnedTenantId) {
-        setOwnKeyError("Failed to connect to the API");
+        setOwnKeyError("Could not reach the server.");
       }
     } finally {
       if (tenantIdRef.current === pinnedTenantId) setOwnKeyBusy(false);
@@ -1113,7 +1113,7 @@ export default function SecurityCheck() {
     <>
       <PageHeader
         title="Security Check"
-        description="One pass over the tenant for the things that most often lead to trouble: accounts without 2-Step Verification, accounts nobody uses, mail forwarded outside the organisation, outside apps holding access to your data, apps granted domain-wide delegation, and domains other people could send mail as. Scanning only reads; nothing changes unless you press a fix button and confirm it."
+        description="A scan of the tenant for the things that most often lead to trouble: it only reads, and a fix always asks first."
         actions={
           <>
             <Button
@@ -1121,17 +1121,17 @@ export default function SecurityCheck() {
               onClick={exportCsv}
               disabled={scanning || !anythingFound}
             >
-              <Download className="h-4 w-4" />
+              <Download />
               Export CSV
             </Button>
             {scanning ? (
-              <Button variant="secondary" onClick={cancelCheck}>
-                <X className="h-4 w-4" />
+              <Button variant="outline" onClick={cancelCheck}>
+                <X />
                 Cancel
               </Button>
             ) : (
               <Button onClick={() => void runCheck()}>
-                <ShieldCheck className="h-4 w-4" />
+                <ShieldCheck />
                 {hasResults ? "Run again" : "Run check"}
               </Button>
             )}
@@ -1139,916 +1139,976 @@ export default function SecurityCheck() {
         }
       />
 
-      <FeedbackAlert message={message} className="mb-6" />
+      <PageBody>
+        <FeedbackAlert message={message} />
 
-      {totals && (
-        <div
-          className="mb-4 flex items-center gap-2 text-sm text-muted-foreground"
-          role="status"
-        >
-          {scanning && <Loader2 className="h-4 w-4 animate-spin" />}
-          <span>{progressLine()}</span>
-        </div>
-      )}
+        <div className="space-y-4">
+          {totals && (
+            <div
+              className="flex items-center gap-2 text-sm text-muted-foreground"
+              role="status"
+            >
+              {scanning && <Loader2 className="size-4 animate-spin" />}
+              <span>{progressLine()}</span>
+            </div>
+          )}
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
-        <Tile
-          icon={KeyRound}
-          label="No 2-Step Verification"
-          value={hasResults ? twoStep.length.toLocaleString() : "–"}
-          note={
-            !hasResults
-              ? "Accounts protected by a password alone"
-              : adminsWithoutTwoStep > 0
-                ? `including ${plural(adminsWithoutTwoStep, "administrator")}`
-                : `of ${plural(totals.activeAccounts, "active account")}`
-          }
-          status={status.twoStep}
-          fresh={freshCount.twoStep}
-          selected={selected === "twoStep"}
-          onSelect={() => select("twoStep")}
-        />
-        <Tile
-          icon={Clock}
-          label="Inactive accounts"
-          value={hasResults ? inactiveShown.length.toLocaleString() : "–"}
-          note={`No sign-in for ${threshold} days or more`}
-          status={status.inactive}
-          fresh={freshCount.inactive}
-          selected={selected === "inactive"}
-          onSelect={() => select("inactive")}
-        />
-        <Tile
-          icon={Forward}
-          label="Mail forwarded outside"
-          value={hasResults ? forwardingMailboxes.toLocaleString() : "–"}
-          note={
-            !hasResults
-              ? "Mailboxes sending mail to outside addresses"
-              : hiddenForwards > 0
-                ? `${plural(hiddenForwards, "forward")} hiding the original`
-                : `of ${plural(totals.mailboxesChecked, "mailbox", "mailboxes")} read`
-          }
-          status={status.forwarding}
-          fresh={freshCount.forwarding}
-          selected={selected === "forwarding"}
-          onSelect={() => select("forwarding")}
-        />
-        <Tile
-          icon={Plug}
-          label="Apps with broad access"
-          value={hasResults ? broadApps.toLocaleString() : "–"}
-          note={
-            !hasResults
-              ? "Outside apps that can read mail or files"
-              : `of ${plural(apps.length, "connected app")}`
-          }
-          status={status.apps}
-          fresh={freshCount.apps}
-          selected={selected === "apps"}
-          onSelect={() => select("apps")}
-        />
-        <Tile
-          icon={Waypoints}
-          label="Domain-wide delegation"
-          value={hasResults && delegation ? delegationToReview.toLocaleString() : "–"}
-          note={
-            !hasResults
-              ? "Apps allowed to act as any user"
-              : delegationError
-                ? "The admin log couldn't be read"
-                : "Granted or changed in the last 6 months"
-          }
-          status={status.delegation}
-          fresh={freshCount.delegation}
-          selected={selected === "delegation"}
-          onSelect={() => select("delegation")}
-        />
-        <Tile
-          icon={MailCheck}
-          label="Email spoofing protection"
-          value={hasResults && emailAuth ? domainsToReview.toLocaleString() : "–"}
-          note={
-            !hasResults
-              ? "Domains missing SPF, DKIM or DMARC"
-              : emailAuthError
-                ? "The domains couldn't be checked"
-                : `of ${plural(domainsAll.length, "domain")}`
-          }
-          status={status.emailAuth}
-          fresh={freshCount.emailAuth}
-          selected={selected === "emailAuth"}
-          onSelect={() => select("emailAuth")}
-        />
-      </div>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+            <Tile
+              icon={KeyRound}
+              label="No 2-Step Verification"
+              value={hasResults ? twoStep.length.toLocaleString() : "–"}
+              note={
+                !hasResults
+                  ? "Accounts protected by a password alone"
+                  : adminsWithoutTwoStep > 0
+                    ? `including ${plural(adminsWithoutTwoStep, "administrator")}`
+                    : `of ${plural(totals.activeAccounts, "active account")}`
+              }
+              status={status.twoStep}
+              fresh={freshCount.twoStep}
+              selected={selected === "twoStep"}
+              onSelect={() => select("twoStep")}
+            />
+            <Tile
+              icon={Clock}
+              label="Inactive accounts"
+              value={hasResults ? inactiveShown.length.toLocaleString() : "–"}
+              note={`No sign-in for ${threshold} days or more`}
+              status={status.inactive}
+              fresh={freshCount.inactive}
+              selected={selected === "inactive"}
+              onSelect={() => select("inactive")}
+            />
+            <Tile
+              icon={Forward}
+              label="Mail forwarded outside"
+              value={hasResults ? forwardingMailboxes.toLocaleString() : "–"}
+              note={
+                !hasResults
+                  ? "Mailboxes sending mail to outside addresses"
+                  : hiddenForwards > 0
+                    ? `${plural(hiddenForwards, "forward")} hiding the original`
+                    : `of ${plural(totals.mailboxesChecked, "mailbox", "mailboxes")} read`
+              }
+              status={status.forwarding}
+              fresh={freshCount.forwarding}
+              selected={selected === "forwarding"}
+              onSelect={() => select("forwarding")}
+            />
+            <Tile
+              icon={Plug}
+              label="Apps with broad access"
+              value={hasResults ? broadApps.toLocaleString() : "–"}
+              note={
+                !hasResults
+                  ? "Outside apps that can read mail or files"
+                  : `of ${plural(apps.length, "connected app")}`
+              }
+              status={status.apps}
+              fresh={freshCount.apps}
+              selected={selected === "apps"}
+              onSelect={() => select("apps")}
+            />
+            <Tile
+              icon={Waypoints}
+              label="Domain-wide delegation"
+              value={hasResults && delegation ? delegationToReview.toLocaleString() : "–"}
+              note={
+                !hasResults
+                  ? "Apps allowed to act as any user"
+                  : delegationError
+                    ? "The admin log couldn't be read"
+                    : "Granted or changed in the last 6 months"
+              }
+              status={status.delegation}
+              fresh={freshCount.delegation}
+              selected={selected === "delegation"}
+              onSelect={() => select("delegation")}
+            />
+            <Tile
+              icon={MailCheck}
+              label="Email spoofing protection"
+              value={hasResults && emailAuth ? domainsToReview.toLocaleString() : "–"}
+              note={
+                !hasResults
+                  ? "Domains missing SPF, DKIM or DMARC"
+                  : emailAuthError
+                    ? "The domains couldn't be checked"
+                    : `of ${plural(domainsAll.length, "domain")}`
+              }
+              status={status.emailAuth}
+              fresh={freshCount.emailAuth}
+              selected={selected === "emailAuth"}
+              onSelect={() => select("emailAuth")}
+            />
+          </div>
 
-      {hasResults && (baseline || (done && !partial)) && (
-        <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-muted-foreground">
-          {baseline ? (
-            <>
-              <span>
-                Compared with the scan on {formatDate(baseline.completedAt)}:{" "}
-                {anythingNew
-                  ? "what it didn't have is marked new."
-                  : scanning
-                    ? "nothing new so far."
-                    : "nothing new."}
-              </span>
-              {(anythingNew || onlyNew) && (
-                <Button
-                  size="xs"
-                  variant={onlyNew ? "default" : "outline"}
-                  aria-pressed={onlyNew}
-                  onClick={() => {
-                    setOnlyNew((v) => !v);
-                    setShowAll(false);
-                  }}
-                >
-                  Only show what&apos;s new
-                </Button>
+          {hasResults && (baseline || (done && !partial)) && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-muted-foreground">
+              {baseline ? (
+                <>
+                  <span>
+                    Compared with the scan on {formatDate(baseline.completedAt)}:{" "}
+                    {anythingNew
+                      ? "what it didn't have is marked new."
+                      : scanning
+                        ? "nothing new so far."
+                        : "nothing new."}
+                  </span>
+                  {(anythingNew || onlyNew) && (
+                    <Button
+                      size="xs"
+                      variant={onlyNew ? "default" : "outline"}
+                      aria-pressed={onlyNew}
+                      onClick={() => {
+                        setOnlyNew((v) => !v);
+                        setShowAll(false);
+                      }}
+                    >
+                      Only show what&apos;s new
+                    </Button>
+                  )}
+                </>
+              ) : (
+                <span>
+                  First scan on this install. The next one will mark what has
+                  changed since today.
+                </span>
               )}
-            </>
-          ) : (
-            <span>
-              First scan on this install. The next one will mark what has
-              changed since today.
-            </span>
+            </div>
           )}
         </div>
-      )}
 
-      <Card className="mt-6">
-        {selected === "twoStep" && (
-          <>
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2">
-                <KeyRound className="h-5 w-5" />
-                Accounts without 2-Step Verification
-              </CardTitle>
-              <CardDescription className="space-y-2">
-                <span className="block">
-                  A password is all that protects these accounts, so a guessed
-                  or stolen one is enough to get in. Administrators matter
-                  most. To require a second step, use the Google Admin console:
-                  Security → Authentication → 2-Step Verification.
-                </span>
-                <span className="block">
-                  If people sign in through another identity provider (Okta,
-                  Microsoft Entra ID and the like), the second step happens
-                  there and Google reports everyone as not enrolled. In that
-                  case this list doesn&apos;t tell you anything.
-                </span>
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              {twoStepList.length === 0 ? (
-                <Empty>
-                  {emptyText("Every active account is enrolled in 2-Step Verification.")}
-                </Empty>
-              ) : (
-                <>
-                  {limited(twoStepList).map((f) => (
-                    <div
-                      key={f.user}
-                      className="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 p-3"
-                    >
-                      <div className="min-w-0">
-                        <Person name={f.name} user={f.user} />
-                        {f.orgUnitPath !== "/" && (
-                          <p className="text-xs text-muted-foreground">
-                            Organisational unit {f.orgUnitPath}
-                          </p>
-                        )}
-                      </div>
-                      <div className="flex shrink-0 items-center gap-2">
-                        {newTwoStep(f) && <Badge variant="accent">new</Badge>}
-                        {f.admin && <Badge variant="destructive">administrator</Badge>}
-                      </div>
-                    </div>
-                  ))}
-                  {more(twoStepList.length)}
-                </>
-              )}
-            </CardContent>
-          </>
-        )}
-
-        {selected === "inactive" && (
-          <>
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2">
-                <Clock className="h-5 w-5" />
-                Inactive accounts
-              </CardTitle>
-              <CardDescription className="space-y-2">
-                <span className="block">
-                  Accounts that are still active but that nobody has signed in
-                  to. An unused account keeps its password and its licence, and
-                  nobody would notice it being used. If the person has left,{" "}
-                  <Link href="/offboarding" className="underline underline-offset-2">
-                    Offboarding
-                  </Link>{" "}
-                  closes the account down properly.
-                </span>
-                <span className="block">
-                  This goes by the last sign-in Google recorded. A shared or
-                  service mailbox that is only reached through delegation or a
-                  mail client can look idle while still in use, so check before
-                  suspending.
-                </span>
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs text-muted-foreground">No sign-in for at least</span>
-                {INACTIVE_THRESHOLDS.map((days) => (
-                  <Button
-                    key={days}
-                    size="xs"
-                    variant={threshold === days ? "default" : "outline"}
-                    aria-pressed={threshold === days}
-                    onClick={() => {
-                      setThreshold(days);
-                      setShowAll(false);
-                    }}
-                  >
-                    {days === 365 ? "1 year" : `${days} days`}
-                  </Button>
-                ))}
-              </div>
-              {inactiveList.length === 0 ? (
-                <Empty>
-                  {emptyText(
-                    `Every active account has been signed in to within the last ${threshold} days.`
-                  )}
-                </Empty>
-              ) : (
-                <>
-                  {limited(inactiveList).map((f) => (
-                    <div
-                      key={f.user}
-                      className="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 p-3"
-                    >
-                      <div className="min-w-0">
-                        <Person name={f.name} user={f.user} />
-                        <p className="text-xs text-muted-foreground">
-                          {f.lastLoginTime
-                            ? `Last signed in ${formatDate(f.lastLoginTime)}`
-                            : f.creationTime
-                              ? `Never signed in · created ${formatDate(f.creationTime)}`
-                              : "Never signed in · creation date unknown"}
-                          {f.idleDays !== null && (
-                            <>
-                              {" · "}
-                              <span className="font-medium text-foreground">
-                                {formatIdle(f.idleDays)}
-                              </span>
-                            </>
-                          )}
-                        </p>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-2">
-                        {newInactive(f) && <Badge variant="accent">new</Badge>}
-                        {f.admin && <Badge variant="warning">administrator</Badge>}
-                        <Link
-                          href={`/offboarding?user=${encodeURIComponent(f.user)}`}
-                          className={buttonVariants({ variant: "outline", size: "sm" })}
-                        >
-                          Offboard…
-                        </Link>
-                      </div>
-                    </div>
-                  ))}
-                  {more(inactiveList.length)}
-                </>
-              )}
-            </CardContent>
-          </>
-        )}
-
-        {selected === "forwarding" && (
-          <>
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2">
-                <Forward className="h-5 w-5" />
-                Mail forwarded outside the organisation
-              </CardTitle>
-              <CardDescription className="space-y-2">
-                <span className="block">
-                  Mailboxes that send incoming mail to an address outside your
-                  verified domains, through the mailbox&apos;s forwarding
-                  setting or through a filter. Sometimes that is deliberate. It
-                  is also the first thing an intruder sets up after getting
-                  into a mailbox, usually with the original deleted so the
-                  owner never sees it.
-                </span>
-                <span className="block">
-                  Ask the owner about anything you don&apos;t recognise.{" "}
-                  <Link href="/audit" className="underline underline-offset-2">
-                    User Audit
-                  </Link>{" "}
-                  shows everything else that has access to a mailbox.
-                  {totals && totals.internalForwards > 0
-                    ? ` ${plural(totals.internalForwards, "forward")} to addresses inside the organisation ${
-                        totals.internalForwards === 1 ? "is" : "are"
-                      } not listed.`
-                    : ""}
-                </span>
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              {forwardingList.length === 0 ? (
-                <Empty>
-                  {emptyText("No mailbox forwards mail outside the organisation.", {
-                    count: totals?.mailboxErrors ?? 0,
-                    what: plural(totals?.mailboxErrors ?? 0, "mailbox", "mailboxes"),
-                  })}
-                </Empty>
-              ) : (
-                <>
-                  {limited(forwardingList).map((f, i) => (
-                    <div
-                      key={`${f.user}|${f.kind}|${f.target}|${i}`}
-                      className="flex items-start justify-between gap-3 rounded-lg border bg-muted/30 p-3"
-                    >
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
+        <Card>
+          {selected === "twoStep" && (
+            <>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <KeyRound />
+                  Accounts without 2-Step Verification
+                </CardTitle>
+                <CardDescription className="space-y-2">
+                  <p>
+                    A password is all that protects these accounts, so a guessed
+                    or stolen one is enough to get in.
+                  </p>
+                  <p>
+                    If people sign in through another identity provider, Google
+                    reports everyone as not enrolled, so this list tells you
+                    nothing.
+                  </p>
+                  <MoreInfo label="About this check">
+                    <p>
+                      Administrators matter most. To require a second step, use
+                      the Admin console: Security → Authentication → 2-Step
+                      Verification.
+                    </p>
+                    <p>
+                      With another identity provider (Okta, Microsoft Entra ID
+                      and the like), the second step happens there, which is why
+                      Google shows everyone as not enrolled.
+                    </p>
+                  </MoreInfo>
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                {twoStepList.length === 0 ? (
+                  <EmptyState>
+                    {emptyText("Every active account is enrolled in 2-Step Verification.")}
+                  </EmptyState>
+                ) : (
+                  <>
+                    {limited(twoStepList).map((f) => (
+                      <div
+                        key={f.user}
+                        className="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 p-3"
+                      >
+                        <div className="min-w-0">
                           <Person name={f.name} user={f.user} />
-                          <Badge variant="outline">
-                            {f.kind === "auto-forward" ? "all mail" : "filter"}
-                          </Badge>
-                          {f.hidesOriginal && (
-                            <Badge variant="destructive">hides the original</Badge>
-                          )}
-                          {newForwarding(f) && <Badge variant="accent">new</Badge>}
-                        </div>
-                        <p className="text-sm">
-                          <span className="text-muted-foreground">to </span>
-                          <span className="font-medium break-all">{f.target}</span>
-                        </p>
-                        <p className="text-xs text-muted-foreground break-words">{f.detail}</p>
-                      </div>
-                      {(f.kind === "auto-forward" || f.filterId) && (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="shrink-0"
-                          disabled={scanning}
-                          onClick={() => openFix({ type: "forwarding", finding: f })}
-                        >
-                          {f.kind === "auto-forward" ? "Turn off…" : "Delete filter…"}
-                        </Button>
-                      )}
-                    </div>
-                  ))}
-                  {more(forwardingList.length)}
-                </>
-              )}
-            </CardContent>
-          </>
-        )}
-
-        {selected === "apps" && (
-          <>
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2">
-                <Plug className="h-5 w-5" />
-                Connected apps
-              </CardTitle>
-              <CardDescription className="space-y-2">
-                <span className="block">
-                  Apps that people have let into their Google account.{" "}
-                  <span className="font-medium text-foreground">Broad access</span>{" "}
-                  means the app can read mail, every file in Drive, or admin
-                  settings: worth knowing who made each one and why it needs
-                  that. To block an app for everyone, use the Google Admin
-                  console: Security → Access and data control → API controls.
-                </span>
-                <span className="block">
-                  Names are whatever the app calls itself and are not verified;
-                  the client ID is what identifies it. Google&apos;s own apps
-                  (Chrome, and Android and iOS account access) are listed too
-                  and normally hold broad access.
-                </span>
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              {appList.length === 0 ? (
-                <Empty>
-                  {emptyText("Nobody has connected an outside app.", {
-                    count: totals?.appErrors ?? 0,
-                    what: `The app lists of ${plural(totals?.appErrors ?? 0, "account")}`,
-                  })}
-                </Empty>
-              ) : (
-                <>
-                  {limited(appList).map(({ app, access }) => {
-                    const open = openApp === app.clientId;
-                    return (
-                      <div key={app.clientId} className="rounded-lg border bg-muted/30">
-                        <button
-                          type="button"
-                          aria-expanded={open}
-                          onClick={() => setOpenApp(open ? null : app.clientId)}
-                          className="flex w-full items-start justify-between gap-3 p-3 text-left"
-                        >
-                          <div className="min-w-0 space-y-1.5">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <p className="text-sm font-medium">
-                                {app.name || "(unnamed app)"}
-                              </p>
-                              <Badge variant={ACCESS[access.level].variant}>
-                                {ACCESS[access.level].label}
-                              </Badge>
-                              {app.anonymous && <Badge variant="warning">anonymous</Badge>}
-                              {newApp(app) && <Badge variant="accent">new</Badge>}
-                            </div>
+                          {f.orgUnitPath !== "/" && (
                             <p className="text-xs text-muted-foreground">
-                              {access.areas.length > 0
-                                ? access.areas.map((a) => a.area).join(" · ")
-                                : "No permissions listed"}
+                              Organisational unit {f.orgUnitPath}
                             </p>
-                          </div>
-                          <span className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
-                            {plural(app.users.length, "person", "people")}
-                            {open ? (
-                              <ChevronDown className="h-4 w-4" />
-                            ) : (
-                              <ChevronRight className="h-4 w-4" />
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {newTwoStep(f) && <Badge variant="accent">new</Badge>}
+                          {f.admin && <Badge variant="destructive">administrator</Badge>}
+                        </div>
+                      </div>
+                    ))}
+                    {more(twoStepList.length)}
+                  </>
+                )}
+              </CardContent>
+            </>
+          )}
+
+          {selected === "inactive" && (
+            <>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Clock />
+                  Inactive accounts
+                </CardTitle>
+                <CardDescription className="space-y-2">
+                  <p>
+                    Accounts that are still active but that nobody has signed in
+                    to.
+                  </p>
+                  <MoreInfo label="About this check">
+                    <p>
+                      An unused account keeps its password and its licence, and
+                      nobody would notice it being used. If the person has left,{" "}
+                      <Link href="/offboarding" className="underline underline-offset-2">
+                        Offboarding
+                      </Link>{" "}
+                      closes the account down properly.
+                    </p>
+                    <p>
+                      This goes by the last sign-in Google recorded. A shared or
+                      service mailbox that is only reached through delegation or
+                      a mail client can look idle while still in use, so check
+                      before suspending.
+                    </p>
+                  </MoreInfo>
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs text-muted-foreground">No sign-in for at least</span>
+                  {INACTIVE_THRESHOLDS.map((days) => (
+                    <Button
+                      key={days}
+                      size="xs"
+                      variant={threshold === days ? "default" : "outline"}
+                      aria-pressed={threshold === days}
+                      onClick={() => {
+                        setThreshold(days);
+                        setShowAll(false);
+                      }}
+                    >
+                      {days === 365 ? "1 year" : `${days} days`}
+                    </Button>
+                  ))}
+                </div>
+                {inactiveList.length === 0 ? (
+                  <EmptyState>
+                    {emptyText(
+                      `Every active account has been signed in to within the last ${threshold} days.`
+                    )}
+                  </EmptyState>
+                ) : (
+                  <>
+                    {limited(inactiveList).map((f) => (
+                      <div
+                        key={f.user}
+                        className="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 p-3"
+                      >
+                        <div className="min-w-0">
+                          <Person name={f.name} user={f.user} />
+                          <p className="text-xs text-muted-foreground">
+                            {f.lastLoginTime
+                              ? `Last signed in ${formatDate(f.lastLoginTime)}`
+                              : f.creationTime
+                                ? `Never signed in · created ${formatDate(f.creationTime)}`
+                                : "Never signed in · creation date unknown"}
+                            {f.idleDays !== null && (
+                              <>
+                                {" · "}
+                                <span className="font-medium text-foreground">
+                                  {formatIdle(f.idleDays)}
+                                </span>
+                              </>
                             )}
-                          </span>
-                        </button>
-                        {open && (
-                          <div className="space-y-3 border-t px-3 py-3 text-xs">
-                            <div>
-                              <p className="font-medium">Client ID</p>
-                              <p className="font-mono text-muted-foreground break-all">
-                                {app.clientId}
-                              </p>
-                            </div>
-                            <div>
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <p className="font-medium">Granted by</p>
-                                <Button
-                                  variant="outline"
-                                  size="xs"
-                                  disabled={scanning}
-                                  onClick={() => openFix({ type: "app-all", app })}
-                                >
-                                  {app.users.length === 1
-                                    ? "Revoke access…"
-                                    : appsIncomplete
-                                      ? `Revoke for the ${app.users.length.toLocaleString()} found…`
-                                      : `Revoke for all ${app.users.length.toLocaleString()}…`}
-                                </Button>
-                              </div>
-                              <ul className="mt-1 text-muted-foreground">
-                                {app.users.slice(0, APP_USERS_SHOWN).map((user) => (
-                                  <li
-                                    key={user}
-                                    className="flex items-center justify-between gap-2 py-0.5"
-                                  >
-                                    <span className="break-all">{user}</span>
-                                    {app.users.length > 1 && (
-                                      <button
-                                        type="button"
-                                        className="shrink-0 underline underline-offset-2 disabled:opacity-50"
-                                        disabled={scanning}
-                                        onClick={() => openFix({ type: "app-user", app, user })}
-                                      >
-                                        Revoke
-                                      </button>
-                                    )}
-                                  </li>
-                                ))}
-                              </ul>
-                              {app.users.length > APP_USERS_SHOWN && (
-                                <p className="mt-1 text-muted-foreground">
-                                  and {(app.users.length - APP_USERS_SHOWN).toLocaleString()} more
-                                  (all in the CSV export)
-                                </p>
-                              )}
-                            </div>
-                            <div>
-                              <p className="font-medium">Permissions</p>
-                              <ul className="font-mono text-muted-foreground">
-                                {app.scopes.map((scope) => (
-                                  <li key={scope} className="break-all">
-                                    {scope}
-                                  </li>
-                                ))}
-                              </ul>
-                            </div>
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {newInactive(f) && <Badge variant="accent">new</Badge>}
+                          {f.admin && <Badge variant="warning">administrator</Badge>}
+                          <Link
+                            href={`/offboarding?user=${encodeURIComponent(f.user)}`}
+                            className={buttonVariants({ variant: "outline", size: "sm" })}
+                          >
+                            Offboard…
+                          </Link>
+                        </div>
+                      </div>
+                    ))}
+                    {more(inactiveList.length)}
+                  </>
+                )}
+              </CardContent>
+            </>
+          )}
+
+          {selected === "forwarding" && (
+            <>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Forward />
+                  Mail forwarded outside the organisation
+                </CardTitle>
+                <CardDescription className="space-y-2">
+                  <p>
+                    Mailboxes that send incoming mail to an address outside your
+                    verified domains, through the mailbox&apos;s forwarding
+                    setting or through a filter.
+                  </p>
+                  {totals && totals.internalForwards > 0 && (
+                    <p>
+                      {`${plural(totals.internalForwards, "forward")} to addresses inside the organisation ${
+                        totals.internalForwards === 1 ? "is" : "are"
+                      } not listed.`}
+                    </p>
+                  )}
+                  <MoreInfo label="About this check">
+                    <p>
+                      Sometimes forwarding is deliberate. It is also the first
+                      thing an intruder sets up after getting into a mailbox,
+                      usually with the original deleted so the owner never sees
+                      it.
+                    </p>
+                    <p>
+                      Ask the owner about anything you don&apos;t recognise.{" "}
+                      <Link href="/audit" className="underline underline-offset-2">
+                        User Audit
+                      </Link>{" "}
+                      shows everything else that has access to a mailbox.
+                    </p>
+                  </MoreInfo>
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                {forwardingList.length === 0 ? (
+                  <EmptyState>
+                    {emptyText("No mailbox forwards mail outside the organisation.", {
+                      count: totals?.mailboxErrors ?? 0,
+                      what: plural(totals?.mailboxErrors ?? 0, "mailbox", "mailboxes"),
+                    })}
+                  </EmptyState>
+                ) : (
+                  <>
+                    {limited(forwardingList).map((f, i) => (
+                      <div
+                        key={`${f.user}|${f.kind}|${f.target}|${i}`}
+                        className="flex items-start justify-between gap-3 rounded-lg border bg-muted/30 p-3"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Person name={f.name} user={f.user} />
+                            <Badge variant="outline">
+                              {f.kind === "auto-forward" ? "all mail" : "filter"}
+                            </Badge>
+                            {f.hidesOriginal && (
+                              <Badge variant="destructive">hides the original</Badge>
+                            )}
+                            {newForwarding(f) && <Badge variant="accent">new</Badge>}
                           </div>
+                          <p className="text-sm">
+                            <span className="text-muted-foreground">to </span>
+                            <span className="font-medium break-all">{f.target}</span>
+                          </p>
+                          <p className="text-xs text-muted-foreground break-words">{f.detail}</p>
+                        </div>
+                        {(f.kind === "auto-forward" || f.filterId) && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="shrink-0"
+                            disabled={scanning}
+                            onClick={() => openFix({ type: "forwarding", finding: f })}
+                          >
+                            {f.kind === "auto-forward" ? "Turn off…" : "Delete filter…"}
+                          </Button>
                         )}
                       </div>
-                    );
-                  })}
-                  {more(appList.length)}
-                </>
-              )}
-            </CardContent>
-          </>
-        )}
-        {selected === "delegation" && (
-          <>
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2">
-                <Waypoints className="h-5 w-5" />
-                Domain-wide delegation
-              </CardTitle>
-              <CardDescription className="space-y-2">
-                <span className="block">
-                  Domain-wide delegation lets an app act as any user in the
-                  organisation: read their mail, their files and their
-                  calendar, with no password and no consent screen. Whoever
-                  holds that app&apos;s key has the same reach, so every entry
-                  should be one you recognise and still need.
-                </span>
-                <span className="block">
-                  <span className="font-medium text-foreground">
-                    This is not the full list.
-                  </span>{" "}
-                  Google keeps that in the Admin console (Security → Access and
-                  data control → API controls → Manage Domain Wide Delegation)
-                  and gives apps no way to read it. What is shown here comes
-                  from the admin log: each time delegation was granted, changed
-                  or removed in about the last six months. An app granted
-                  earlier and untouched since will not appear, so check the
-                  list in the Admin console as well.
-                </span>
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              {!hasResults ? (
-                <Empty>Run the check to see results.</Empty>
-              ) : delegationLoading ? (
-                <Empty>Reading the admin log…</Empty>
-              ) : delegationError ? (
-                <div className="rounded-lg border border-warning/30 bg-warning/10 p-3 text-sm">
-                  <p className="font-medium">The admin log could not be read.</p>
-                  <p className="mt-1 text-xs text-muted-foreground break-words">
-                    {delegationError}
-                  </p>
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    This check needs the service account to be granted the
-                    reports permission (admin.reports.audit.readonly).{" "}
-                    <Link href="/tenants" className="underline underline-offset-2">
-                      Tenants
-                    </Link>{" "}
-                    → Test scopes shows whether it is.
-                  </p>
-                </div>
-              ) : !delegation ? (
-                <Empty>The check was stopped before the admin log was read.</Empty>
-              ) : delegatedClients.length === 0 ? (
-                <Empty>
-                  {onlyNew
-                    ? "Nothing new here since the last scan."
-                    : "No delegation was granted, changed or removed in the last six months. That says nothing about older entries."}
-                </Empty>
-              ) : (
-                <>
-                  {limited(delegatedClients).map((client) => {
-                    const open = openClient === client.clientId;
-                    const access = summariseAccess(client.scopes);
-                    const authorized = client.status === "authorized";
-                    return (
-                      <div key={client.clientId} className="rounded-lg border bg-muted/30">
-                        <button
-                          type="button"
-                          aria-expanded={open}
-                          onClick={() => setOpenClient(open ? null : client.clientId)}
-                          className="flex w-full items-start justify-between gap-3 p-3 text-left"
-                        >
-                          <div className="min-w-0 space-y-1.5">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <p className="font-mono text-sm font-medium break-all">
-                                {client.clientId}
-                              </p>
-                              {client.ownApp && <Badge variant="accent">Open Admin</Badge>}
-                              {authorized ? (
+                    ))}
+                    {more(forwardingList.length)}
+                  </>
+                )}
+              </CardContent>
+            </>
+          )}
+
+          {selected === "apps" && (
+            <>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Plug />
+                  Connected apps
+                </CardTitle>
+                <CardDescription className="space-y-2">
+                  <p>Apps that people have let into their Google account.</p>
+                  <MoreInfo label="About this check">
+                    <p>
+                      <span className="font-medium text-foreground">Broad access</span>{" "}
+                      means the app can read mail, every file in Drive, or admin
+                      settings: worth knowing who made each one and why it needs
+                      that. To block an app for everyone, use the Admin console:
+                      Security → Access and data control → API controls.
+                    </p>
+                    <p>
+                      Names are whatever the app calls itself and are not
+                      verified; the client ID is what identifies it.
+                      Google&apos;s own apps (Chrome, and Android and iOS account
+                      access) are listed too and normally hold broad access.
+                    </p>
+                  </MoreInfo>
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                {appList.length === 0 ? (
+                  <EmptyState>
+                    {emptyText("Nobody has connected an outside app.", {
+                      count: totals?.appErrors ?? 0,
+                      what: `The app lists of ${plural(totals?.appErrors ?? 0, "account")}`,
+                    })}
+                  </EmptyState>
+                ) : (
+                  <>
+                    {limited(appList).map(({ app, access }) => {
+                      const open = openApp === app.clientId;
+                      return (
+                        <div key={app.clientId} className="rounded-lg border bg-muted/30">
+                          <button
+                            type="button"
+                            aria-expanded={open}
+                            onClick={() => setOpenApp(open ? null : app.clientId)}
+                            className="flex w-full items-start justify-between gap-3 p-3 text-left"
+                          >
+                            <div className="min-w-0 space-y-1.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <p className="text-sm font-medium">
+                                  {app.name || "(unnamed app)"}
+                                </p>
                                 <Badge variant={ACCESS[access.level].variant}>
                                   {ACCESS[access.level].label}
                                 </Badge>
-                              ) : (
-                                <Badge variant="outline">removed</Badge>
-                              )}
-                              {newClient(client) && <Badge variant="accent">new</Badge>}
-                              {client.unusedScopes.length > 0 && (
-                                <Badge variant="warning">
-                                  {`${plural(client.unusedScopes.length, "permission")} it doesn't use`}
-                                </Badge>
-                              )}
+                                {app.anonymous && <Badge variant="warning">anonymous</Badge>}
+                                {newApp(app) && <Badge variant="accent">new</Badge>}
+                              </div>
+                              <p className="text-xs text-muted-foreground">
+                                {access.areas.length > 0
+                                  ? access.areas.map((a) => a.area).join(" · ")
+                                  : "No permissions listed"}
+                              </p>
                             </div>
-                            <p className="text-xs text-muted-foreground">
-                              {authorized ? "Granted" : "Removed"} by {client.lastActor} on{" "}
-                              {formatDate(client.lastChange)}
-                              {authorized && access.areas.length > 0
-                                ? ` · ${access.areas.map((a) => a.area).join(" · ")}`
-                                : ""}
-                            </p>
-                          </div>
-                          <span className="flex shrink-0 items-center text-muted-foreground">
-                            {open ? (
-                              <ChevronDown className="h-4 w-4" />
-                            ) : (
-                              <ChevronRight className="h-4 w-4" />
-                            )}
-                          </span>
-                        </button>
-                        {open && (
-                          <div className="space-y-3 border-t px-3 py-3 text-xs">
-                            {client.ownApp && (
-                              <p className="text-muted-foreground">
-                                This is the service account Open Admin itself runs as.
-                                {client.unusedScopes.length > 0
-                                  ? " The permissions marked unused can be removed from its entry in the Admin console without affecting anything here."
-                                  : ""}
-                              </p>
-                            )}
-                            <div>
-                              <p className="font-medium">
-                                {authorized ? "Permissions" : "Permissions it had"}
-                              </p>
-                              {client.scopes.length === 0 ? (
-                                <p className="text-muted-foreground">Not recorded in the log</p>
-                              ) : (
-                                <ul className="font-mono text-muted-foreground">
-                                  {client.scopes.map((scope) => (
-                                    <li key={scope} className="break-all">
-                                      {scope}
-                                      {client.unusedScopes.includes(scope) && (
-                                        <span className="ml-2 font-sans font-medium text-warning-fg">
-                                          unused
-                                        </span>
+                            <span className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
+                              {plural(app.users.length, "person", "people")}
+                              <ChevronRight
+                                aria-hidden
+                                className={cn("size-4 transition-transform", open && "rotate-90")}
+                              />
+                            </span>
+                          </button>
+                          {open && (
+                            <div className="space-y-3 border-t px-3 py-3 text-xs">
+                              <div>
+                                <p className="font-medium">Client ID</p>
+                                <p className="font-mono text-muted-foreground break-all">
+                                  {app.clientId}
+                                </p>
+                              </div>
+                              <div>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <p className="font-medium">Granted by</p>
+                                  <Button
+                                    variant="outline"
+                                    size="xs"
+                                    disabled={scanning}
+                                    onClick={() => openFix({ type: "app-all", app })}
+                                  >
+                                    {app.users.length === 1
+                                      ? "Revoke access…"
+                                      : appsIncomplete
+                                        ? `Revoke for the ${app.users.length.toLocaleString()} found…`
+                                        : `Revoke for all ${app.users.length.toLocaleString()}…`}
+                                  </Button>
+                                </div>
+                                <ul className="mt-1 text-muted-foreground">
+                                  {app.users.slice(0, APP_USERS_SHOWN).map((user) => (
+                                    <li
+                                      key={user}
+                                      className="flex items-center justify-between gap-2 py-0.5"
+                                    >
+                                      <span className="break-all">{user}</span>
+                                      {app.users.length > 1 && (
+                                        <button
+                                          type="button"
+                                          className="shrink-0 underline underline-offset-2 disabled:opacity-50"
+                                          disabled={scanning}
+                                          onClick={() => openFix({ type: "app-user", app, user })}
+                                        >
+                                          Revoke
+                                        </button>
                                       )}
                                     </li>
                                   ))}
                                 </ul>
-                              )}
+                                {app.users.length > APP_USERS_SHOWN && (
+                                  <p className="mt-1 text-muted-foreground">
+                                    and {(app.users.length - APP_USERS_SHOWN).toLocaleString()} more
+                                    (all in the CSV export)
+                                  </p>
+                                )}
+                              </div>
+                              <div>
+                                <p className="font-medium">Permissions</p>
+                                <ul className="font-mono text-muted-foreground">
+                                  {app.scopes.map((scope) => (
+                                    <li key={scope} className="break-all">
+                                      {scope}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
                             </div>
-                            <div>
-                              <p className="font-medium">Changes in the last six months</p>
-                              <ul className="text-muted-foreground">
-                                {client.history.map((event, i) => (
-                                  <li key={`${event.time}|${event.kind}|${i}`}>
-                                    {formatDate(event.time)}:{" "}
-                                    {event.kind === "authorize" ? "granted" : "removed"} by{" "}
-                                    {event.actor}
-                                  </li>
-                                ))}
-                              </ul>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                  {more(delegatedClients.length)}
-                  {delegation.truncated && (
-                    <p className="text-xs text-muted-foreground">
-                      The admin log held more changes than were read, so older
-                      ones in this period may be missing.
-                    </p>
-                  )}
-                </>
-              )}
-              <div className="rounded-lg border border-dashed p-3 text-xs">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0 max-w-3xl space-y-1">
-                    <p className="text-sm font-medium">Test Open Admin&apos;s own key</p>
-                    <p className="text-muted-foreground">
-                      The admin log only reaches back six months. This asks
-                      Google directly whether Open Admin&apos;s service account
-                      has been given broad access it never uses: full Gmail,
-                      sending mail, admin roles, Google Cloud, Vault. It asks
-                      for a token for each and throws it away, so nothing is
-                      read or changed, but each request is recorded in
-                      Google&apos;s logs as coming from this app.
-                    </p>
-                  </div>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="shrink-0"
-                    disabled={ownKeyBusy}
-                    onClick={() => void testOwnKey()}
-                  >
-                    {ownKeyBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    {ownKey ? "Test again" : "Run the test"}
-                  </Button>
-                </div>
-                {ownKeyError && (
-                  <p className="mt-2 text-danger-fg break-words">{ownKeyError}</p>
-                )}
-                {ownKey && (
-                  <ul className="mt-3 space-y-1.5">
-                    {ownKey.probes.map((probe) => {
-                      const v =
-                        probe.granted === true
-                          ? VERDICT.warn
-                          : probe.granted === false
-                            ? VERDICT.ok
-                            : VERDICT.error;
-                      const ProbeIcon = v.icon;
-                      return (
-                        <li key={probe.scope} className="grid grid-cols-[1rem_1fr] gap-x-2">
-                          <ProbeIcon className={cn("mt-0.5 h-3.5 w-3.5", v.className)} />
-                          <span>
-                            <span className={cn("font-medium", v.className)}>
-                              {probe.label}:{" "}
-                              {probe.granted === true
-                                ? "granted, and not needed"
-                                : probe.granted === false
-                                  ? "not granted"
-                                  : "couldn't tell"}
-                            </span>
-                            <span className="block text-muted-foreground">
-                              {probe.granted === true
-                                ? `Whoever holds this key could ${probe.meaning}. Remove ${probe.scope} from the app's entry in the Admin console.`
-                                : probe.granted === false
-                                  ? `The key cannot ${probe.meaning}.`
-                                  : probe.error}
-                            </span>
-                          </span>
-                        </li>
+                          )}
+                        </div>
                       );
                     })}
-                  </ul>
+                    {more(appList.length)}
+                  </>
                 )}
-              </div>
-            </CardContent>
-          </>
-        )}
-        {selected === "emailAuth" && (
-          <>
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2">
-                <MailCheck className="h-5 w-5" />
-                Email spoofing protection
-              </CardTitle>
-              <CardDescription className="space-y-2">
-                <span className="block">
-                  Three public DNS records tell other mail systems which mail
-                  really comes from you. Without them anyone can send mail that
-                  appears to come from your domain, and more of your own mail
-                  lands in spam. SPF lists the servers allowed to send, DKIM
-                  lets receivers check a signature on each message, and DMARC
-                  says what to do with mail that fails both.
-                </span>
-                <span className="block">
-                  SPF and DMARC are records you add with whoever hosts your
-                  DNS. DKIM is switched on in the Google Admin console (Apps →
-                  Google Workspace → Gmail → Authenticate email), which also
-                  gives you the record to publish. DKIM is looked for under
-                  Google&apos;s default name only; one set up under another
-                  name can&apos;t be found from outside.
-                </span>
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              {!hasResults ? (
-                <Empty>Run the check to see results.</Empty>
-              ) : emailAuthLoading ? (
-                <Empty>Looking up DNS records…</Empty>
-              ) : emailAuthError ? (
-                <div className="rounded-lg border border-warning/30 bg-warning/10 p-3 text-sm">
-                  <p className="font-medium">The domains could not be checked.</p>
-                  <p className="mt-1 text-xs text-muted-foreground break-words">
-                    {emailAuthError}
+              </CardContent>
+            </>
+          )}
+          {selected === "delegation" && (
+            <>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Waypoints />
+                  Domain-wide delegation
+                </CardTitle>
+                <CardDescription className="space-y-2">
+                  <p>
+                    Domain-wide delegation lets an app act as any user in the
+                    organisation: read their mail, their files and their
+                    calendar, with no password and no consent screen.
                   </p>
-                </div>
-              ) : !emailAuth ? (
-                <Empty>The check was stopped before the domains were looked up.</Empty>
-              ) : domainList.length === 0 ? (
-                <Empty>
-                  {onlyNew
-                    ? "Nothing new here since the last scan."
-                    : "This tenant has no verified domains to check."}
-                </Empty>
-              ) : (
-                <>
-                  {limited(domainList).map((d) => {
-                    const open = openDomain === d.domain;
-                    return (
-                      <div key={d.domain} className="rounded-lg border bg-muted/30 p-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <p className="text-sm font-medium break-all">{d.domain}</p>
-                            {d.primary && <Badge variant="outline">primary</Badge>}
-                            {newDomain(d) && <Badge variant="accent">new</Badge>}
-                          </div>
+                  <p>
+                    <span className="font-medium text-foreground">
+                      This is not the full list.
+                    </span>{" "}
+                    It shows only delegation granted, changed or removed in the
+                    last six months.
+                  </p>
+                  <MoreInfo label="About this check">
+                    <p>
+                      Whoever holds an app&apos;s key has the same reach as the
+                      app, so every entry should be one you recognise and still
+                      need.
+                    </p>
+                    <p>
+                      Google keeps the full list in the Admin console (Security →
+                      Access and data control → API controls → Manage Domain Wide
+                      Delegation) and gives apps no way to read it. What is shown
+                      here comes from the admin log. An app granted earlier and
+                      untouched since will not appear, so check the list in the
+                      Admin console as well.
+                    </p>
+                  </MoreInfo>
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                {!hasResults ? (
+                  <EmptyState>Run the check to see results.</EmptyState>
+                ) : delegationLoading ? (
+                  <EmptyState>Reading the admin log…</EmptyState>
+                ) : delegationError ? (
+                  <Alert variant="warning">
+                    <AlertTriangle />
+                    <AlertTitle>The admin log could not be read.</AlertTitle>
+                    <AlertDescription className="[&_p:not(:last-child)]:mb-1">
+                      <p className="break-words">{delegationError}</p>
+                      <p>
+                        This check needs the service account to be granted the
+                        reports permission (admin.reports.audit.readonly).{" "}
+                        <Link href="/tenants">Tenants</Link> → Test scopes shows
+                        whether it is.
+                      </p>
+                    </AlertDescription>
+                  </Alert>
+                ) : !delegation ? (
+                  <EmptyState>
+                    The check was stopped before the admin log was read.
+                  </EmptyState>
+                ) : delegatedClients.length === 0 ? (
+                  <EmptyState>
+                    {onlyNew
+                      ? "Nothing new here since the last scan."
+                      : "No delegation was granted, changed or removed in the last six months. That says nothing about older entries."}
+                  </EmptyState>
+                ) : (
+                  <>
+                    {limited(delegatedClients).map((client) => {
+                      const open = openClient === client.clientId;
+                      const access = summariseAccess(client.scopes);
+                      const authorized = client.status === "authorized";
+                      return (
+                        <div key={client.clientId} className="rounded-lg border bg-muted/30">
                           <button
                             type="button"
                             aria-expanded={open}
-                            className="text-xs text-muted-foreground underline underline-offset-2"
-                            onClick={() => setOpenDomain(open ? null : d.domain)}
+                            onClick={() => setOpenClient(open ? null : client.clientId)}
+                            className="flex w-full items-start justify-between gap-3 p-3 text-left"
                           >
-                            {open ? "Hide records" : "Show records"}
-                          </button>
-                        </div>
-                        <dl className="mt-2 space-y-2">
-                          {(
-                            [
-                              ["SPF", d.spf],
-                              ["DKIM", d.dkim],
-                              ["DMARC", d.dmarc],
-                            ] as Array<[string, RecordCheck]>
-                          ).map(([name, check]) => {
-                            const v = VERDICT[check.verdict];
-                            const VerdictIcon = v.icon;
-                            return (
-                              <div key={name} className="grid grid-cols-[4rem_1fr] gap-x-3 text-xs">
-                                <dt className="font-medium">{name}</dt>
-                                <dd className="min-w-0">
-                                  <span
-                                    className={cn(
-                                      "flex items-center gap-1.5 font-medium",
-                                      v.className
-                                    )}
-                                  >
-                                    <VerdictIcon className="h-3.5 w-3.5 shrink-0" />
-                                    {v.label}
-                                  </span>
-                                  <span className="mt-0.5 block text-muted-foreground">
-                                    {check.summary}
-                                  </span>
-                                  {open && (
-                                    <span className="mt-1 block font-mono text-muted-foreground break-all">
-                                      {check.record ?? "(no single record to show)"}
-                                    </span>
-                                  )}
-                                </dd>
+                            <div className="min-w-0 space-y-1.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <p className="font-mono text-sm font-medium break-all">
+                                  {client.clientId}
+                                </p>
+                                {client.ownApp && <Badge variant="accent">Open Admin</Badge>}
+                                {authorized ? (
+                                  <Badge variant={ACCESS[access.level].variant}>
+                                    {ACCESS[access.level].label}
+                                  </Badge>
+                                ) : (
+                                  <Badge variant="outline">removed</Badge>
+                                )}
+                                {newClient(client) && <Badge variant="accent">new</Badge>}
+                                {client.unusedScopes.length > 0 && (
+                                  <Badge variant="warning">
+                                    {`${plural(client.unusedScopes.length, "permission")} it doesn't use`}
+                                  </Badge>
+                                )}
                               </div>
-                            );
-                          })}
-                        </dl>
-                      </div>
-                    );
-                  })}
-                  {more(domainList.length)}
-                </>
-              )}
-            </CardContent>
-          </>
-        )}
-      </Card>
-
-      {totals && unreadTotal > 0 && (
-        <Card className="mt-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <AlertTriangle className="h-4 w-4 text-warning-fg" />
-              Some accounts couldn&apos;t be read
-            </CardTitle>
-            <CardDescription>
-              {[
-                totals.mailboxErrors > 0
-                  ? `Forwarding settings for ${plural(totals.mailboxErrors, "mailbox", "mailboxes")}`
-                  : null,
-                totals.appErrors > 0
-                  ? `connected apps for ${plural(totals.appErrors, "account")}`
-                  : null,
-              ]
-                .filter(Boolean)
-                .join(" and ")}{" "}
-              could not be read, so the results above don&apos;t cover them. If
-              it is every account, the service account is probably missing a
-              permission: check Setup.{" "}
-              <button
-                type="button"
-                className="underline underline-offset-2"
-                onClick={() => setShowUnread((v) => !v)}
-              >
-                {showUnread ? "Hide details" : "Show details"}
-              </button>
-            </CardDescription>
-          </CardHeader>
-          {showUnread && (
-            <CardContent>
-              <ul className="space-y-1 text-xs">
-                {[
-                  ...mailboxErrors.map((e) => ({ ...e, what: "mailbox" })),
-                  ...appErrors.map((e) => ({ ...e, what: "apps" })),
-                ].map((e, i) => (
-                  <li key={`${e.what}|${e.user}|${i}`} className="flex flex-wrap gap-x-2">
-                    <span className="font-medium">{e.user}</span>
-                    <span className="text-muted-foreground">
-                      {e.what}: {e.error}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-              {unreadTotal > mailboxErrors.length + appErrors.length && (
-                <p className="mt-2 text-xs text-muted-foreground">
-                  Showing the first {(mailboxErrors.length + appErrors.length).toLocaleString()}.
-                </p>
-              )}
-            </CardContent>
+                              <p className="text-xs text-muted-foreground">
+                                {authorized ? "Granted" : "Removed"} by {client.lastActor} on{" "}
+                                {formatDate(client.lastChange)}
+                                {authorized && access.areas.length > 0
+                                  ? ` · ${access.areas.map((a) => a.area).join(" · ")}`
+                                  : ""}
+                              </p>
+                            </div>
+                            <span className="flex shrink-0 items-center text-muted-foreground">
+                              <ChevronRight
+                                aria-hidden
+                                className={cn("size-4 transition-transform", open && "rotate-90")}
+                              />
+                            </span>
+                          </button>
+                          {open && (
+                            <div className="space-y-3 border-t px-3 py-3 text-xs">
+                              {client.ownApp && (
+                                <p className="text-muted-foreground">
+                                  This is the service account Open Admin itself runs as.
+                                  {client.unusedScopes.length > 0
+                                    ? " The permissions marked unused can be removed from its entry in the Admin console without affecting anything here."
+                                    : ""}
+                                </p>
+                              )}
+                              <div>
+                                <p className="font-medium">
+                                  {authorized ? "Permissions" : "Permissions it had"}
+                                </p>
+                                {client.scopes.length === 0 ? (
+                                  <p className="text-muted-foreground">Not recorded in the log</p>
+                                ) : (
+                                  <ul className="font-mono text-muted-foreground">
+                                    {client.scopes.map((scope) => (
+                                      <li key={scope} className="break-all">
+                                        {scope}
+                                        {client.unusedScopes.includes(scope) && (
+                                          <span className="ml-2 font-sans font-medium text-warning-fg">
+                                            unused
+                                          </span>
+                                        )}
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </div>
+                              <div>
+                                <p className="font-medium">Changes in the last six months</p>
+                                <ul className="text-muted-foreground">
+                                  {client.history.map((event, i) => (
+                                    <li key={`${event.time}|${event.kind}|${i}`}>
+                                      {formatDate(event.time)}:{" "}
+                                      {event.kind === "authorize" ? "granted" : "removed"} by{" "}
+                                      {event.actor}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {more(delegatedClients.length)}
+                    {delegation.truncated && (
+                      <p className="text-xs text-muted-foreground">
+                        The admin log held more changes than were read, so older
+                        ones in this period may be missing.
+                      </p>
+                    )}
+                  </>
+                )}
+                <div className="rounded-lg border border-dashed p-3 text-xs">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 max-w-3xl space-y-1">
+                      <p className="text-sm font-medium">Test Open Admin&apos;s own key</p>
+                      <p className="text-muted-foreground">
+                        Asks Google directly whether Open Admin&apos;s service
+                        account has been given broad access it never uses.
+                        Nothing is read or changed, but each request is recorded
+                        in Google&apos;s logs as coming from this app.
+                      </p>
+                      <MoreInfo label="How the test works">
+                        <p>
+                          The admin log only reaches back six months, so this
+                          looks at the key itself. It asks for a token for each
+                          of full Gmail, sending mail, admin roles, Google Cloud
+                          and Vault, and throws each one away.
+                        </p>
+                      </MoreInfo>
+                    </div>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="shrink-0"
+                      disabled={ownKeyBusy}
+                      onClick={() => void testOwnKey()}
+                    >
+                      {ownKeyBusy && <Loader2 className="animate-spin" />}
+                      {ownKey ? "Test again" : "Run the test"}
+                    </Button>
+                  </div>
+                  {ownKeyError && (
+                    <Alert variant="destructive" className="mt-3">
+                      <XCircle />
+                      <AlertDescription className="break-words">
+                        {ownKeyError}
+                      </AlertDescription>
+                    </Alert>
+                  )}
+                  {ownKey && (
+                    <ul className="mt-3 space-y-1.5">
+                      {ownKey.probes.map((probe) => {
+                        const v =
+                          probe.granted === true
+                            ? VERDICT.warn
+                            : probe.granted === false
+                              ? VERDICT.ok
+                              : VERDICT.error;
+                        const ProbeIcon = v.icon;
+                        return (
+                          <li key={probe.scope} className="grid grid-cols-[1rem_1fr] gap-x-2">
+                            <ProbeIcon className={cn("mt-0.5 h-3.5 w-3.5", v.className)} />
+                            <span>
+                              <span className={cn("font-medium", v.className)}>
+                                {probe.label}:{" "}
+                                {probe.granted === true
+                                  ? "granted, and not needed"
+                                  : probe.granted === false
+                                    ? "not granted"
+                                    : "couldn't tell"}
+                              </span>
+                              <span className="block text-muted-foreground">
+                                {probe.granted === true
+                                  ? `Whoever holds this key could ${probe.meaning}. Remove ${probe.scope} from the app's entry in the Admin console.`
+                                  : probe.granted === false
+                                    ? `The key cannot ${probe.meaning}.`
+                                    : probe.error}
+                              </span>
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              </CardContent>
+            </>
+          )}
+          {selected === "emailAuth" && (
+            <>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <MailCheck />
+                  Email spoofing protection
+                </CardTitle>
+                <CardDescription className="space-y-2">
+                  <p>
+                    Three public DNS records tell other mail systems which mail
+                    really comes from you.
+                  </p>
+                  <MoreInfo label="About this check">
+                    <p>
+                      Without them anyone can send mail that appears to come from
+                      your domain, and more of your own mail lands in spam. SPF
+                      lists the servers allowed to send, DKIM lets receivers
+                      check a signature on each message, and DMARC says what to
+                      do with mail that fails both.
+                    </p>
+                    <p>
+                      SPF and DMARC are records you add with whoever hosts your
+                      DNS. DKIM is switched on in the Admin console (Apps →
+                      Google Workspace → Gmail → Authenticate email), which also
+                      gives you the record to publish. DKIM is looked for under
+                      Google&apos;s default name only; one set up under another
+                      name can&apos;t be found from outside.
+                    </p>
+                  </MoreInfo>
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                {!hasResults ? (
+                  <EmptyState>Run the check to see results.</EmptyState>
+                ) : emailAuthLoading ? (
+                  <EmptyState>Looking up DNS records…</EmptyState>
+                ) : emailAuthError ? (
+                  <Alert variant="warning">
+                    <AlertTriangle />
+                    <AlertTitle>The domains could not be checked.</AlertTitle>
+                    <AlertDescription className="break-words">
+                      {emailAuthError}
+                    </AlertDescription>
+                  </Alert>
+                ) : !emailAuth ? (
+                  <EmptyState>
+                    The check was stopped before the domains were looked up.
+                  </EmptyState>
+                ) : domainList.length === 0 ? (
+                  <EmptyState>
+                    {onlyNew
+                      ? "Nothing new here since the last scan."
+                      : "This tenant has no verified domains to check."}
+                  </EmptyState>
+                ) : (
+                  <>
+                    {limited(domainList).map((d) => {
+                      const open = openDomain === d.domain;
+                      return (
+                        <div key={d.domain} className="rounded-lg border bg-muted/30 p-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <p className="text-sm font-medium break-all">{d.domain}</p>
+                              {d.primary && <Badge variant="outline">primary</Badge>}
+                              {newDomain(d) && <Badge variant="accent">new</Badge>}
+                            </div>
+                            <button
+                              type="button"
+                              aria-expanded={open}
+                              className="text-xs text-muted-foreground underline underline-offset-2"
+                              onClick={() => setOpenDomain(open ? null : d.domain)}
+                            >
+                              {open ? "Hide records" : "Show records"}
+                            </button>
+                          </div>
+                          <dl className="mt-2 space-y-2">
+                            {(
+                              [
+                                ["SPF", d.spf],
+                                ["DKIM", d.dkim],
+                                ["DMARC", d.dmarc],
+                              ] as Array<[string, RecordCheck]>
+                            ).map(([name, check]) => {
+                              const v = VERDICT[check.verdict];
+                              const VerdictIcon = v.icon;
+                              return (
+                                <div key={name} className="grid grid-cols-[4rem_1fr] gap-x-3 text-xs">
+                                  <dt className="font-medium">{name}</dt>
+                                  <dd className="min-w-0">
+                                    <span
+                                      className={cn(
+                                        "flex items-center gap-1.5 font-medium",
+                                        v.className
+                                      )}
+                                    >
+                                      <VerdictIcon className="h-3.5 w-3.5 shrink-0" />
+                                      {v.label}
+                                    </span>
+                                    <span className="mt-0.5 block text-muted-foreground">
+                                      {check.summary}
+                                    </span>
+                                    {open && (
+                                      <span className="mt-1 block font-mono text-muted-foreground break-all">
+                                        {check.record ?? "(no single record to show)"}
+                                      </span>
+                                    )}
+                                  </dd>
+                                </div>
+                              );
+                            })}
+                          </dl>
+                        </div>
+                      );
+                    })}
+                    {more(domainList.length)}
+                  </>
+                )}
+              </CardContent>
+            </>
           )}
         </Card>
-      )}
+
+        {totals && unreadTotal > 0 && (
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <AlertTriangle className="text-warning!" />
+                Some accounts couldn&apos;t be read
+              </CardTitle>
+              <CardDescription>
+                {[
+                  totals.mailboxErrors > 0
+                    ? `Forwarding settings for ${plural(totals.mailboxErrors, "mailbox", "mailboxes")}`
+                    : null,
+                  totals.appErrors > 0
+                    ? `connected apps for ${plural(totals.appErrors, "account")}`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" and ")}{" "}
+                could not be read, so the results above don&apos;t cover them. If
+                it is every account, the service account is probably missing a
+                permission: check Setup.{" "}
+                <button
+                  type="button"
+                  className="underline underline-offset-2"
+                  onClick={() => setShowUnread((v) => !v)}
+                >
+                  {showUnread ? "Hide details" : "Show details"}
+                </button>
+              </CardDescription>
+            </CardHeader>
+            {showUnread && (
+              <CardContent>
+                <ul className="space-y-1 text-xs">
+                  {[
+                    ...mailboxErrors.map((e) => ({ ...e, what: "mailbox" })),
+                    ...appErrors.map((e) => ({ ...e, what: "apps" })),
+                  ].map((e, i) => (
+                    <li key={`${e.what}|${e.user}|${i}`} className="flex flex-wrap gap-x-2">
+                      <span className="font-medium">{e.user}</span>
+                      <span className="text-muted-foreground">
+                        {e.what}: {e.error}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+                {unreadTotal > mailboxErrors.length + appErrors.length && (
+                  <p className="mt-2 text-xs text-muted-foreground">
+                    Showing the first {(mailboxErrors.length + appErrors.length).toLocaleString()}.
+                  </p>
+                )}
+              </CardContent>
+            )}
+          </Card>
+        )}
+
+        {totals && totals.withoutMailbox > 0 && !scanning && (
+          <p className="text-xs text-muted-foreground">
+            {plural(totals.withoutMailbox, "active account")}{" "}
+            {totals.withoutMailbox === 1 ? "has" : "have"} no Gmail mailbox, so
+            there was no forwarding to check.
+          </p>
+        )}
+      </PageBody>
 
       <ConfirmActionDialog
         open={!!fix}
@@ -2110,7 +2170,7 @@ export default function SecurityCheck() {
                   },
                 ],
                 warnings:
-                  "They can connect the app again unless it is blocked in the Google Admin console (Security → Access and data control → API controls).",
+                  "They can connect the app again unless it is blocked in the Admin console (Security → Access and data control → API controls).",
               }
             : {
                 // After a scan that didn't read every account, "everyone"
@@ -2143,17 +2203,10 @@ export default function SecurityCheck() {
                   },
                 ],
                 warnings:
-                  "People can connect the app again unless it is blocked in the Google Admin console (Security → Access and data control → API controls).",
+                  "People can connect the app again unless it is blocked in the Admin console (Security → Access and data control → API controls).",
               })}
       />
 
-      {totals && totals.withoutMailbox > 0 && !scanning && (
-        <p className="mt-4 text-xs text-muted-foreground">
-          {plural(totals.withoutMailbox, "active account")}{" "}
-          {totals.withoutMailbox === 1 ? "has" : "have"} no Gmail mailbox, so
-          there was no forwarding to check.
-        </p>
-      )}
     </>
   );
 }
