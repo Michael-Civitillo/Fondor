@@ -285,7 +285,7 @@ branch. Then either:
 - **From the browser:** Actions → *Release builds* → *Run workflow*, leave the
   branch on `main`, tick **Publish**, run. The `v<version>` tag is created for
   you at the commit that was built.
-- **From git:** `git tag v0.3.0 && git push origin v0.3.0`, on a commit that is
+- **From git:** `git tag v1.0.0 && git push origin v1.0.0`, on a commit that is
   on the default branch.
 
 `.github/workflows/release.yml` runs the Linux job first (lint, launcher unit
