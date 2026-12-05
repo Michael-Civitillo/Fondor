@@ -298,7 +298,7 @@ Verified: `output: "standalone"` plus `images.unoptimized` builds and serves cor
 
 Behaviour when `packaged` is true:
 
-- Onboarding wizard (`src/app/onboarding/page.tsx`): the "Install the CLI" step shows a short note that the desktop build does not need the CLI, and its Continue action is not gated on `status.installed` (see `const installed = !!status?.installed;` near line 766). The "three things" intro paragraph near line 553 drops the CLI item.
+- Setup guide (`src/app/setup/page.tsx`, at the time `src/app/onboarding/page.tsx`): the "Install the CLI" step shows a short note that the desktop build does not need the CLI, and its Continue action is not gated on `status.installed` (see `const installed = !!status?.installed;` near line 766). The "three things" intro paragraph near line 553 drops the CLI item.
 - Dashboard and Setup status cards: label the CLI row "Optional" instead of an error state when `installed` is false.
 - Do not remove the CLI status feature; users who have `gws` installed still see it.
 

@@ -424,7 +424,7 @@ export default function Licenses() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
               <Ticket />
-              Check licences
+              Licence check
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">

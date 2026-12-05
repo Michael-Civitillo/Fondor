@@ -24,6 +24,7 @@ import {
   Loader2,
   ExternalLink,
   Globe2,
+  User,
   Users,
   Mail,
   AlertTriangle,
@@ -1329,7 +1330,10 @@ export default function SharingAudit() {
         {/* Single-user card */}
         <Card>
           <CardHeader>
-            <CardTitle>Audit one user</CardTitle>
+            <CardTitle className="flex items-center gap-2">
+              <User />
+              Audit one user
+            </CardTitle>
             <CardDescription>
               Checks every Drive file this user owns for sharing outside the
               organisation. Read-only. A scan stops after 20,000 files and can
@@ -1374,7 +1378,10 @@ export default function SharingAudit() {
         {/* Tenant-wide card */}
         <Card>
           <CardHeader>
-            <CardTitle>Audit every user</CardTitle>
+            <CardTitle className="flex items-center gap-2">
+              <Users />
+              Audit every user
+            </CardTitle>
             <CardDescription className="space-y-2">
               <p>
                 Runs the same check for every user. Read-only. Only the first
