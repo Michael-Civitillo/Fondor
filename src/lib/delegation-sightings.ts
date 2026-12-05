@@ -131,7 +131,7 @@ export async function recordDelegationSightings(
       }
       if (!changed) return;
       evictIfOverCap(store);
-      await writeJsonFileAtomic(SIGHTINGS_PATH, store);
+      await writeJsonFileAtomic(SIGHTINGS_PATH, store, { compact: true });
     });
   } catch (e) {
     console.warn(

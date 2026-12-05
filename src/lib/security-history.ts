@@ -47,6 +47,6 @@ export async function saveLastScan(
   await withFileLock(file, async () => {
     const tenants = readAll();
     tenants[tenantKey(tenantId)] = snapshot;
-    await writeJsonFileAtomic(file, { version: 1, tenants });
+    await writeJsonFileAtomic(file, { version: 1, tenants }, { compact: true });
   });
 }

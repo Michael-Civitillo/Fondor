@@ -10,6 +10,28 @@ import { drive_v3 } from "googleapis/build/src/apis/drive/v3";
 import { calendar_v3 } from "googleapis/build/src/apis/calendar/v3";
 import { licensing_v1 } from "googleapis/build/src/apis/licensing/v1";
 import { JWT } from "google-auth-library";
+import {
+  googleHttpStatus,
+  httpStatusOf,
+  isAbortError,
+  LicenseChangedError,
+  NoSuchAccountError,
+  RequestAbortedError,
+  SecurityFixStaleError,
+  UserAlreadyExistsError,
+} from "./google-errors";
+
+// Defined in google-errors.ts so they can be imported without this module
+// (see the note there); re-exported so callers need not care.
+export {
+  googleHttpStatus,
+  isAbortError,
+  LicenseChangedError,
+  NoSuchAccountError,
+  RequestAbortedError,
+  SecurityFixStaleError,
+  UserAlreadyExistsError,
+} from "./google-errors";
 import { readFileSync, statSync, type Stats } from "fs";
 import { createHash } from "crypto";
 import type { Tenant } from "./tenant-types";
@@ -1160,14 +1182,6 @@ export async function listLicenseAssignments(
   }
 }
 
-/** What a licence change was about to act on is no longer what was confirmed. */
-export class LicenseChangedError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "LicenseChangedError";
-  }
-}
-
 function requireLicenseTarget(input: { user: string; productId: string; skuId: string }) {
   const user = String(input.user ?? "").trim().toLowerCase();
   if (!isValidEmail(user)) throw new ValidationError("user must be a valid email address");
@@ -1659,18 +1673,6 @@ export async function revokeAppForUser(
 }
 
 /**
- * A Security Check fix was refused because what it was about to change is no
- * longer what the operator confirmed. Not a Google failure and not a bad
- * request: the answer is to scan again.
- */
-export class SecurityFixStaleError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "SecurityFixStaleError";
-  }
-}
-
-/**
  * The admin log's names for a domain-wide delegation grant and its removal
  * (Admin console: Security, API controls, Manage Domain Wide Delegation).
  */
@@ -2054,25 +2056,6 @@ export async function createUser(
     { retryServerErrors: false }
   );
   return { primaryEmail, orgUnitPath, temporaryPassword };
-}
-
-/**
- * An address that reaches no account. Said in a sentence, because the people
- * using this are not going to know what "Resource Not Found: userKey" means.
- */
-export class NoSuchAccountError extends Error {
-  constructor(email: string) {
-    super(`There is no account with the address ${email}.`);
-    this.name = "NoSuchAccountError";
-  }
-}
-
-/** The address a new account was to be created with is already taken. */
-export class UserAlreadyExistsError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "UserAlreadyExistsError";
-  }
 }
 
 /**
@@ -5162,32 +5145,6 @@ export interface MailboxExportPage {
   aborted?: true;
 }
 
-/** Best-effort extraction of an HTTP status from a googleapis error. */
-function httpStatusOf(e: unknown): number | null {
-  if (typeof e !== "object" || e === null) return null;
-  const err = e as {
-    code?: unknown;
-    status?: unknown;
-    response?: { status?: unknown };
-  };
-  // Try each source in turn and return the first that yields a real number —
-  // gaxios sometimes puts a non-numeric string (e.g. "ERR_BAD_REQUEST") in
-  // `.code` while the actual HTTP status lives on `.response.status`.
-  for (const raw of [err.status, err.response?.status, err.code]) {
-    // `Number(null)` is 0, which would read as a real status and hide a
-    // network error behind "status 0" — skip absent values explicitly.
-    if (raw === null || raw === undefined) continue;
-    const n = typeof raw === "number" ? raw : Number(raw);
-    if (Number.isFinite(n)) return n;
-  }
-  return null;
-}
-
-/** The HTTP status a Google API rejection carried, for routes mapping errors. */
-export function googleHttpStatus(e: unknown): number | null {
-  return httpStatusOf(e);
-}
-
 /**
  * Collect the machine-readable `reason` codes (and any quota-limit names) a
  * Google API error carries, from every place the client libraries put them:
@@ -5360,37 +5317,6 @@ function retryKindOf(e: unknown, opts: { retryServerErrors: boolean }): RetryKin
     return "no-response";
   }
   return "no";
-}
-
-/**
- * The caller's request went away — the operator clicked Cancel, or a reverse
- * proxy hung up — and a long-running helper stopped on purpose. Kept distinct
- * from a Google rejection so routes can answer with a cancellation instead of
- * reporting an upstream failure that never happened.
- */
-export class RequestAbortedError extends Error {
-  constructor(message = "Request cancelled by the client") {
-    super(message);
-    this.name = "RequestAbortedError";
-  }
-}
-
-/**
- * True for our own cancellation and for the shapes an aborted fetch reaches us
- * as through gaxios (which copies the DOMException name into `code`).
- * Deliberately does NOT match "TimeoutError": that is our own per-call timeout
- * firing, which is a real upstream failure and stays retriable.
- */
-export function isAbortError(e: unknown): boolean {
-  if (e instanceof RequestAbortedError) return true;
-  if (typeof e !== "object" || e === null) return false;
-  const err = e as { name?: unknown; code?: unknown };
-  return (
-    err.name === "AbortError" ||
-    err.code === "AbortError" ||
-    err.code === "ABORT_ERR" ||
-    err.code === "ERR_CANCELED"
-  );
 }
 
 /**

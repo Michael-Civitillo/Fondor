@@ -176,14 +176,25 @@ export async function writeTextFileAtomic(
   throw lastError;
 }
 
-/** JSON convenience wrapper over {@link writeTextFileAtomic}. */
+/**
+ * JSON convenience wrapper over {@link writeTextFileAtomic}.
+ *
+ * Indented by default, because the small stores (tenants, single sign-on,
+ * app settings) are files people open and sometimes edit. `compact` is for
+ * the stores only the app reads, which can run to megabytes: indentation adds
+ * about a third to the text built in memory and to the file, for nobody.
+ */
 export async function writeJsonFileAtomic(
   storePath: string,
-  data: unknown
+  data: unknown,
+  opts: { compact?: boolean } = {}
 ): Promise<void> {
   parsedCache.delete(storePath);
   try {
-    await writeTextFileAtomic(storePath, JSON.stringify(data, null, 2));
+    await writeTextFileAtomic(
+      storePath,
+      opts.compact ? JSON.stringify(data) : JSON.stringify(data, null, 2)
+    );
   } finally {
     parsedCache.delete(storePath);
   }

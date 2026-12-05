@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { ValidationError } from "./validate";
 import { TenantNotFoundError } from "./tenants-server";
+// From google-errors, not admin-sdk: this file is imported by every route,
+// and admin-sdk brings the whole Google client stack with it.
 import {
   googleHttpStatus,
   isAbortError,
@@ -8,7 +10,7 @@ import {
   NoSuchAccountError,
   SecurityFixStaleError,
   UserAlreadyExistsError,
-} from "./admin-sdk";
+} from "./google-errors";
 
 /**
  * Map a thrown error to the HTTP status an API route should answer with.
