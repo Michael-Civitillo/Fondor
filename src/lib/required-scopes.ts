@@ -2,9 +2,9 @@
  * Every Google permission (OAuth scope) Open Admin uses, and every Google
  * Cloud API that has to be switched on for them to work.
  *
- * The one list. The scope check, the Setup page and the Get Started wizard
- * all read it, so a feature that needs a new permission adds it here once
- * and all three ask for it. Before this file each kept its own copy, and the
+ * The one list. The scope check and the Setup page both read it, so a
+ * feature that needs a new permission adds it here once and both ask for
+ * it. Before this file each place kept its own copy, and the
  * two pages had fallen two scopes behind the check.
  *
  * No imports: both server and browser code use it.

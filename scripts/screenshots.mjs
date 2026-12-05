@@ -18,7 +18,6 @@ const THEMES = (process.env.SCREENSHOT_THEMES || "light,dark").split(",");
 // whole routine, including the sample organisation the pictures show.
 const pages = [
   { name: "dashboard", path: "/", delay: 1500 },
-  { name: "get-started", path: "/onboarding", delay: 1500 },
   { name: "email-delegation", path: "/email-delegation", delay: 500 },
   { name: "delegation-lookup", path: "/delegation-lookup", delay: 500 },
   { name: "calendar-delegation", path: "/calendar-delegation", delay: 500 },

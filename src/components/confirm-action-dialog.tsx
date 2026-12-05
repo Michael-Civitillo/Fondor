@@ -130,7 +130,7 @@ export function ConfirmActionDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-w-md">
+      <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             {severity === "high" ? (
@@ -255,9 +255,7 @@ export function ConfirmActionDialog({
             }}
             disabled={!canConfirm}
           >
-            {busy ? (
-              <Loader2 className="h-4 w-4 animate-spin mr-2" />
-            ) : null}
+            {busy ? <Loader2 className="animate-spin" /> : null}
             {confirmLabel ?? "Confirm"}
           </Button>
         </DialogFooter>

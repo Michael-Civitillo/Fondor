@@ -40,7 +40,7 @@ This project takes `gws` and wraps it in a clean web UI with AI superpowers. Ins
 - 📥 **Mailbox Import** — Restore a mailbox export into another user. Recreates the source's labels by name, then inserts every message via IMAP-style append (no re-delivery, no spam reclassification) with original dates intact — gated behind a typed confirmation since it writes into a live mailbox.
 - 🩺 **Security Check** — One read-only pass over the whole tenant for the things that most often lead to trouble: accounts without 2-Step Verification (administrators first), active accounts nobody signs in to (30 days to a year, your pick), mailboxes forwarding mail outside your domains — by the forwarding setting or by a filter, with the ones that delete the original called out — outside apps holding access to mail, Drive or admin settings, with who granted each, and **domain-wide delegation**: every app granted the right to act as any user, who granted it and with which permissions, including any permissions Open Admin's own service account holds but never uses. Google only lets an app read delegation from the admin log, so that part covers grants and changes from the last six months, and the page says so. It also checks that each of your domains publishes the three DNS records that stop other people sending mail in your name (**SPF, DKIM and DMARC**), and says in a sentence what is wrong with any that don't. Forwarding and app findings have a **Fix** button (turn the forward off, delete the filter, revoke the app for the accounts the scan found that granted it), each behind a typed confirmation. The page remembers the last scan and marks what is **new since then**, and it can test Open Admin's own key for access it was given and doesn't need. Paged and cancellable, CSV export, and it won't call a check clean if there were accounts it couldn't read.
 - 📈 **Activity Reports** — Sign-in and Admin Console activity straight from Google's Reports API, by user and period, with CSV export.
-- 🔍 **External Sharing Audit** — Per-user or tenant-wide Drive scan that surfaces every file shared outside your verified domains, including link-shared / "anyone with link" content. Cancellable, progress-tracked, CSV export, and one-click "revoke external sharing" per file or in bulk — strips only external permissions, leaves internal collaborators alone. A second scan covers **shared drives**, which belong to no user and so are invisible to the per-user one: who outside the organisation is a member of each drive, and which files inside are shared further (report only). Domain aliases count as inside the organisation.
+- 🔍 **Sharing Audit** — Per-user or tenant-wide Drive scan that surfaces every file shared outside your verified domains, including link-shared / "anyone with link" content. Cancellable, progress-tracked, CSV export, and one-click "revoke external sharing" per file or in bulk — strips only external permissions, leaves internal collaborators alone. A second scan covers **shared drives**, which belong to no user and so are invisible to the per-user one: who outside the organisation is a member of each drive, and which files inside are shared further (report only). Domain aliases count as inside the organisation.
 - 🏢 **Multi-Tenant Support** — Configure multiple Google Workspace environments (Production, Sandbox, etc.) and switch between them instantly from the sidebar. Per-request tenant isolation — nothing carries over between tenants.
 
 ### AI-powered (Gemini)
@@ -53,7 +53,7 @@ This project takes `gws` and wraps it in a clean web UI with AI superpowers. Ins
 
 - 🔐 **Password gate + signed sessions** — App refuses to serve any route without `APP_PASSWORD` set. HMAC-signed session cookies, 12h TTL, rate-limited login, and signing out revokes the token server-side rather than only clearing the cookie.
 - 🔑 **Single sign-on (OIDC)** — Sign in with Google, Microsoft Entra ID, Okta, or any OpenID Connect provider instead of (or alongside) the shared password. A pop-up wizard registers the app, checks the issuer, runs a real test sign-in, and only then enables it. Allowlist by domain or email; sessions and audit entries record who signed in.
-- 🧭 **First-launch onboarding** — A fresh install takes you straight to the guided setup on first login: CLI install, service account, first tenant, single sign-on. Skip it or re-run it any time from **Get Started** in the sidebar.
+- 🧭 **First-launch onboarding** — A fresh install takes you straight to the guided setup on first login: CLI install, service account, first tenant, single sign-on. Skip it or come back to it any time from **Setup** in the sidebar.
 - 💼 **Portable configuration** — Export everything — single sign-on settings, tenants, and the service-account key files themselves — to one JSON bundle from **App Settings**, and restore it on another server in one click. Keys are written back to disk automatically (relocated if the original path doesn't exist there), with a preview first and a typed confirmation only when overwriting an already-configured server.
 - 🔔 **Update notice (opt-in)** — Off by default. Tick one box in **App Settings** and Open Admin asks GitHub about twice a day which release is the newest, then shows a one-line note in the menu when yours is older. It downloads and installs nothing, and the request says nothing about your organisation. Until you tick the box it contacts nobody.
 - 🛡️ **CSRF protection** — Same-origin Origin/Referer check on every mutating API route, validated against the canonical request host.
@@ -78,9 +78,6 @@ This project takes `gws` and wraps it in a clean web UI with AI superpowers. Ins
 <summary>📸 More screenshots</summary>
 
 Every page, in sidebar order. They show a sample tenant (`example.com`), not real data.
-
-### Get Started
-![Get Started](docs/screenshots/get-started.png)
 
 ### Email Delegation
 ![Email Delegation](docs/screenshots/email-delegation.png)
@@ -130,8 +127,8 @@ Every page, in sidebar order. They show a sample tenant (`example.com`), not rea
 ### Security Check
 ![Security Check](docs/screenshots/security-check.png)
 
-### External Sharing Audit
-![External Sharing Audit](docs/screenshots/sharing-audit.png)
+### Sharing Audit
+![Sharing Audit](docs/screenshots/sharing-audit.png)
 
 ### User Audit
 ![User Audit](docs/screenshots/audit.png)
@@ -355,7 +352,7 @@ The app runs `gws` commands and `googleapis` SDK calls on the server side. For r
    - `https://www.googleapis.com/auth/drive.metadata.readonly` (Sharing Audit)
    - `https://www.googleapis.com/auth/drive` (Sharing Audit — revoke external sharing)
 
-   Not sure you got them all? Once the tenant is added, **Tenants → Test scopes** asks Google about each one and tells you which are missing. The **Setup** page and the **Get Started** wizard show this same list, ready to paste.
+   Not sure you got them all? Once the tenant is added, **Tenants → Test scopes** asks Google about each one and tells you which are missing. The **Setup** page shows this same list, ready to paste.
 
    **Upgrading from 0.2?** `apps.licensing` is the one new scope, and only the Licences page needs it. Everything else keeps working without it, and the Licences page tells you the exact step if it is missing.
 4. Set an admin email for impersonation (Domain Change and Admin SDK calls need this):
@@ -446,7 +443,7 @@ The configuration — including the client secret — lives in `sso.json` (gitig
 - Import **replaces** the target server's single sign-on settings and tenant list (it's a restore, not a merge) and previews what's inside first. On a fresh server it's a single click; overwriting an already-configured server asks you to type `REPLACE`.
 - A restored single sign-on configuration keeps the password form on until it passes a test sign-in on the new server, so a bundle can never lock you out. A bundle exported without secrets can't restore single sign-on at all (the settings are skipped with a warning) unless the server already holds the same client's secret.
 - The **Include secrets** checkbox picks which download you get. Ticked (the default), **Download config bundle** asks you to type `EXPORT SECRETS` first — the file it then hands over carries every service-account private key and the single sign-on client secret, so the server refuses to produce it on a bare link a stray click or an embedded image could follow. Unticked, **Download sanitised bundle** is a plain download with the secrets and key files stripped, fine for sharing a config layout.
-- The onboarding wizard's final step offers the same export, so a fresh setup ends with a backup in hand.
+- The last step of **Setup** offers the same export, so a fresh setup ends with a backup in hand.
 
 ## 🏢 Multiple tenants (Production, Sandbox, etc.)
 

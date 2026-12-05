@@ -217,7 +217,7 @@ curl -sI https://admin.example.com/login | grep -i -E "^(HTTP|location)"
 ```
 
 Then in a browser: `https://admin.example.com` → Cloudflare sign-in → the app's
-sign-in → dashboard. Create a tenant, run **Setup → Check DWD scopes**, and
+sign-in → dashboard. Create a tenant, run **Setup → Run connection check**, and
 look at the audit log page: entries should show, and on the server
 `audit.log` should be growing in the data folder (Docker: `docker compose exec app ls -la /data`).
 
