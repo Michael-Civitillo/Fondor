@@ -68,6 +68,14 @@ function manifest(): ManifestEntry[] {
   manifestEntries ??= parseManifest(__PAYLOAD_MANIFEST__);
   return manifestEntries;
 }
+/**
+ * Let go of the parsed manifest: two thousand entries that are only wanted
+ * for the check before the server starts, and would otherwise be kept for as
+ * long as the application runs. It is parsed again if a check is ever needed.
+ */
+function forgetManifest(): void {
+  manifestEntries = null;
+}
 
 /**
  * Load the embedded archive, check it is the one this launcher was built
@@ -408,6 +416,7 @@ async function startUnderLock(
 
   const url = browsableUrl(host, port);
   info(`Starting the server on ${url} ...`);
+  forgetManifest();
   try {
     startEmbeddedServer(appDir);
   } catch (first) {

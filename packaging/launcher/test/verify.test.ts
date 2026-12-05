@@ -73,6 +73,36 @@ describe("checkAppDir", () => {
     assert.match(checkAppDir(appDir, MANIFEST, "full") ?? "", /server\.js was changed/);
   });
 
+  it("in full mode, checks all of a file too large to read in one go", () => {
+    // Files are read a megabyte at a time, so this one takes four reads.
+    const large = crypto.randomBytes(3 * 1024 * 1024 + 5);
+    const manifest: ManifestEntry[] = [
+      ...MANIFEST,
+      ["large.bin", large.length, crypto.createHash("sha256").update(large).digest("hex")],
+    ];
+    const appDir = unpacked();
+    fs.writeFileSync(at(appDir, "large.bin"), large);
+    assert.equal(checkAppDir(appDir, manifest, "full"), null);
+
+    // One byte different, in the last part read.
+    const altered = Buffer.from(large);
+    altered[altered.length - 2] ^= 0xff;
+    fs.writeFileSync(at(appDir, "large.bin"), altered);
+    assert.match(checkAppDir(appDir, manifest, "full") ?? "", /large\.bin was changed/);
+
+    fs.writeFileSync(at(appDir, "large.bin"), Buffer.concat([large, Buffer.from("x")]));
+    assert.match(checkAppDir(appDir, manifest, "full") ?? "", /large\.bin has the wrong size/);
+
+    fs.writeFileSync(at(appDir, "large.bin"), large.subarray(0, large.length - 1));
+    assert.match(checkAppDir(appDir, manifest, "full") ?? "", /large\.bin has the wrong size/);
+  });
+
+  it("in full mode, notices a file that has grown far past its size", () => {
+    const appDir = unpacked();
+    fs.writeFileSync(at(appDir, "server.js"), Buffer.alloc(4 * 1024 * 1024, "a"));
+    assert.match(checkAppDir(appDir, MANIFEST, "full") ?? "", /server\.js has the wrong size/);
+  });
+
   it("in full mode, notices a file planted beside the real ones", () => {
     const appDir = unpacked();
     fs.mkdirSync(at(appDir, "node_modules/evil"), { recursive: true });

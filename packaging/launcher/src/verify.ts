@@ -128,20 +128,52 @@ export function checkAppDir(
     return `${relative} was added`;
   }
   const present = new Set(files);
+  // Every file is read through this one buffer. Reading each into a buffer of
+  // its own made two thousand of them, the whole application's worth, on
+  // every start that makes this check, and the memory they were freed into
+  // stayed with the process for as long as it ran.
+  const buffer = Buffer.allocUnsafeSlow(READ_BUFFER_BYTES);
   for (const [relative, size, hash] of manifest) {
     if (!present.has(relative)) return `${relative} is missing`;
-    let bytes: Buffer;
+    let actual: { size: number; hash: string };
     try {
-      bytes = fs.readFileSync(fullPath(appDir, relative));
+      actual = sizeAndHash(fullPath(appDir, relative), size, buffer);
     } catch {
       return `${relative} could not be read`;
     }
-    if (bytes.length !== size) return `${relative} has the wrong size`;
-    if (crypto.createHash("sha256").update(bytes).digest("hex") !== hash) {
-      return `${relative} was changed`;
-    }
+    if (actual.size !== size) return `${relative} has the wrong size`;
+    if (actual.hash !== hash) return `${relative} was changed`;
   }
   return null;
+}
+
+const READ_BUFFER_BYTES = 1024 * 1024;
+
+/**
+ * How long `file` is and the SHA-256 of what is in it, read a buffer-full at
+ * a time. Stops once the file has turned out longer than `expectedSize`: it
+ * is wrong already, and it could be any length. The hash is then of the part
+ * that was read, and the size is more than expected.
+ */
+function sizeAndHash(
+  file: string,
+  expectedSize: number,
+  buffer: Buffer
+): { size: number; hash: string } {
+  const fd = fs.openSync(file, "r");
+  try {
+    const hasher = crypto.createHash("sha256");
+    let size = 0;
+    while (size <= expectedSize) {
+      const read = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (read === 0) break;
+      size += read;
+      hasher.update(buffer.subarray(0, read));
+    }
+    return { size, hash: hasher.digest("hex") };
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**

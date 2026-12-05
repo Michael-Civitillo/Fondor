@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { unzipSync } from "fflate";
+import { inflateSync, Unzip, UnzipPassThrough, type UnzipDecoderConstructor } from "fflate";
 import { errorCode, fsyncDirSync, retrySync, sleepSync, TRANSIENT_CODES } from "./fsutil.ts";
 import { isProcessAlive } from "./instance.ts";
 
@@ -135,6 +135,76 @@ function moveIntoPlace(tmpDir: string, appDir: string, renameRetryMs: number): b
   }
 }
 
+/** Where the shared buffer starts; it grows to fit the largest file. */
+const SHARED_BUFFER_BYTES = 1024 * 1024;
+
+/**
+ * Decompression for the unpack below, with every file written into the same
+ * buffer.
+ *
+ * The obvious ways to unpack both cost memory that outlives the unpack.
+ * Unzipping the archive in one call hands back every file at once, the whole
+ * application at about 25 MB. Decompressing file by file into buffers of
+ * their own makes still more of them, two thousand in half a second, and the
+ * memory they are freed into is not handed back to the system: measured, a
+ * first run then sat about 50 MB higher than any later start for as long as
+ * it ran. One buffer that every file passes through leaves nothing behind.
+ *
+ * The buffer is only good until the next file is decompressed, so whoever
+ * receives it has to be done with it by then. `fail` is told about a file
+ * that does not come out at the size the archive gives for it.
+ */
+function sharedBufferInflate(fail: (e: unknown) => void): UnzipDecoderConstructor {
+  let shared = new Uint8Array(SHARED_BUFFER_BYTES);
+  return class SharedBufferInflate {
+    static compression = 8;
+    ondata!: (err: Error | null, data: Uint8Array, final: boolean) => void;
+    private parts: Uint8Array[] = [];
+    private readonly name: string;
+    private readonly originalSize: number | undefined;
+
+    constructor(name: string, _size?: number, originalSize?: number) {
+      this.name = name;
+      this.originalSize = originalSize;
+    }
+
+    push(chunk: Uint8Array, final: boolean): void {
+      try {
+        if (!final) {
+          if (chunk.length > 0) this.parts.push(chunk);
+          return;
+        }
+        // The archive is given to the reader in one piece, so a file's
+        // compressed bytes arrive in one piece too. Anything else is put
+        // back together first.
+        let compressed = chunk;
+        if (this.parts.length > 0) {
+          if (chunk.length > 0) this.parts.push(chunk);
+          compressed = Buffer.concat(this.parts);
+          this.parts = [];
+        }
+        const size = this.originalSize;
+        if (size === undefined) {
+          // An archive that does not say how large the file is. Ours always
+          // does; this keeps any other readable, at the old cost.
+          this.ondata(null, inflateSync(compressed), true);
+          return;
+        }
+        // One byte more than the file needs, so that a file longer than the
+        // archive claims shows up as too long rather than being cut to fit.
+        if (shared.length <= size) shared = new Uint8Array(Math.max(size + 1, shared.length * 2));
+        const out = inflateSync(compressed, { out: shared });
+        if (out.length !== size) {
+          throw new Error(`archive entry "${this.name}" is not the size the archive gives for it`);
+        }
+        this.ondata(null, out, true);
+      } catch (e) {
+        fail(e);
+      }
+    }
+  };
+}
+
 export function ensureExtracted(
   payload: Uint8Array,
   appDir: string,
@@ -153,29 +223,69 @@ export function ensureExtracted(
   let fileCount = 0;
   let placed = false;
   try {
-    const files = unzipSync(payload);
     const root = path.resolve(tmpDir);
-    for (const [name, bytes] of Object.entries(files)) {
-      if (name.endsWith("/")) continue;
-      // Zip-slip guard. Entry names are data as far as this code is concerned,
-      // so refuse anything that would land outside the extraction directory:
-      // absolute paths, drive letters, NUL bytes, or `..` segments that climb
-      // back out after resolution.
-      if (name.includes("\0") || path.isAbsolute(name)) {
-        throw new Error(`refusing to extract unsafe archive entry "${name}"`);
+    let failure: unknown = null;
+    const fail = (e: unknown) => {
+      failure ??= e;
+    };
+    const unzipper = new Unzip((entry) => {
+      if (failure) return;
+      const name = entry.name;
+      if (name.endsWith("/")) return;
+      try {
+        // Zip-slip guard. Entry names are data as far as this code is
+        // concerned, so refuse anything that would land outside the
+        // extraction directory: absolute paths, drive letters, NUL bytes, or
+        // `..` segments that climb back out after resolution.
+        if (name.includes("\0") || path.isAbsolute(name)) {
+          throw new Error(`refusing to extract unsafe archive entry "${name}"`);
+        }
+        const destination = path.resolve(root, name);
+        if (destination === root || !destination.startsWith(root + path.sep)) {
+          throw new Error(
+            `refusing to extract archive entry "${name}" outside the target directory`
+          );
+        }
+        // An entry normally arrives whole, as one piece that may be the
+        // shared buffer (see SharedBufferInflate): it is written out here,
+        // before the next entry is read into the same place.
+        const pieces: Uint8Array[] = [];
+        entry.ondata = (err, piece, final) => {
+          if (failure) return;
+          try {
+            if (err) throw err;
+            if (!final) {
+              // Kept past this call, so it needs bytes of its own.
+              if (piece.length > 0) pieces.push(piece.slice());
+              return;
+            }
+            if (pieces.length > 0 && piece.length > 0) pieces.push(piece);
+            const bytes = pieces.length > 0 ? Buffer.concat(pieces) : piece;
+            retrySync(() => fs.mkdirSync(path.dirname(destination), { recursive: true }), {
+              totalMs: 2000,
+            });
+            retrySync(() => fs.writeFileSync(destination, bytes), { totalMs: 2000 });
+            fileCount++;
+          } catch (e) {
+            fail(e);
+          }
+        };
+        entry.start();
+      } catch (e) {
+        fail(e);
       }
-      const destination = path.resolve(root, name);
-      if (destination === root || !destination.startsWith(root + path.sep)) {
-        throw new Error(
-          `refusing to extract archive entry "${name}" outside the target directory`
-        );
-      }
-      retrySync(() => fs.mkdirSync(path.dirname(destination), { recursive: true }), {
-        totalMs: 2000,
-      });
-      retrySync(() => fs.writeFileSync(destination, bytes), { totalMs: 2000 });
-      fileCount++;
+    });
+    unzipper.register(UnzipPassThrough);
+    unzipper.register(sharedBufferInflate(fail));
+    try {
+      unzipper.push(payload, true);
+    } catch (e) {
+      fail(e);
     }
+    if (failure) throw failure;
+    // Reading entry by entry does not notice an archive that simply ends
+    // early, or is not an archive: it finds nothing more and stops.
+    if (fileCount === 0) throw new Error("the application archive holds no files");
     // The marker alone is flushed to disk before the rename. Flushing every
     // file as well costs about a second on Linux (2,300 files) and more on
     // Windows; a copy damaged by a power cut right after unpacking is instead

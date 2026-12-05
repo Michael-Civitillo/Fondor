@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -122,6 +123,61 @@ describe("ensureExtracted", () => {
     const strays = fs.readdirSync(tmpRoot).filter((n) => n.startsWith("corrupt.tmp-"));
     assert.deepEqual(strays, []);
   });
+
+  it("refuses an archive with nothing in it", () => {
+    const appDir = freshDir("empty");
+    assert.throws(() => ensureExtracted(zipSync({}), appDir), /holds no files/);
+    assert.equal(fs.existsSync(appDir), false);
+  });
+
+  it("gives every file its own contents, whatever sizes come before it", () => {
+    // Every file is decompressed into one buffer, which grows for a file
+    // larger than it. None may come out holding part of another, or cut short.
+    const appDir = freshDir("sizes");
+    const files: Record<string, Uint8Array> = {
+      "a-small.txt": encoder.encode("first\n"),
+      // Random, so it does not compress, and larger than the buffer starts.
+      "b-large.bin": crypto.randomBytes(3 * 1024 * 1024 + 17),
+      "c-small.txt": encoder.encode("after the large one\n"),
+      // Compresses to almost nothing, and is exactly the buffer's first size.
+      "d-repetitive.txt": new Uint8Array(1024 * 1024).fill(0x61),
+      "e-empty.txt": new Uint8Array(0),
+      "f-stored.bin": crypto.randomBytes(70_000),
+      "nested/g-last.txt": encoder.encode("last\n"),
+    };
+    const zip = zipSync(
+      Object.fromEntries(
+        Object.entries(files).map(([name, bytes]) => [
+          name,
+          // One entry kept as it is, not compressed, as an archive may hold.
+          name === "f-stored.bin" ? [bytes, { level: 0 as const }] : bytes,
+        ])
+      )
+    );
+    const result = ensureExtracted(zip, appDir);
+    assert.equal(result.fileCount, Object.keys(files).length);
+    for (const [name, bytes] of Object.entries(files)) {
+      const written = fs.readFileSync(path.join(appDir, ...name.split("/")));
+      assert.equal(written.length, bytes.length, `${name} has the wrong length`);
+      assert.ok(written.equals(Buffer.from(bytes)), `${name} has the wrong contents`);
+    }
+  });
+
+  for (const [what, claimed] of [
+    ["longer", 5000],
+    ["shorter", 100],
+  ] as const) {
+    it(`refuses a file the archive says is ${what} than it is`, () => {
+      const appDir = freshDir(`size-${what}`);
+      const zip = zipSync({ "server.js": encoder.encode("abcdefgh".repeat(250)) });
+      // The first entry's header starts the archive; the size the file should
+      // come out at is the four bytes at offset 22.
+      assert.equal(new DataView(zip.buffer, zip.byteOffset).getUint32(22, true), 2000);
+      new DataView(zip.buffer, zip.byteOffset).setUint32(22, claimed, true);
+      assert.throws(() => ensureExtracted(zip, appDir), /not the size the archive gives/);
+      assert.equal(fs.existsSync(appDir), false);
+    });
+  }
 });
 
 /** An unpacked version as the launcher leaves it: some files and the marker. */
