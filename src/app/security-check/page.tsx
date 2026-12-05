@@ -1357,6 +1357,11 @@ export default function SecurityCheck() {
                     Accounts that are still active but that nobody has signed in
                     to.
                   </p>
+                  <p>
+                    A shared or service mailbox that is only reached through
+                    delegation or a mail client can look idle while still in
+                    use, so check before suspending.
+                  </p>
                   <MoreInfo label="About this check">
                     <p>
                       An unused account keeps its password and its licence, and
@@ -1366,12 +1371,7 @@ export default function SecurityCheck() {
                       </Link>{" "}
                       closes the account down properly.
                     </p>
-                    <p>
-                      This goes by the last sign-in Google recorded. A shared or
-                      service mailbox that is only reached through delegation or
-                      a mail client can look idle while still in use, so check
-                      before suspending.
-                    </p>
+                    <p>This goes by the last sign-in Google recorded.</p>
                   </MoreInfo>
                 </CardDescription>
               </CardHeader>
@@ -1541,6 +1541,10 @@ export default function SecurityCheck() {
                 </CardTitle>
                 <CardDescription className="space-y-2">
                   <p>Apps that people have let into their Google account.</p>
+                  <p>
+                    Names are whatever the app calls itself and are not
+                    verified: the client ID is what identifies it.
+                  </p>
                   <MoreInfo label="About this check">
                     <p>
                       <span className="font-medium text-foreground">Broad access</span>{" "}
@@ -1550,8 +1554,6 @@ export default function SecurityCheck() {
                       Security → Access and data control → API controls.
                     </p>
                     <p>
-                      Names are whatever the app calls itself and are not
-                      verified; the client ID is what identifies it.
                       Google&apos;s own apps (Chrome, and Android and iOS account
                       access) are listed too and normally hold broad access.
                     </p>
