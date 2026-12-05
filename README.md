@@ -393,7 +393,7 @@ Open Admin is designed to be safe to run against a real tenant, but a few env va
 | `APP_SSO_TRUST_UNVERIFIED_EMAIL` | optional | Set to `true` to accept a sign-in whose ID token has no `email_verified: true` claim. Refused by default, except for Entra ID where the UPN is administrator-controlled. Only set this when the provider's directory is the source of truth for addresses. |
 | `OPEN_ADMIN_DNS_SERVERS` | optional | DNS servers the Security Check asks for SPF, DKIM and DMARC records, comma-separated (e.g. `8.8.8.8,1.1.1.1`). Defaults to the machine's own. Set it where internal DNS answers differently from the public internet. |
 | `OPEN_ADMIN_UPDATE_URL` | optional | Where the opt-in update check asks for the newest release, in place of GitHub (an internal mirror). Must answer `{"tag_name": "v1.2.3", "html_url": "..."}`. Has no effect while the check is off. |
-| `NODE_OPTIONS` | optional | Memory caps for the Node process. The Docker image ships `--max-old-space-size=768 --max-semi-space-size=8`; pass the same when you run from source on a small host. Without a cap Node sizes its heap from the machine's total memory and holds on to it long after a request finishes. |
+| `NODE_OPTIONS` | optional | Memory caps for the Node process. The Docker image ships `--max-old-space-size=768 --max-semi-space-size=4`; pass the same when you run from source on a small host. Without a cap Node sizes its heap from the machine's total memory and holds on to it long after a request finishes. The single-file build has its memory settings built in and needs nothing here. |
 
 State configured in the UI lives next to `tenants.json`: `sso.json` (single sign-on, mode 0600), `app-config.json` (onboarding state, and whether the update check is on) and `session-secret` (the generated cookie-signing key, mode 0600) — all gitignored, all written atomically with 0600 permissions, and everything but `session-secret` is covered by the configuration export below.
 
@@ -410,8 +410,17 @@ cp -r .next/static .next/standalone/.next/
 node .next/standalone/server.js              # one process, ~97 MB idle
 ```
 
-Add `NODE_OPTIONS="--max-old-space-size=768 --max-semi-space-size=8"` to keep
-V8 from sizing its heap to the whole machine.
+To keep V8 from sizing its heap to the whole machine, start it the way the
+Docker image does:
+
+```bash
+NODE_OPTIONS="--max-old-space-size=768 --max-semi-space-size=4" \
+  node --heap-growing-percent=20 .next/standalone/server.js
+```
+
+`--heap-growing-percent` has to go on the command line: Node refuses it in
+`NODE_OPTIONS`. It makes Node collect garbage sooner, which costs a little CPU
+and keeps a busy session about 30 MB smaller.
 
 > **Behind a reverse proxy?** Set `APP_ALLOWED_ORIGINS` to the URL people type
 > (`https://admin.example.com`). The CSRF check compares the browser's `Origin`
