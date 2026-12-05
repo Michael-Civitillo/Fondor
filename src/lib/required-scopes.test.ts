@@ -64,7 +64,7 @@ describe("REQUIRED_SCOPES", () => {
   });
 
   it("no page keeps a list of its own", () => {
-    for (const page of ["app/setup/page.tsx", "app/onboarding/page.tsx"]) {
+    for (const page of ["app/setup/page.tsx"]) {
       const text = fs.readFileSync(path.join(SRC, page), "utf-8");
       assert.ok(text.includes("@/lib/required-scopes"), page);
       assert.doesNotMatch(text, /googleapis\.com\/auth\//, page);

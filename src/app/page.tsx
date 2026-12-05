@@ -12,12 +12,10 @@ import {
   ArrowRightLeft,
   Globe,
   Shield,
-  Loader2,
   UserMinus,
   Share2,
   Sparkles,
   ArrowRight,
-  ArrowUpRight,
   ChevronRight,
   FolderTree,
   Download,
@@ -59,31 +57,31 @@ const taskGroups: TaskGroup[] = [
     tasks: [
       {
         title: "Email Delegation",
-        description: "Grant mailbox access to another user without sharing passwords.",
+        description: "Share a mailbox, no passwords",
         href: "/email-delegation",
         icon: Mail,
       },
       {
         title: "Delegate Lookup",
-        description: "See every mailbox a person can access as a delegate, and for how long.",
+        description: "Mailboxes a person can open",
         href: "/delegation-lookup",
         icon: UserSearch,
       },
       {
         title: "Calendar Delegation",
-        description: "Share calendar access with configurable permission levels.",
+        description: "Share a calendar",
         href: "/calendar-delegation",
         icon: CalendarDays,
       },
       {
         title: "Groups",
-        description: "Browse groups, manage members, and see every group a user belongs to.",
+        description: "Members and memberships",
         href: "/groups",
         icon: Users,
       },
       {
         title: "Email Signatures",
-        description: "One signature template for everyone, filled in from each person's directory profile.",
+        description: "One template for everyone",
         href: "/signatures",
         icon: Signature,
       },
@@ -94,19 +92,19 @@ const taskGroups: TaskGroup[] = [
     tasks: [
       {
         title: "Email Transfer",
-        description: "Forward incoming mail from one mailbox to another.",
+        description: "Forward mail to someone else",
         href: "/email-transfer",
         icon: ArrowRightLeft,
       },
       {
         title: "Calendar Transfer",
-        description: "Hand calendar ownership from one user to another.",
+        description: "Hand over a calendar",
         href: "/calendar-transfer",
         icon: ArrowRightLeft,
       },
       {
         title: "Drive Transfer",
-        description: "Move ownership of chosen Drive folders and everything inside them.",
+        description: "Hand over Drive folders",
         href: "/drive-transfer",
         icon: FolderTree,
       },
@@ -117,78 +115,78 @@ const taskGroups: TaskGroup[] = [
     tasks: [
       {
         title: "New User",
-        description: "Create an account with a temporary password and groups, or reset a password.",
+        description: "Create accounts, reset passwords",
         href: "/new-user",
         icon: UserPlus,
       },
       {
         title: "Licences",
-        description: "Who holds each licence, which sit on suspended or idle accounts, assign and remove.",
+        description: "Who holds what, and what is idle",
         href: "/licenses",
         icon: Ticket,
       },
       {
         title: "Domain Change",
-        description: "Switch a user's primary email to another domain in your tenant.",
+        description: "Move a user to another domain",
         href: "/domain-change",
         icon: Globe,
       },
       {
         title: "Offboarding",
-        description: "Vacation responder, forwarding, transfers and suspension in one run.",
+        description: "All the steps for a leaver",
         href: "/offboarding",
         icon: UserMinus,
       },
       {
         title: "Bulk Operations",
-        description: "Run one operation across many users from a CSV, with per-row validation.",
+        description: "One operation, many users",
         href: "/bulk",
         icon: Layers,
       },
     ],
   },
   {
-    label: "Backup & audits",
+    label: "Backup and audits",
     tasks: [
       {
         title: "Mailbox Export",
-        description: "Back up an entire Gmail mailbox to a portable file.",
+        description: "Back up a whole mailbox",
         href: "/mailbox-export",
         icon: Download,
       },
       {
         title: "Mailbox Import",
-        description: "Restore a mailbox export into another user, labels and dates intact.",
+        description: "Restore a mailbox backup",
         href: "/mailbox-import",
         icon: Upload,
       },
       {
         title: "Security Check",
-        description: "One scan for missing 2-Step Verification, idle accounts, outside forwarding, risky apps and delegation.",
+        description: "Six common risks, one scan",
         href: "/security-check",
         icon: ShieldCheck,
       },
       {
         title: "Sharing Audit",
-        description: "Find Drive files shared outside your tenant and revoke in one click.",
+        description: "Drive files shared outside",
         href: "/sharing-audit",
         icon: Share2,
       },
       {
         title: "User Audit",
-        description: "A full AI access report for any user: mail, calendar, forwarding.",
+        description: "One user's access, summarised",
         href: "/audit",
         icon: Shield,
       },
       {
         title: "Activity Reports",
-        description: "Login and admin activity across the tenant, with an AI security digest.",
+        description: "Sign-ins and admin activity",
         href: "/activity-reports",
         icon: Activity,
       },
       {
         title: "Audit Log",
-        description: "Every change made through Open Admin, newest first, secrets redacted.",
+        description: "Every change made here",
         href: "/audit-log",
         icon: ScrollText,
       },
@@ -196,59 +194,24 @@ const taskGroups: TaskGroup[] = [
   },
 ];
 
-function CliStatusPill({
-  status,
-  loading,
-  cliOptional,
-}: {
-  status: GwsStatus | null;
-  loading: boolean;
-  cliOptional: boolean;
-}) {
-  if (loading) {
-    return (
-      <span className="inline-flex h-8 items-center gap-2 rounded-full border border-border bg-card px-3 text-xs text-muted-foreground">
-        <Loader2 className="size-3.5 animate-spin" />
-        Checking CLI…
-      </span>
-    );
-  }
-
-  const installed = !!status?.installed;
-  const authenticated = !!status?.authenticated;
-  const ok = installed && authenticated;
-  const tone: "ok" | "muted" | "bad" = ok
-    ? "ok"
-    : cliOptional
-      ? "muted"
-      : "bad";
-  const label = installed
-    ? `gws ${status?.version ?? ""}`.trim() +
-      (authenticated ? " · authenticated" : " · not authenticated")
-    : cliOptional
-      ? "CLI optional in this build"
-      : "gws not installed";
+/** Where the gws CLI stands, in a build that uses it. Links to Setup. */
+function CliStatusPill({ status }: { status: GwsStatus }) {
+  const ok = status.installed && status.authenticated;
+  const label = status.installed
+    ? `gws ${status.version ?? ""}`.trim() +
+      (status.authenticated ? " · signed in" : " · not signed in")
+    : "gws not installed";
 
   return (
     <Link
       href="/setup"
-      title="Open Setup"
-      className="group inline-flex h-8 items-center gap-2 rounded-full border border-border bg-card pr-2.5 pl-3 text-xs font-medium text-foreground/80 shadow-xs transition-colors hover:border-foreground/20 hover:text-foreground"
+      className="group inline-flex h-8 items-center gap-2 rounded-full border border-border bg-card pr-2.5 pl-3 text-xs font-medium text-foreground/80 shadow-xs outline-none transition-colors hover:border-foreground/20 hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/40"
     >
-      <span className="relative flex size-2">
-        {tone === "ok" && (
-          <span className="absolute inline-flex size-full animate-ping rounded-full bg-success/60 motion-reduce:hidden" />
-        )}
-        <span
-          className={cn(
-            "relative inline-flex size-2 rounded-full",
-            tone === "ok" && "bg-success",
-            tone === "muted" && "bg-muted-foreground/50",
-            tone === "bad" && "bg-danger"
-          )}
-        />
-      </span>
-      <span className="font-mono text-[11.5px]">{label}</span>
+      <span
+        aria-hidden
+        className={cn("size-2 rounded-full", ok ? "bg-success" : "bg-danger")}
+      />
+      <span className="font-mono text-[11px]">{label}</span>
       <ChevronRight className="size-3.5 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
     </Link>
   );
@@ -281,33 +244,28 @@ export default function Dashboard() {
     <>
       <PageHeader
         title="Dashboard"
-        description="Manage your Google Workspace from a single place."
+        // In the desktop build the CLI is optional, so its state is not news.
         actions={
-          <CliStatusPill
-            status={status}
-            loading={loading}
-            cliOptional={cliOptional}
-          />
+          status && !cliOptional ? <CliStatusPill status={status} /> : undefined
         }
       />
 
-      {/* First-run onboarding banner */}
+      {/* First-run banner */}
       {showFirstRunBanner && (
         <Link
-          href="/onboarding"
-          className="rgb-ring rgb-ring-hover group mb-8 flex items-center gap-4 rounded-xl border border-primary/25 bg-primary/5 p-4 outline-none transition-colors hover:bg-primary/8 focus-visible:ring-3 focus-visible:ring-ring/40"
+          href="/setup"
+          className="group mb-6 flex items-center gap-4 rounded-xl border border-primary/25 bg-primary/5 p-4 outline-none transition-colors hover:bg-primary/8 focus-visible:ring-3 focus-visible:ring-ring/40"
         >
-          <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
-            <Sparkles className="size-5" />
+          <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+            <Sparkles className="size-4" />
           </span>
           <span className="min-w-0 flex-1">
             <span className="block text-sm font-semibold tracking-tight">
-              Let&apos;s get you set up
+              No tenants yet
             </span>
             <span className="mt-0.5 block text-[13px] leading-relaxed text-muted-foreground">
-              No tenants configured yet. Walk through the guided setup: install
-              the CLI, add a service account and connect your first Google
-              Workspace tenant.
+              The setup guide takes about ten minutes: a service account, then
+              your first Google Workspace tenant.
             </span>
           </span>
           <span className="inline-flex shrink-0 items-center gap-1 text-sm font-medium text-primary">
@@ -318,38 +276,38 @@ export default function Dashboard() {
       )}
 
       {/* AI Command */}
-      <section className="mb-10">
+      <section className="mb-8">
         <AICommandPanel />
       </section>
 
-      {/* Admin tasks */}
-      <div className="space-y-8">
+      {/* Every page, as a map: the same groups as the sidebar. */}
+      <div className="space-y-6">
         {taskGroups.map((group) => (
           <section key={group.label} aria-label={group.label}>
-            <h2 className="mb-3 text-[11px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+            <h2 className="mb-2 text-[11px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
               {group.label}
             </h2>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {group.tasks.map((task) => (
                 <Link
                   key={task.href}
                   href={task.href}
-                  className="rgb-ring rgb-ring-hover group relative flex flex-col gap-3 rounded-xl border border-border bg-card p-4 outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/40"
+                  className="group flex items-center gap-3 rounded-lg border border-border bg-card p-2.5 outline-none transition-colors hover:border-foreground/20 hover:bg-muted/40 focus-visible:ring-3 focus-visible:ring-ring/40"
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="flex size-9 items-center justify-center rounded-lg bg-muted text-foreground/70 transition-colors group-hover:bg-primary/10 group-hover:text-primary">
-                      <task.icon className="size-[18px]" />
-                    </span>
-                    <ArrowUpRight className="size-4 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
-                  </div>
-                  <div>
-                    <p className="text-sm font-semibold tracking-tight">
+                  <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted text-foreground/70 transition-colors group-hover:bg-primary/10 group-hover:text-primary">
+                    <task.icon className="size-4" />
+                  </span>
+                  <span className="min-w-0">
+                    <span className="block truncate text-[13px] font-semibold tracking-tight">
                       {task.title}
-                    </p>
-                    <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">
+                    </span>
+                    <span
+                      className="block truncate text-xs text-muted-foreground"
+                      title={task.description}
+                    >
                       {task.description}
-                    </p>
-                  </div>
+                    </span>
+                  </span>
                 </Link>
               ))}
             </div>

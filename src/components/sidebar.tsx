@@ -15,7 +15,6 @@ import {
   Building2,
   UserMinus,
   Share2,
-  Sparkles,
   FolderTree,
   Download,
   Upload,
@@ -54,7 +53,6 @@ const navigation: NavGroup[] = [
     label: null,
     items: [
       { name: "Dashboard", href: "/", icon: LayoutDashboard },
-      { name: "Get Started", href: "/onboarding", icon: Sparkles },
     ],
   },
   {

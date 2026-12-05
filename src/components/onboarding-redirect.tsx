@@ -6,7 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 /**
  * First-launch experience: when a signed-in user lands on the dashboard of a
  * fresh install (wizard never completed, no tenants, no SSO), take them
- * straight to the onboarding wizard.
+ * straight to the setup guide.
  *
  * Deliberately unpushy: only fires on the dashboard route, only once per
  * browser tab (so "Back" out of the wizard sticks), and never again once the
@@ -43,7 +43,7 @@ export function OnboardingRedirect() {
           try {
             sessionStorage.setItem(SESSION_FLAG, "1");
           } catch {}
-          router.replace("/onboarding");
+          router.replace("/setup");
         }
       })
       .catch(() => {});

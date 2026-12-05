@@ -52,14 +52,6 @@
   --color-danger: var(--danger);
   --color-danger-fg: var(--danger-fg);
 
-  /* The RGB spectrum, exposed so one-off accents can pick a single stop. */
-  --color-rgb-1: var(--rgb-1);
-  --color-rgb-2: var(--rgb-2);
-  --color-rgb-3: var(--rgb-3);
-  --color-rgb-4: var(--rgb-4);
-  --color-rgb-5: var(--rgb-5);
-  --color-rgb-6: var(--rgb-6);
-
   --radius-sm: calc(var(--radius) * 0.6);
   --radius-md: calc(var(--radius) * 0.8);
   --radius-lg: var(--radius);
@@ -221,24 +213,6 @@
   }
 }
 
-@keyframes rgb-flow-x {
-  from {
-    background-position: 0% 0;
-  }
-  to {
-    background-position: 200% 0;
-  }
-}
-
-@keyframes rgb-flow-y {
-  from {
-    background-position: 0 0%;
-  }
-  to {
-    background-position: 0 200%;
-  }
-}
-
 @layer components {
   /* A hairline spectrum ring hugging the element's own border radius. */
   .rgb-ring {
@@ -273,14 +247,6 @@
     pointer-events: none;
     transition: opacity 320ms ease;
     animation: rgb-rotate var(--rgb-speed, 6s) linear infinite;
-  }
-  /* Only light up on hover / keyboard focus. */
-  .rgb-ring-hover::before {
-    opacity: 0;
-  }
-  .rgb-ring-hover:hover::before,
-  .rgb-ring-hover:focus-visible::before {
-    opacity: var(--rgb-ring-opacity, 1);
   }
   /* Only light up while something inside has focus (inputs, search bars). */
   .rgb-ring-focus::before {
@@ -317,55 +283,6 @@
     animation: rgb-rotate var(--rgb-speed, 9s) linear infinite;
   }
 
-  /* A thin vertical light bar — the active nav indicator. */
-  .rgb-bar {
-    background: linear-gradient(
-      180deg,
-      var(--rgb-1),
-      var(--rgb-2),
-      var(--rgb-3),
-      var(--rgb-4),
-      var(--rgb-5),
-      var(--rgb-6),
-      var(--rgb-1)
-    );
-    background-size: 100% 200%;
-    animation: rgb-flow-y var(--rgb-speed, 6s) linear infinite;
-  }
-
-  /* A thin horizontal light line. */
-  .rgb-line {
-    background: linear-gradient(
-      90deg,
-      var(--rgb-1),
-      var(--rgb-2),
-      var(--rgb-3),
-      var(--rgb-4),
-      var(--rgb-5),
-      var(--rgb-6),
-      var(--rgb-1)
-    );
-    background-size: 200% 100%;
-    animation: rgb-flow-x var(--rgb-speed, 8s) linear infinite;
-  }
-
-  /* Spectrum-filled text for a single word of emphasis. */
-  .rgb-text {
-    background: linear-gradient(
-      90deg,
-      var(--rgb-1),
-      var(--rgb-2),
-      var(--rgb-3),
-      var(--rgb-6),
-      var(--rgb-1)
-    );
-    background-size: 200% 100%;
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-    animation: rgb-flow-x var(--rgb-speed, 8s) linear infinite;
-  }
-
   /* Quiet scrollbars for the sidebar and long panels. */
   .scrollbar-thin {
     scrollbar-width: thin;
@@ -389,10 +306,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .rgb-ring::before,
-  .rgb-glow::after,
-  .rgb-bar,
-  .rgb-line,
-  .rgb-text {
+  .rgb-glow::after {
     animation: none;
   }
 }

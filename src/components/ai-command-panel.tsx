@@ -273,11 +273,7 @@ export function AICommandPanel() {
           <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
             <Sparkles className="size-3.5" />
           </span>
-          <h2 className="text-sm font-semibold tracking-tight">AI Command</h2>
-          <Badge variant="outline">Gemini</Badge>
-          <span className="ml-auto hidden text-xs text-muted-foreground sm:block">
-            Plain English in, a reviewed action out.
-          </span>
+          <h2 className="text-sm font-semibold tracking-tight">AI command</h2>
         </div>
 
         <div className="rgb-ring rgb-ring-focus rounded-xl border border-border bg-card shadow-xs transition-colors focus-within:border-transparent">
@@ -317,7 +313,7 @@ export function AICommandPanel() {
               key={example}
               type="button"
               onClick={() => setCommand(example)}
-              className="rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-foreground/20 hover:text-foreground"
+              className="rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground outline-none transition-colors hover:border-foreground/20 hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/40"
             >
               {example}
             </button>

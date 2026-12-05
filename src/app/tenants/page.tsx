@@ -381,7 +381,7 @@ export default function TenantsPage() {
                   <Button
                     size="sm"
                     onClick={() => {
-                      window.location.href = "/onboarding";
+                      window.location.href = "/setup";
                     }}
                   >
                     <Plus className="h-4 w-4 mr-1.5" />
