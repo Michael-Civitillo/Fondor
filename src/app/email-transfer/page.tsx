@@ -145,7 +145,6 @@ export default function EmailTransfer() {
       <PageHeader
         title="Email Transfer"
         description="Set up automatic email forwarding from one user to another. Ideal for offboarding or role transitions."
-        badge="Gmail"
       />
 
       <FeedbackAlert message={message} className="mb-6" />

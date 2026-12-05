@@ -426,7 +426,6 @@ export default function Groups() {
       <PageHeader
         title="Groups"
         description="Browse groups, manage their members, and see every group a user belongs to."
-        badge="Directory"
       />
 
       <FeedbackAlert message={message} className="mb-6" />

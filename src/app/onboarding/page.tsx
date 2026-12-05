@@ -372,7 +372,6 @@ export default function OnboardingPage() {
       <PageHeader
         title="Get started"
         description="A guided walkthrough that gets you from zero to running your first Workspace command."
-        badge="Onboarding"
       />
 
       <div className="max-w-4xl space-y-6">

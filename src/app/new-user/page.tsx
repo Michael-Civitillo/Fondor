@@ -406,7 +406,6 @@ export default function NewUser() {
     <div>
       <PageHeader
         title="New User"
-        badge="Directory"
         description="Create an account for someone joining, add them to their groups, and hand over a temporary password. Or reset the password of someone who can't sign in."
       />
 

@@ -166,7 +166,6 @@ export default function CalendarTransfer() {
       <PageHeader
         title="Calendar Transfer"
         description="Transfer calendar ownership from one user to another. Useful for offboarding or role changes."
-        badge="Calendar"
       />
 
       <FeedbackAlert message={message} className="mb-6" />

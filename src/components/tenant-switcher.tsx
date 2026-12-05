@@ -65,7 +65,7 @@ export function TenantSwitcher() {
     }
   }
 
-  // Close dropdown when clicking outside
+  // Close the menu on a click outside it, or on Escape.
   useEffect(() => {
     if (!open) return;
     function handleClick(e: MouseEvent) {
@@ -74,8 +74,15 @@ export function TenantSwitcher() {
         setOpen(false);
       }
     }
+    function handleKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setOpen(false);
+    }
     document.addEventListener("mousedown", handleClick);
-    return () => document.removeEventListener("mousedown", handleClick);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleClick);
+      document.removeEventListener("keydown", handleKey);
+    };
   }, [open]);
 
   const colorClasses = tenantColorClasses(activeTenant?.color);
@@ -87,7 +94,7 @@ export function TenantSwitcher() {
       <button
         onClick={() => void loadTenantList()}
         disabled={status === "loading"}
-        className="flex w-full items-center gap-2.5 rounded-lg border border-sidebar-border px-3 py-2 text-left text-xs text-muted-foreground disabled:opacity-70"
+        className="flex w-full items-center gap-2.5 rounded-lg border border-sidebar-border px-3 py-2 text-left text-xs text-muted-foreground outline-none focus-visible:ring-3 focus-visible:ring-ring/40 disabled:opacity-70"
       >
         {status === "loading" ? (
           <Loader2 className="size-3.5 shrink-0 animate-spin" />
@@ -105,7 +112,7 @@ export function TenantSwitcher() {
     return (
       <button
         onClick={() => router.push("/tenants")}
-        className="flex w-full items-center gap-2.5 rounded-lg border border-dashed border-sidebar-border px-3 py-2 text-left text-xs text-muted-foreground transition-colors hover:border-foreground/25 hover:bg-sidebar-accent/60 hover:text-foreground"
+        className="flex w-full items-center gap-2.5 rounded-lg border border-dashed border-sidebar-border px-3 py-2 text-left text-xs text-muted-foreground outline-none focus-visible:ring-3 focus-visible:ring-ring/40 transition-colors hover:border-foreground/25 hover:bg-sidebar-accent/60 hover:text-foreground"
       >
         <PlusCircle className="size-3.5 shrink-0" />
         <span className="flex-1 truncate">Add a tenant</span>
@@ -139,10 +146,10 @@ export function TenantSwitcher() {
           )}
         </span>
         <span className="min-w-0 flex-1 leading-tight">
-          <span className="block truncate text-[12.5px] font-medium">
+          <span className="block truncate text-[13px] font-medium">
             {activeTenant?.name ?? "No tenant selected"}
           </span>
-          <span className="block truncate text-[10.5px] text-muted-foreground">
+          <span className="block truncate text-[11px] text-muted-foreground">
             Active tenant
           </span>
         </span>
@@ -150,7 +157,7 @@ export function TenantSwitcher() {
       </button>
 
       {switchError && (
-        <p className="mt-1 px-1 text-[10px] leading-snug text-danger">
+        <p className="mt-1 px-1 text-[11px] leading-snug text-danger">
           {switchError}
         </p>
       )}
@@ -170,7 +177,7 @@ export function TenantSwitcher() {
                   role="menuitem"
                   onClick={() => switchTenant(tenant.id)}
                   className={cn(
-                    "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
+                    "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-xs outline-none focus-visible:ring-3 focus-visible:ring-ring/40 transition-colors",
                     isActive
                       ? "bg-accent font-medium text-accent-foreground"
                       : "text-foreground hover:bg-muted"
@@ -190,7 +197,7 @@ export function TenantSwitcher() {
                 setOpen(false);
                 router.push("/tenants");
               }}
-              className="flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              className="flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-xs text-muted-foreground outline-none focus-visible:ring-3 focus-visible:ring-ring/40 transition-colors hover:bg-muted hover:text-foreground"
             >
               <Building2 className="size-3.5" />
               Manage tenants

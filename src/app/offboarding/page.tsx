@@ -539,7 +539,6 @@ export default function Offboarding() {
       <PageHeader
         title="Offboarding"
         description="Run the full offboarding sequence in one go: vacation responder, forwarding, calendar/Drive transfer, revoke tokens, sign out, suspend."
-        badge="Workflow"
       />
 
       {error && (

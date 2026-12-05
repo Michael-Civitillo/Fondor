@@ -283,7 +283,6 @@ export default function ActivityReports() {
       <PageHeader
         title="Activity Reports"
         description="Sign-in and Admin Console activity from Google's Reports API. Data can lag by minutes to hours — an empty list doesn't always mean no activity."
-        badge="Reports"
       />
 
       <FeedbackAlert message={message} className="mb-6" />

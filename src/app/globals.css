@@ -372,6 +372,19 @@
     scrollbar-color: color-mix(in oklab, var(--foreground) 18%, transparent)
       transparent;
   }
+
+  /* A scrolling list that fades out at its top and bottom edges instead of
+     being cut off mid-row, which is what says there is more to scroll to.
+     Give the list matching padding so its first and last rows clear the fade. */
+  .scroll-fade-y {
+    mask-image: linear-gradient(
+      to bottom,
+      transparent,
+      black 12px,
+      black calc(100% - 24px),
+      transparent
+    );
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

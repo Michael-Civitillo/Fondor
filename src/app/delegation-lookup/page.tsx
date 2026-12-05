@@ -515,7 +515,6 @@ export default function DelegationLookup() {
       <PageHeader
         title="Delegate Lookup"
         description="Find every mailbox a person has delegate access to, and how long they've had it. The reverse of Email Delegation: start from the delegate, not the mailbox."
-        badge="Gmail"
       />
 
       <FeedbackAlert message={message} className="mb-6" />

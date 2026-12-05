@@ -7,6 +7,9 @@ import { ThemeToggle } from "./theme-toggle";
  * Wraps page content with the sidebar offset and page gutter. The login page
  * has no sidebar, so it gets a floating theme toggle instead of the one in
  * the sidebar footer.
+ *
+ * Below the `lg` breakpoint the sidebar is a drawer (see sidebar.tsx), so the
+ * content takes the full width and leaves room for the bar that opens it.
  */
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -21,8 +24,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     );
   }
   return (
-    <main className="ml-64 min-h-screen flex-1 bg-background">
-      <div className="px-8 py-8 lg:px-10 lg:py-9">
+    <main className="min-h-screen min-w-0 flex-1 bg-background pt-14 lg:ml-64 lg:pt-0">
+      <div className="px-4 py-6 sm:px-8 sm:py-8 lg:px-10 lg:py-9">
         <div className="mx-auto w-full max-w-6xl">{children}</div>
       </div>
     </main>

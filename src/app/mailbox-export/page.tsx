@@ -562,7 +562,6 @@ export default function MailboxExport() {
       <PageHeader
         title="Mailbox Export"
         description="Back up a user's entire Gmail mailbox to a portable file. Choose full-fidelity NDJSON to restore later with Mailbox Import, or standard mbox to open in another mail client."
-        badge="Gmail"
       />
 
       {error && (

@@ -440,7 +440,6 @@ export default function Signatures() {
     <div>
       <PageHeader
         title="Email Signatures"
-        badge="Gmail"
         description="Write one signature template and give it to everyone, each filled in with that person's own name, job title and phone number from the directory."
       />
 

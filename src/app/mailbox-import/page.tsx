@@ -1219,7 +1219,6 @@ export default function MailboxImport() {
       <PageHeader
         title="Mailbox Import"
         description="Restore a mailbox export into another user's Gmail. Messages are inserted with their original dates and labels recreated by name."
-        badge="Gmail"
       />
 
       {error && (

@@ -90,7 +90,6 @@ export default function Audit() {
       <PageHeader
         title="User Audit"
         description="Enter a user's email and get a full AI-powered breakdown of their email delegates, calendar sharing, forwarding, and potential security concerns."
-        badge="Gemini"
       />
 
       <FeedbackAlert message={message} className="mb-6" />

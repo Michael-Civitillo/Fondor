@@ -1258,7 +1258,6 @@ export default function SharingAudit() {
       <PageHeader
         title="External Sharing Audit"
         description="Find Drive files shared outside your tenant — link-shared, shared with external domains, or shared with external email addresses. Per-user or tenant-wide."
-        badge="Drive"
       />
 
       {error && (

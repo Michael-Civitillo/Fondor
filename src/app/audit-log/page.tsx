@@ -406,7 +406,6 @@ export default function AuditLog() {
       <PageHeader
         title="Audit Log"
         description="Every change this tool has made, newest first, from the live log and its rotated archives. Secrets are redacted before entries are written."
-        badge="Local"
       />
 
       <FeedbackAlert message={message} className="mb-6" />

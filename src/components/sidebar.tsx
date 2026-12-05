@@ -1,6 +1,6 @@
 "use client";
 
-import type { CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import Image from "next/image";
@@ -30,8 +30,11 @@ import {
   UserPlus,
   Ticket,
   Signature,
+  Menu,
+  X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
 import { TenantSwitcher } from "./tenant-switcher";
 import { SidebarFooter } from "./sidebar-footer";
 
@@ -124,96 +127,189 @@ const logoGlow = {
   "--rgb-speed": "10s",
 } as CSSProperties;
 
+function Brand() {
+  return (
+    <>
+      <span className="rgb-glow shrink-0 rounded-[10px]" style={logoGlow}>
+        <Image
+          src="/logo.svg"
+          alt=""
+          width={32}
+          height={32}
+          className="relative block rounded-[10px]"
+          priority
+        />
+      </span>
+      <span className="min-w-0 leading-tight">
+        <span className="block truncate text-[13px] font-semibold tracking-tight">
+          Fondor Open Admin
+        </span>
+        <span className="block truncate text-[11px] text-muted-foreground">
+          for Google Workspace
+        </span>
+      </span>
+    </>
+  );
+}
+
+/**
+ * The navigation. From the `lg` breakpoint up it is a fixed column; below
+ * that it is a drawer, opened from a bar across the top of the page, so a
+ * narrow window gets its whole width for content.
+ */
 export function Sidebar() {
   const pathname = usePathname();
+  const navRef = useRef<HTMLElement>(null);
+  // Only matters below `lg`: the column is always shown above it. The drawer
+  // remembers which page it was opened on, so going anywhere else closes it.
+  const [openOn, setOpenOn] = useState<string | null>(null);
+  const drawerOpen = openOn === pathname;
+  const setDrawerOpen = (open: boolean) => setOpenOn(open ? pathname : null);
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setOpenOn(null);
+    }
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [drawerOpen]);
+
+  // The list is longer than most windows are tall, so the page being shown
+  // can be below the fold. Bring its entry into view, with a little room
+  // around it, without moving the list when it is already visible.
+  useEffect(() => {
+    const nav = navRef.current;
+    const current = nav?.querySelector<HTMLElement>('[aria-current="page"]');
+    if (!nav || !current) return;
+    const frame = nav.getBoundingClientRect();
+    const item = current.getBoundingClientRect();
+    const margin = 40;
+    if (item.top < frame.top + margin) {
+      nav.scrollTop += item.top - frame.top - margin;
+    } else if (item.bottom > frame.bottom - margin) {
+      nav.scrollTop += item.bottom - frame.bottom + margin;
+    }
+  }, [pathname]);
 
   if (pathname === "/login") return null;
 
   return (
-    <aside className="fixed inset-y-0 left-0 z-50 flex w-64 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
-      {/* Brand */}
-      <Link
-        href="/"
-        className="flex items-center gap-3 px-5 pt-5 pb-4 outline-none focus-visible:ring-3 focus-visible:ring-ring/40"
-      >
-        <span className="rgb-glow shrink-0 rounded-[10px]" style={logoGlow}>
-          <Image
-            src="/logo.svg"
-            alt=""
-            width={32}
-            height={32}
-            className="relative block rounded-[10px]"
-            priority
-          />
-        </span>
-        <span className="min-w-0 leading-tight">
-          <span className="block truncate text-[13px] font-semibold tracking-tight">
-            Fondor Open Admin
-          </span>
-          <span className="block truncate text-[11px] text-muted-foreground">
-            for Google Workspace
-          </span>
-        </span>
-      </Link>
-
-      <div className="px-3 pb-3">
-        <TenantSwitcher />
+    <>
+      {/* Top bar: narrow windows only. */}
+      <div className="fixed inset-x-0 top-0 z-40 flex h-14 items-center gap-2 border-b border-sidebar-border bg-sidebar px-3 text-sidebar-foreground lg:hidden">
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="Open menu"
+          aria-expanded={drawerOpen}
+          aria-controls="primary-sidebar"
+          onClick={() => setDrawerOpen(true)}
+        >
+          <Menu />
+        </Button>
+        <Link
+          href="/"
+          className="flex min-w-0 items-center gap-3 rounded-lg outline-none focus-visible:ring-3 focus-visible:ring-ring/40"
+        >
+          <Brand />
+        </Link>
       </div>
 
-      <nav
-        aria-label="Primary"
-        className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-3 pb-3"
-      >
-        {navigation.map((group) => (
-          <div key={group.label ?? "main"} className="mb-4 last:mb-0">
-            {group.label && (
-              <p className="px-3 pb-1.5 text-[10.5px] font-semibold uppercase tracking-[0.12em] text-muted-foreground/70">
-                {group.label}
-              </p>
-            )}
-            <ul className="space-y-px">
-              {group.items.map((item) => {
-                const isActive =
-                  pathname === item.href ||
-                  (item.href !== "/" && pathname.startsWith(item.href + "/"));
-                return (
-                  <li key={item.href}>
-                    <Link
-                      href={item.href}
-                      aria-current={isActive ? "page" : undefined}
-                      className={cn(
-                        "group/nav relative flex items-center gap-2.5 rounded-lg px-3 py-[7px] text-[13px] font-medium outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/40",
-                        isActive
-                          ? "bg-sidebar-accent text-sidebar-accent-foreground"
-                          : "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground"
-                      )}
-                    >
-                      {isActive && (
-                        <span
-                          aria-hidden
-                          className="rgb-bar absolute top-1/2 -left-3 h-5 w-[3px] -translate-y-1/2 rounded-r-full"
-                        />
-                      )}
-                      <item.icon
-                        className={cn(
-                          "size-4 shrink-0 transition-colors",
-                          isActive
-                            ? "text-primary"
-                            : "text-muted-foreground/80 group-hover/nav:text-foreground"
-                        )}
-                        strokeWidth={isActive ? 2.25 : 2}
-                      />
-                      <span className="truncate">{item.name}</span>
-                    </Link>
-                  </li>
-                );
-              })}
-            </ul>
-          </div>
-        ))}
-      </nav>
+      {drawerOpen && (
+        <div
+          aria-hidden
+          className="fixed inset-0 z-40 bg-black/30 lg:hidden dark:bg-black/50"
+          onClick={() => setDrawerOpen(false)}
+        />
+      )}
 
-      <SidebarFooter />
-    </aside>
+      <aside
+        id="primary-sidebar"
+        className={cn(
+          "fixed inset-y-0 left-0 z-50 flex w-64 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground transition-[translate,visibility] duration-200 lg:visible lg:translate-x-0",
+          // Hidden, not just moved off screen, so its links leave the tab order.
+          drawerOpen ? "visible translate-x-0 shadow-xl" : "invisible -translate-x-full"
+        )}
+      >
+        <div className="flex items-center gap-1 pr-2">
+          <Link
+            href="/"
+            className="flex min-w-0 flex-1 items-center gap-3 px-5 pt-5 pb-4 outline-none focus-visible:ring-3 focus-visible:ring-ring/40"
+          >
+            <Brand />
+          </Link>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Close menu"
+            className="lg:hidden"
+            onClick={() => setDrawerOpen(false)}
+          >
+            <X />
+          </Button>
+        </div>
+
+        <div className="px-3 pb-1">
+          <TenantSwitcher />
+        </div>
+
+        <nav
+          ref={navRef}
+          aria-label="Primary"
+          className="scroll-fade-y scrollbar-thin min-h-0 flex-1 overflow-y-auto px-3 pt-3 pb-6"
+        >
+          {navigation.map((group) => (
+            <div key={group.label ?? "main"} className="mb-4 last:mb-0">
+              {group.label && (
+                <p className="px-3 pb-1.5 text-[11px] font-semibold uppercase tracking-[0.12em] text-muted-foreground/70">
+                  {group.label}
+                </p>
+              )}
+              <ul className="space-y-px">
+                {group.items.map((item) => {
+                  const isActive =
+                    pathname === item.href ||
+                    (item.href !== "/" && pathname.startsWith(item.href + "/"));
+                  return (
+                    <li key={item.href}>
+                      <Link
+                        href={item.href}
+                        aria-current={isActive ? "page" : undefined}
+                        className={cn(
+                          "group/nav relative flex items-center gap-2.5 rounded-lg px-3 py-[7px] text-[13px] font-medium outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/40",
+                          isActive
+                            ? "bg-sidebar-accent text-sidebar-accent-foreground"
+                            : "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground"
+                        )}
+                      >
+                        {isActive && (
+                          <span
+                            aria-hidden
+                            className="absolute top-1/2 -left-3 h-5 w-[3px] -translate-y-1/2 rounded-r-full bg-primary"
+                          />
+                        )}
+                        <item.icon
+                          className={cn(
+                            "size-4 shrink-0 transition-colors",
+                            isActive
+                              ? "text-primary"
+                              : "text-muted-foreground/80 group-hover/nav:text-foreground"
+                          )}
+                          strokeWidth={isActive ? 2.25 : 2}
+                        />
+                        <span className="truncate">{item.name}</span>
+                      </Link>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ))}
+        </nav>
+
+        <SidebarFooter />
+      </aside>
+    </>
   );
 }

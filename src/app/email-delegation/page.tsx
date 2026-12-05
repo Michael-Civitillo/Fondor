@@ -261,7 +261,6 @@ export default function EmailDelegation() {
       <PageHeader
         title="Email Delegation"
         description="Grant mailbox access to another user. Delegates can read, send, and delete messages on behalf of the mailbox owner."
-        badge="Gmail"
       />
 
       <FeedbackAlert message={message} className="mb-6" />

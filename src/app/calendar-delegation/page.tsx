@@ -305,7 +305,6 @@ export default function CalendarDelegation() {
       <PageHeader
         title="Calendar Delegation"
         description="Share calendar access with other users. Control what they can see and do."
-        badge="Calendar"
       />
 
       <FeedbackAlert message={message} className="mb-6" />

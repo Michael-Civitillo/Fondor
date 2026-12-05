@@ -243,7 +243,6 @@ export default function DomainChange() {
       <PageHeader
         title="Change Primary Domain"
         description="Switch a user's primary email address to a different domain in your tenant. The old address is kept as an alias."
-        badge="Admin SDK"
       />
 
       <FeedbackAlert message={message} className="mb-6" />

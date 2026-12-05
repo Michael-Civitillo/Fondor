@@ -1114,7 +1114,6 @@ export default function SecurityCheck() {
       <PageHeader
         title="Security Check"
         description="One pass over the tenant for the things that most often lead to trouble: accounts without 2-Step Verification, accounts nobody uses, mail forwarded outside the organisation, outside apps holding access to your data, apps granted domain-wide delegation, and domains other people could send mail as. Scanning only reads; nothing changes unless you press a fix button and confirm it."
-        badge="Audit"
         actions={
           <>
             <Button

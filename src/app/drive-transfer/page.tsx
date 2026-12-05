@@ -647,7 +647,6 @@ export default function DriveTransfer() {
       <PageHeader
         title="Drive Folder Transfer"
         description="Pick folders from a user's Drive and transfer ownership of each folder and everything inside it (recursively) to another user in the same tenant."
-        badge="Drive"
       />
 
       {error && (

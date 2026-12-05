@@ -340,7 +340,6 @@ export default function BulkOperations() {
       <PageHeader
         title="Bulk Operations"
         description="Paste or upload a CSV and run one operation across many users — with per-row validation before anything fires, and per-row results after."
-        badge="CSV"
       />
 
       <FeedbackAlert message={message} className="mb-6" />

@@ -412,7 +412,6 @@ export default function Licenses() {
     <div>
       <PageHeader
         title="Licences"
-        badge="Directory"
         description="See who holds each licence, find the ones sitting on suspended or long-idle accounts, and assign or remove them."
       />
 
