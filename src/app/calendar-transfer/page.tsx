@@ -4,7 +4,6 @@ import { useEffect, useState } from "react";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
@@ -12,7 +11,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { PageHeader } from "@/components/page-header";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { Checkbox } from "@/components/ui/checkbox";
 import { FeedbackAlert } from "@/components/feedback-alert";
 import {
   ArrowRightLeft,
@@ -29,6 +29,8 @@ export default function CalendarTransfer() {
   const [calendarId, setCalendarId] = useState("");
   const [removeSourceAccess, setRemoveSourceAccess] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  // A failed transfer is shown in the dialog that started it.
+  const [dialogError, setDialogError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   // Tenant's verified domains, for detecting an external target. null = not yet
   // loaded / lookup failed → treat targets as external (fail-safe), matching the
@@ -79,6 +81,7 @@ export default function CalendarTransfer() {
     if (!sourceUser || !targetUser) return;
     setLoading(true);
     setMessage(null);
+    setDialogError(null);
 
     try {
       const res = await tfetch(
@@ -119,17 +122,10 @@ export default function CalendarTransfer() {
         });
         setConfirmOpen(false);
       } else {
-        // Close the dialog so the page-level error banner isn't hidden
-        // behind the modal overlay.
-        setConfirmOpen(false);
-        setMessage({
-          type: "error",
-          text: result.error || "Transfer failed",
-        });
+        setDialogError(result.error || "The transfer failed.");
       }
     } catch {
-      setConfirmOpen(false);
-      setMessage({ type: "error", text: "Failed to connect to the API" });
+      setDialogError("Could not reach the server.");
     } finally {
       setLoading(false);
     }
@@ -141,23 +137,23 @@ export default function CalendarTransfer() {
       after: effectiveCalendarId,
     },
     {
-      label: "Owner role",
-      after: `${targetUser} gains owner access`,
+      label: "New owner",
+      after: `${targetUser} becomes an owner`,
       emphasis: true,
     },
   ];
   if (removeSourceAccess) {
     changes.push({
-      label: "Source user access",
+      label: "Current owner",
       before: `${sourceUser} has access`,
-      after: `${sourceUser} access REMOVED (if Google permits — primary calendars cannot have their owner removed)`,
+      after: `${sourceUser} loses access, if Google allows it (it refuses for a primary calendar)`,
       emphasis: true,
     });
   } else {
     changes.push({
-      label: "Source user access",
+      label: "Current owner",
       before: `${sourceUser} has access`,
-      after: `${sourceUser} keeps current access`,
+      after: `${sourceUser} keeps it`,
     });
   }
 
@@ -165,27 +161,23 @@ export default function CalendarTransfer() {
     <>
       <PageHeader
         title="Calendar Transfer"
-        description="Transfer calendar ownership from one user to another. Useful for offboarding or role changes."
+        description="Make someone else an owner of a user's calendar, for a leaver or a change of role."
       />
 
-      <FeedbackAlert message={message} className="mb-6" />
+      <PageBody width="narrow">
+        <FeedbackAlert message={message} />
 
-      <div className="max-w-2xl">
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <ArrowRightLeft className="h-5 w-5" />
-              Transfer Calendar Ownership
+              <ArrowRightLeft />
+              Transfer a calendar
             </CardTitle>
-            <CardDescription>
-              Grants owner-level access to the target user. Source user keeps
-              access by default.
-            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-6">
             <div className="flex items-end gap-4">
               <div className="flex-1 space-y-2">
-                <Label htmlFor="source">Source User</Label>
+                <Label htmlFor="source">Current owner</Label>
                 <Input
                   id="source"
                   placeholder="departing@yourdomain.com"
@@ -193,11 +185,11 @@ export default function CalendarTransfer() {
                   onChange={(e) => setSourceUser(e.target.value)}
                 />
               </div>
-              <div className="pb-2">
-                <ArrowRight className="h-5 w-5 text-muted-foreground" />
+              <div className="pb-2.5">
+                <ArrowRight aria-hidden className="size-4 text-muted-foreground" />
               </div>
               <div className="flex-1 space-y-2">
-                <Label htmlFor="target">Target User</Label>
+                <Label htmlFor="target">New owner</Label>
                 <Input
                   id="target"
                   placeholder="receiving@yourdomain.com"
@@ -210,67 +202,59 @@ export default function CalendarTransfer() {
             <div className="space-y-2">
               <Label htmlFor="calendarId">
                 Calendar ID{" "}
-                <span className="text-muted-foreground font-normal">
+                <span className="font-normal text-muted-foreground">
                   (optional)
                 </span>
               </Label>
               <Input
                 id="calendarId"
-                placeholder="Defaults to the source user's primary calendar"
+                placeholder="The current owner's primary calendar"
                 value={calendarId}
                 onChange={(e) => setCalendarId(e.target.value)}
               />
-              <p className="text-xs text-muted-foreground">
-                Leave empty to transfer the primary calendar. For secondary
-                calendars, enter the calendar ID.
-              </p>
             </div>
 
-            <div className="rounded-lg border p-4 space-y-3">
-              <label className="flex items-start gap-3 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={removeSourceAccess}
-                  onChange={(e) => setRemoveSourceAccess(e.target.checked)}
-                  className="mt-1"
-                />
-                <span className="text-sm">
-                  <span className="font-medium">
-                    Also remove the source user&apos;s access
-                  </span>
-                  <span className="block text-xs text-muted-foreground mt-1">
-                    Off by default. For primary calendars Google rejects this
-                    anyway. For <strong>secondary</strong> calendars, this WILL
-                    revoke the source user — they will lose access immediately.
-                  </span>
+            <label className="flex cursor-pointer items-start gap-3 rounded-lg border p-4">
+              <Checkbox
+                checked={removeSourceAccess}
+                onChange={(e) => setRemoveSourceAccess(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span className="text-sm">
+                <span className="font-medium">
+                  Also remove the current owner&apos;s access
                 </span>
-              </label>
-            </div>
+                <span className="mt-1 block text-xs text-muted-foreground">
+                  Otherwise they keep it. Google refuses this for a primary
+                  calendar; on any other calendar they lose access at once.
+                </span>
+              </span>
+            </label>
 
-            <Alert variant="warning">
-              <AlertTriangle className="h-4 w-4 text-warning" />
-              <AlertDescription>
-                Granting owner access is reversible. Removing the source
-                user&apos;s access on a secondary calendar is much harder to
-                undo if the calendar has no other owners.
-              </AlertDescription>
-            </Alert>
+            {removeSourceAccess && (
+              <Alert variant="warning">
+                <AlertTriangle />
+                <AlertDescription>
+                  Removing access is hard to undo: only another owner of the
+                  calendar can give it back.
+                </AlertDescription>
+              </Alert>
+            )}
 
             <Button
-              className="w-full"
-              size="lg"
               onClick={() => {
                 setMessage(null);
+                setDialogError(null);
                 setConfirmOpen(true);
               }}
               disabled={!sourceUser || !targetUser}
             >
-              <ArrowRightLeft className="mr-2 h-4 w-4" />
-              Review &amp; Transfer Calendar
+              <ArrowRightLeft />
+              Review &amp; transfer
             </Button>
           </CardContent>
         </Card>
-      </div>
+      </PageBody>
 
       {sourceUser && targetUser && (
         <ConfirmActionDialog
@@ -279,8 +263,8 @@ export default function CalendarTransfer() {
           title="Transfer calendar ownership"
           summary={
             removeSourceAccess
-              ? `Grant ${targetUser} owner access AND remove ${sourceUser}'s access.`
-              : `Grant ${targetUser} owner access. ${sourceUser} keeps existing access.`
+              ? `Make ${targetUser} an owner and remove ${sourceUser}'s access.`
+              : `Make ${targetUser} an owner. ${sourceUser} keeps their access.`
           }
           tenant={tenant ? { name: tenant.name, adminEmail: tenant.adminEmail } : null}
           severity={removeSourceAccess || targetIsExternal ? "high" : "medium"}
@@ -291,22 +275,27 @@ export default function CalendarTransfer() {
                 ? effectiveCalendarId
                 : undefined
           }
-          confirmLabel={removeSourceAccess ? "Transfer and revoke" : "Grant ownership"}
+          confirmLabel={
+            dialogError
+              ? "Try again"
+              : removeSourceAccess
+                ? "Transfer and remove access"
+                : "Transfer"
+          }
           busy={loading}
+          error={dialogError}
           changes={changes}
           warnings={
             targetIsExternal ? (
               <>
                 <strong>{targetUser}</strong> is outside this tenant&apos;s
-                verified domains — you are granting calendar ownership to an
-                external account. Type the target address to confirm.
+                verified domains: you are making an outside account an owner
+                of this calendar. Type its address to confirm.
               </>
             ) : removeSourceAccess ? (
               <>
-                <strong>Removing source access</strong> on a secondary calendar
-                cannot be self-recovered if the calendar has no other owners.
-                Make sure {targetUser} (or another admin) can re-share if
-                needed.
+                Once {sourceUser} loses access, only another owner of the
+                calendar can give it back. Make sure {targetUser} can.
               </>
             ) : null
           }

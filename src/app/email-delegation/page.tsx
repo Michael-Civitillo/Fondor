@@ -12,9 +12,10 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
-import { PageHeader } from "@/components/page-header";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { EmptyState } from "@/components/empty-state";
 import { FeedbackAlert } from "@/components/feedback-alert";
-import { StatusBadge } from "@/components/status-badge";
+import { Badge } from "@/components/ui/badge";
 import { Mail, Loader2, Trash2, UserPlus, Search, UserCheck } from "lucide-react";
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
@@ -48,6 +49,14 @@ function dialogErrorFrom(result: {
         : undefined,
   };
 }
+
+/** Gmail's words for where a delegation stands, as the page shows them. */
+const VERIFICATION: Record<string, { label: string; variant: "success" | "warning" | "destructive" }> = {
+  accepted: { label: "Accepted", variant: "success" },
+  pending: { label: "Waiting for the delegate", variant: "warning" },
+  rejected: { label: "Declined", variant: "destructive" },
+  expired: { label: "Expired", variant: "destructive" },
+};
 
 /** An add or a removal as it stood when its dialog opened. */
 interface PendingChange {
@@ -121,13 +130,12 @@ export default function EmailDelegation() {
       } else if (result.success) {
         setDelegates([]);
         setListedOwner(owner);
-        setMessage({ type: "success", text: "No delegates found for this user." });
       } else {
         setMessage({ type: "error", text: result.error || "Failed to list delegates" });
       }
     } catch {
       if (!isLatest()) return;
-      setMessage({ type: "error", text: "Failed to connect to the API" });
+      setMessage({ type: "error", text: "Could not reach the server." });
     } finally {
       if (listSeq.current === seq) setLoading(false);
     }
@@ -186,14 +194,14 @@ export default function EmailDelegation() {
           type: "success",
           text: reactivated
             ? `Re-enabled ${reactivated} and added ${p.delegate} as a delegate for ${p.owner}`
-            : `Successfully added ${p.delegate} as a delegate for ${p.owner}`,
+            : `Added ${p.delegate} as a delegate for ${p.owner}`,
         });
       } else {
         setAddError(dialogErrorFrom(result, "Failed to add delegate"));
       }
     } catch {
       if (tenantIdRef.current !== pinnedTenantId) return;
-      setAddError({ message: "Failed to connect to the API" });
+      setAddError({ message: "Could not reach the server." });
     } finally {
       setAdding(false);
     }
@@ -231,14 +239,14 @@ export default function EmailDelegation() {
           type: "success",
           text: reactivated
             ? `Re-enabled ${reactivated} and removed ${p.delegate} as a delegate from ${p.owner}`
-            : `Successfully removed ${p.delegate} as a delegate from ${p.owner}`,
+            : `Removed ${p.delegate} as a delegate from ${p.owner}`,
         });
       } else {
         setRemoveError(dialogErrorFrom(result, "Failed to remove delegate"));
       }
     } catch {
       if (tenantIdRef.current !== pinnedTenantId) return;
-      setRemoveError({ message: "Failed to connect to the API" });
+      setRemoveError({ message: "Could not reach the server." });
     } finally {
       setRemoving(null);
     }
@@ -251,159 +259,151 @@ export default function EmailDelegation() {
         variant="outline"
         onClick={() => setReactivate({ user: err.suspendedUser as string, then })}
       >
-        <UserCheck className="h-3.5 w-3.5" />
+        <UserCheck />
         Re-enable {err.suspendedUser}…
       </Button>
     ) : null;
+
+  const openAdd = () => {
+    const owner = user.trim();
+    const added = delegate.trim();
+    if (!owner || !added) return;
+    setMessage(null);
+    setAddError(null);
+    setPendingAdd({ owner, delegate: added });
+  };
 
   return (
     <>
       <PageHeader
         title="Email Delegation"
-        description="Grant mailbox access to another user. Delegates can read, send, and delete messages on behalf of the mailbox owner."
+        description="Let one person read, send and delete mail in someone else's mailbox, without sharing a password."
       />
 
-      <FeedbackAlert message={message} className="mb-6" />
+      <PageBody>
+        <FeedbackAlert message={message} />
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Lookup & Add */}
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <Mail className="h-5 w-5" />
-              Manage Delegates
-            </CardTitle>
-            <CardDescription>
-              Look up existing delegates or add a new one.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="user">Mailbox Owner</Label>
-              <div className="flex gap-2">
-                <Input
-                  id="user"
-                  placeholder="user@yourdomain.com"
-                  value={user}
-                  onChange={(e) => setUser(e.target.value)}
-                />
-                <Button
-                  variant="secondary"
-                  onClick={() => listDelegates()}
-                  disabled={!user || loading}
-                >
-                  {loading ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Search className="h-4 w-4" />
-                  )}
-                </Button>
-              </div>
-            </div>
-
-            <Separator />
-
-            <div className="space-y-2">
-              <Label htmlFor="delegate">Add Delegate</Label>
-              <div className="flex gap-2">
-                <Input
-                  id="delegate"
-                  placeholder="delegate@yourdomain.com"
-                  value={delegate}
-                  onChange={(e) => setDelegate(e.target.value)}
-                />
-                <Button
-                  onClick={() => {
-                    const owner = user.trim();
-                    const added = delegate.trim();
-                    if (!owner || !added) return;
-                    setMessage(null);
-                    setAddError(null);
-                    setPendingAdd({ owner, delegate: added });
-                  }}
-                  disabled={!user.trim() || !delegate.trim() || adding}
-                >
-                  {adding ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <UserPlus className="h-4 w-4" />
-                  )}
-                </Button>
-              </div>
-              <p className="text-xs text-muted-foreground">
-                The delegate will be able to read, send, and delete messages.
-              </p>
-            </div>
-          </CardContent>
-        </Card>
-
-        {/* Current Delegates */}
-        <Card>
-          <CardHeader>
-            <CardTitle>Current Delegates</CardTitle>
-            <CardDescription>
-              {delegates.length > 0
-                ? `${delegates.length} delegate${delegates.length > 1 ? "s" : ""} found`
-                : "Search for a user to see their delegates"}
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            {delegates.length === 0 ? (
-              <div className="text-center py-8 text-muted-foreground text-sm">
-                No delegates to display
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {delegates.map((d) => (
-                  <div
-                    key={d.delegateEmail}
-                    className="flex items-center justify-between p-3 rounded-lg border bg-muted/30"
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Mail />
+                Manage delegates
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="space-y-2">
+                <Label htmlFor="user">Mailbox owner</Label>
+                <div className="flex gap-2">
+                  <Input
+                    id="user"
+                    placeholder="user@yourdomain.com"
+                    value={user}
+                    onChange={(e) => setUser(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && user && !loading) void listDelegates();
+                    }}
+                  />
+                  <Button
+                    variant="secondary"
+                    onClick={() => listDelegates()}
+                    disabled={!user || loading}
                   >
-                    <div className="flex items-center gap-3">
-                      <div className="h-8 w-8 rounded-full bg-info/10 flex items-center justify-center">
-                        <Mail className="h-4 w-4 text-info" />
-                      </div>
-                      <div>
-                        <p className="text-sm font-medium">
-                          {d.delegateEmail}
-                        </p>
-                        <StatusBadge
-                          status={
-                            d.verificationStatus === "accepted"
-                              ? "success"
-                              : "pending"
-                          }
-                          label={d.verificationStatus}
-                        />
-                      </div>
-                    </div>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => {
-                        if (!listedOwner) return;
-                        setMessage(null);
-                        setRemoveError(null);
-                        setPendingRemove({
-                          owner: listedOwner,
-                          delegate: d.delegateEmail,
-                        });
-                      }}
-                      disabled={removing === d.delegateEmail}
-                    >
-                      {removing === d.delegateEmail ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : (
-                        <Trash2 className="h-4 w-4 text-danger" />
-                      )}
-                    </Button>
-                  </div>
-                ))}
+                    {loading ? <Loader2 className="animate-spin" /> : <Search />}
+                    Look up
+                  </Button>
+                </div>
               </div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
+
+              <Separator />
+
+              <div className="space-y-2">
+                <Label htmlFor="delegate">Add a delegate</Label>
+                <div className="flex gap-2">
+                  <Input
+                    id="delegate"
+                    placeholder="delegate@yourdomain.com"
+                    value={delegate}
+                    onChange={(e) => setDelegate(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !adding) openAdd();
+                    }}
+                  />
+                  <Button
+                    onClick={openAdd}
+                    disabled={!user.trim() || !delegate.trim() || adding}
+                  >
+                    {adding ? <Loader2 className="animate-spin" /> : <UserPlus />}
+                    Review &amp; add
+                  </Button>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>Current delegates</CardTitle>
+              {listedOwner && delegates.length > 0 && (
+                <CardDescription>
+                  {delegates.length} for {listedOwner}
+                </CardDescription>
+              )}
+            </CardHeader>
+            <CardContent>
+              {delegates.length === 0 ? (
+                <EmptyState>
+                  {listedOwner
+                    ? `${listedOwner} has no delegates.`
+                    : "Look up a mailbox to see who has access to it."}
+                </EmptyState>
+              ) : (
+                <div className="space-y-2">
+                  {delegates.map((d) => {
+                    const state = VERIFICATION[d.verificationStatus];
+                    return (
+                      <div
+                        key={d.delegateEmail}
+                        className="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 p-3"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <p className="truncate text-sm font-medium">
+                            {d.delegateEmail}
+                          </p>
+                          <Badge variant={state?.variant ?? "warning"}>
+                            {state?.label ?? d.verificationStatus}
+                          </Badge>
+                        </div>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label={`Remove ${d.delegateEmail}`}
+                          onClick={() => {
+                            if (!listedOwner) return;
+                            setMessage(null);
+                            setRemoveError(null);
+                            setPendingRemove({
+                              owner: listedOwner,
+                              delegate: d.delegateEmail,
+                            });
+                          }}
+                          disabled={removing === d.delegateEmail}
+                        >
+                          {removing === d.delegateEmail ? (
+                            <Loader2 className="animate-spin" />
+                          ) : (
+                            <Trash2 className="text-danger" />
+                          )}
+                        </Button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+      </PageBody>
 
       <ConfirmActionDialog
         open={!!pendingAdd}

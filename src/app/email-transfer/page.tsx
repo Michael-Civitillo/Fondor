@@ -4,7 +4,6 @@ import { useState, useEffect } from "react";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
@@ -19,22 +18,22 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { PageHeader } from "@/components/page-header";
+import { PageBody, PageHeader } from "@/components/page-header";
 import { FeedbackAlert } from "@/components/feedback-alert";
 import {
   ArrowRightLeft,
   ArrowRight,
-  Info,
   AlertTriangle,
 } from "lucide-react";
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 
+/** What happens to a message in the source mailbox once it has been forwarded. */
 const ACTION_LABELS: Record<string, string> = {
-  keep: "Keep in inbox",
-  archive: "Archive",
-  trash: "Move to trash",
-  markRead: "Mark as read",
+  keep: "Stays in the inbox",
+  archive: "Is archived",
+  trash: "Is moved to the bin",
+  markRead: "Is marked as read",
 };
 
 export default function EmailTransfer() {
@@ -42,6 +41,8 @@ export default function EmailTransfer() {
   const [sourceUser, setSourceUser] = useState("");
   const [targetUser, setTargetUser] = useState("");
   const [action, setAction] = useState("keep");
+  // A failed request is shown in the dialog that made it.
+  const [dialogError, setDialogError] = useState<string | null>(null);
   const [verifiedDomains, setVerifiedDomains] = useState<string[]>([]);
   // Whether the verified-domain set actually loaded. If it didn't, we can't
   // tell internal from external, so we must treat the target as external
@@ -98,6 +99,7 @@ export default function EmailTransfer() {
     if (!sourceUser || !targetUser) return;
     setLoading(true);
     setMessage(null);
+    setDialogError(null);
 
     try {
       const res = await tfetch(
@@ -119,22 +121,14 @@ export default function EmailTransfer() {
       if (result.success) {
         setMessage({
           type: "success",
-          text: `Email forwarding set up from ${sourceUser} to ${targetUser}. New emails will be forwarded automatically.`,
+          text: `New mail to ${sourceUser} is now forwarded to ${targetUser}.`,
         });
         setConfirmOpen(false);
       } else {
-        // Close the dialog so the page-level error banner isn't hidden
-        // behind the modal overlay — otherwise the dialog looks like it did
-        // nothing and invites a second click.
-        setConfirmOpen(false);
-        setMessage({
-          type: "error",
-          text: result.error || "Failed to set up email transfer",
-        });
+        setDialogError(result.error || "Forwarding could not be set up.");
       }
     } catch {
-      setConfirmOpen(false);
-      setMessage({ type: "error", text: "Failed to connect to the API" });
+      setDialogError("Could not reach the server.");
     } finally {
       setLoading(false);
     }
@@ -144,27 +138,23 @@ export default function EmailTransfer() {
     <>
       <PageHeader
         title="Email Transfer"
-        description="Set up automatic email forwarding from one user to another. Ideal for offboarding or role transitions."
+        description="Forward one user's incoming mail to another, for a leaver or a change of role."
       />
 
-      <FeedbackAlert message={message} className="mb-6" />
+      <PageBody width="narrow">
+        <FeedbackAlert message={message} />
 
-      <div className="max-w-2xl">
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <ArrowRightLeft className="h-5 w-5" />
-              Set Up Email Forwarding
+              <ArrowRightLeft />
+              Set up forwarding
             </CardTitle>
-            <CardDescription>
-              Creates a forwarding address and enables automatic forwarding for
-              all incoming mail.
-            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-6">
             <div className="flex items-end gap-4">
               <div className="flex-1 space-y-2">
-                <Label htmlFor="source">Source User</Label>
+                <Label htmlFor="source">Forward from</Label>
                 <Input
                   id="source"
                   placeholder="departing@yourdomain.com"
@@ -172,11 +162,11 @@ export default function EmailTransfer() {
                   onChange={(e) => setSourceUser(e.target.value)}
                 />
               </div>
-              <div className="pb-2">
-                <ArrowRight className="h-5 w-5 text-muted-foreground" />
+              <div className="pb-2.5">
+                <ArrowRight aria-hidden className="size-4 text-muted-foreground" />
               </div>
               <div className="flex-1 space-y-2">
-                <Label htmlFor="target">Target User</Label>
+                <Label htmlFor="target">Forward to</Label>
                 <Input
                   id="target"
                   placeholder="receiving@yourdomain.com"
@@ -187,105 +177,96 @@ export default function EmailTransfer() {
             </div>
 
             <div className="space-y-2">
-              <Label>After Forwarding</Label>
+              <Label htmlFor="after-forwarding">The original message</Label>
               <Select
                 value={action}
                 onValueChange={(v) => v && setAction(v)}
-                items={{
-                  keep: "Keep in inbox (recommended)",
-                  archive: "Archive original",
-                  trash: "Move to trash",
-                  markRead: "Mark as read",
-                }}
+                items={ACTION_LABELS}
               >
-                <SelectTrigger>
+                <SelectTrigger id="after-forwarding">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="keep">
-                    Keep in inbox (recommended)
-                  </SelectItem>
-                  <SelectItem value="archive">Archive original</SelectItem>
-                  <SelectItem value="trash">Move to trash</SelectItem>
-                  <SelectItem value="markRead">Mark as read</SelectItem>
+                  {Object.entries(ACTION_LABELS).map(([value, label]) => (
+                    <SelectItem key={value} value={value}>
+                      {label}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
-              <p className="text-xs text-muted-foreground">
-                What happens to the original email in the source mailbox after
-                it&apos;s forwarded.
-              </p>
             </div>
 
             {isExternal && (
               <Alert variant="destructive">
-                <AlertTriangle className="h-4 w-4 text-danger" />
+                <AlertTriangle />
                 <AlertDescription>
-                  <strong>{targetDomain}</strong> is NOT one of your tenant&apos;s
-                  verified domains. Forwarding email outside your tenant can
-                  leak data.
+                  <strong>{targetDomain}</strong> is not one of this
+                  tenant&apos;s verified domains. Forwarding mail outside the
+                  organisation can leak data.
                 </AlertDescription>
               </Alert>
             )}
 
-            <Alert variant="info">
-              <Info className="h-4 w-4 text-info" />
-              <AlertDescription>
-                This sets up forwarding for <strong>new</strong> incoming email
-                only. Existing emails are not transferred. For existing mail
-                migration, use Google&apos;s Data Migration Service in the Admin
-                Console.
-              </AlertDescription>
-            </Alert>
+            <p className="text-sm text-muted-foreground">
+              Only new mail is forwarded. Mail already in the mailbox stays
+              where it is.
+            </p>
 
             <Button
-              className="w-full"
-              size="lg"
               onClick={() => {
                 setMessage(null);
+                setDialogError(null);
                 setConfirmOpen(true);
               }}
               disabled={!sourceUser || !targetUser}
             >
-              <ArrowRightLeft className="mr-2 h-4 w-4" />
-              Review &amp; Set Up Forwarding
+              <ArrowRightLeft />
+              Review &amp; set up forwarding
             </Button>
           </CardContent>
         </Card>
-      </div>
+      </PageBody>
 
       {sourceUser && targetUser && (
         <ConfirmActionDialog
           open={confirmOpen}
           onOpenChange={(o) => !loading && setConfirmOpen(o)}
-          title="Enable email forwarding"
-          summary={`All incoming mail to ${sourceUser} will be auto-forwarded to ${targetUser}.`}
+          title="Set up forwarding"
+          summary={`All new mail to ${sourceUser} will be forwarded to ${targetUser}.`}
           tenant={tenant ? { name: tenant.name, adminEmail: tenant.adminEmail } : null}
           severity={isExternal ? "high" : "medium"}
           confirmPhrase={isExternal ? targetUser : undefined}
-          confirmLabel={isExternal ? "Forward externally" : "Enable forwarding"}
+          confirmLabel={
+            dialogError
+              ? "Try again"
+              : isExternal
+                ? "Forward outside the organisation"
+                : "Set up forwarding"
+          }
           busy={loading}
+          error={dialogError}
           changes={[
-            { label: "Source mailbox", after: sourceUser },
+            { label: "Forward from", after: sourceUser },
             {
               label: "Forward to",
               after: targetUser,
               emphasis: isExternal,
             },
             {
-              label: "After forwarding",
+              label: "The original message",
               after: ACTION_LABELS[action] ?? action,
             },
             {
-              label: "Scope",
-              after: "Applies to NEW incoming mail only — existing mail is not moved",
+              label: "Applies to",
+              after: "New mail only. To move existing mail, use the data migration service in the Admin console.",
             },
           ]}
           warnings={
             isExternal ? (
               <>
-                <strong>{targetDomain}</strong> is OUTSIDE your verified tenant
-                domains. Every future email to {sourceUser} will be sent to an
-                external address. Confirm this is intentional and authorised.
+                <strong>{targetDomain}</strong> is outside this tenant&apos;s
+                verified domains: every future message to {sourceUser} will
+                leave the organisation. Type the address to confirm.
               </>
             ) : null
           }
