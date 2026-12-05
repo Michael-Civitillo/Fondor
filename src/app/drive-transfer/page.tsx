@@ -3,6 +3,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Card,
+  CardAction,
   CardContent,
   CardDescription,
   CardHeader,
@@ -12,8 +13,11 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
-import { PageHeader } from "@/components/page-header";
+import { Checkbox } from "@/components/ui/checkbox";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { EmptyState } from "@/components/empty-state";
+import { MoreInfo } from "@/components/more-info";
+import { FeedbackAlert } from "@/components/feedback-alert";
 import {
   ArrowRight,
   ArrowRightLeft,
@@ -21,13 +25,11 @@ import {
   Folder,
   FolderOpen,
   ChevronRight,
-  ChevronDown,
   Loader2,
   RefreshCw,
-  CheckCircle2,
-  XCircle,
   StopCircle,
 } from "lucide-react";
+import { cn } from "@/lib/utils";
 import {
   tfetch,
   useCurrentTenant,
@@ -92,6 +94,8 @@ type TreeRow =
 // dialog instead of aborting the first chunk after it.
 const FOLDER_SELECTION_CAP = 100;
 
+// The most failed items the progress panel keeps and lists.
+const ERROR_LIST_CAP = 200;
 
 const newNode = (
   f: { id: string; name: string },
@@ -224,7 +228,7 @@ export default function DriveTransfer() {
       const data = await res.json();
       if (!isCurrent()) return;
       if (!data.success) {
-        setError(data.error || "Failed to load Drive folders");
+        setError(data.error || "The Drive folders could not be loaded.");
         return;
       }
       const payload = data.data as FolderListResponse;
@@ -240,7 +244,7 @@ export default function DriveTransfer() {
       setTreeUser(user);
     } catch {
       if (!isCurrent()) return;
-      setError("Failed to connect to the API");
+      setError("Could not reach the server.");
     } finally {
       // Only the latest load owns the spinner: a superseded load must not
       // clear it (or post an error) while the newer one is still in flight.
@@ -269,7 +273,7 @@ export default function DriveTransfer() {
       const data = await res.json();
       if (!isCurrent()) return;
       if (!data.success) {
-        setError(data.error || "Failed to load Drive folders");
+        setError(data.error || "The Drive folders could not be loaded.");
         return;
       }
       const payload = data.data as FolderListResponse;
@@ -291,7 +295,7 @@ export default function DriveTransfer() {
       setRootNextToken(payload.nextPageToken);
     } catch {
       if (!isCurrent()) return;
-      setError("Failed to connect to the API");
+      setError("Could not reach the server.");
     } finally {
       if (seq === loadSeq.current) setRootLoading(false);
     }
@@ -330,7 +334,7 @@ export default function DriveTransfer() {
         const data = await res.json();
         if (!isCurrent()) return;
         if (!data.success) {
-          setError(data.error || "Failed to load subfolders");
+          setError(data.error || "The subfolders could not be loaded.");
           stopLoading();
           return;
         }
@@ -354,7 +358,7 @@ export default function DriveTransfer() {
         });
       } catch {
         if (!isCurrent()) return;
-        setError("Failed to connect to the API");
+        setError("Could not reach the server.");
         stopLoading();
       }
     },
@@ -483,7 +487,7 @@ export default function DriveTransfer() {
     }
     if (!alive.current) return;
     if (tenantIdRef.current !== pinnedTenantId) {
-      setDialogError("The tenant changed — load the Drive again.");
+      setDialogError("The tenant changed. Load the Drive again.");
       return;
     }
     busyRef.current = true;
@@ -528,7 +532,7 @@ export default function DriveTransfer() {
     try {
       while (true) {
         if (cancelRef.current) {
-          aborted = "Cancelled before next chunk";
+          aborted = "cancelled";
           break;
         }
         chunkIndex++;
@@ -559,18 +563,18 @@ export default function DriveTransfer() {
           // An abort is the operator cancelling (or leaving the page), not a
           // network failure. The server finishes the chunk it was given, which
           // the "some items may already have been transferred" note covers.
-          aborted = ac.signal.aborted ? "Cancelled" : "Network error";
+          aborted = ac.signal.aborted ? "cancelled" : "could not reach the server";
           break;
         }
         let data;
         try {
           data = await res.json();
         } catch {
-          aborted = `Server returned a non-JSON response (HTTP ${res.status})`;
+          aborted = `the server gave an answer that could not be read (HTTP ${res.status})`;
           break;
         }
         if (!data.success) {
-          aborted = data.error || "Transfer failed";
+          aborted = data.error || "the transfer failed";
           break;
         }
         const p = data.data as TransferProgress;
@@ -583,7 +587,7 @@ export default function DriveTransfer() {
           errors: [
             ...(prev?.errors ?? []),
             ...p.errors,
-          ].slice(0, 200),
+          ].slice(0, ERROR_LIST_CAP),
           chunks: chunkIndex,
           done: p.nextCursor === null,
         }));
@@ -603,7 +607,7 @@ export default function DriveTransfer() {
     if (aborted) {
       setCompletion({
         tone: "error",
-        message: `Transfer halted${where}: ${aborted}. Some items may already have been transferred — re-select and re-run to continue.`,
+        message: `Transfer stopped${where}: ${aborted.replace(/\.$/, "")}. Some items may already have been transferred. Run it again to carry on.`,
       });
       return;
     }
@@ -612,19 +616,20 @@ export default function DriveTransfer() {
     setCompletion({
       tone: hadErrors ? "error" : "success",
       message: hadErrors
-        ? `Done${where} with ${totalErrors.length} per-item error${totalErrors.length === 1 ? "" : "s"}. See the list below for details.`
-        : `Ownership transfer complete across the selected folders${where}.`,
+        ? `Finished${where}, but ${totalErrors.length.toLocaleString()} item${totalErrors.length === 1 ? "" : "s"} could not be transferred. They are listed below.`
+        : `Transfer complete${where}.`,
     });
   }
 
   const changes: DiffRow[] = [
     {
-      label: "Source user",
-      after: treeUser ?? "",
+      label: "Current owner",
+      before: `${treeUser ?? ""} owns the items`,
+      after: `${treeUser ?? ""} keeps edit access`,
     },
     {
-      label: "Target user (new owner)",
-      after: toUser.trim(),
+      label: "New owner",
+      after: `${toUser.trim()} becomes the owner`,
       emphasis: true,
     },
     {
@@ -635,68 +640,65 @@ export default function DriveTransfer() {
           : `${selectedNames.slice(0, 5).join(", ")} … +${selectedNames.length - 5} more`,
     },
     {
-      label: "Scope",
+      label: "What is transferred",
       after:
-        "The selected folders, every subfolder, and every file inside (recursively) — only items currently owned by the source user. Drive does NOT inherit owner permissions, so each item is transferred individually.",
+        "The selected folders, every subfolder and every file inside them, where the current owner owns the item. Drive does not pass ownership down from a folder, so each item is transferred one at a time.",
       emphasis: true,
     },
   ];
 
+  const errorsCapped = (progress?.errors.length ?? 0) >= ERROR_LIST_CAP;
+  const switchedAway =
+    !!runInfo?.tenantName && !!tenant && tenant.name !== runInfo.tenantName;
+
   return (
     <>
       <PageHeader
-        title="Drive Folder Transfer"
-        description="Pick folders from a user's Drive and transfer ownership of each folder and everything inside it (recursively) to another user in the same tenant."
+        title="Drive Transfer"
+        description="Transfer ownership of a user's Drive folders, and everything inside them, to another user in the same tenant."
       />
 
-      {error && (
-        <Alert variant="destructive" className="mb-6">
-          <XCircle className="h-4 w-4 text-danger" />
-          <AlertDescription>
-            {error}
-          </AlertDescription>
-        </Alert>
-      )}
+      <PageBody width="narrow">
+        <FeedbackAlert message={error ? { type: "error", text: error } : null} />
+        <FeedbackAlert
+          message={
+            completion
+              ? {
+                  type: completion.tone === "success" ? "success" : "warning",
+                  text: completion.message,
+                }
+              : null
+          }
+        />
 
-      {completion && (
-        <Alert
-          variant={completion.tone === "success" ? "success" : "warning"}
-          className="mb-6"
-        >
-          {completion.tone === "success" ? <CheckCircle2 /> : <AlertTriangle />}
-          <AlertDescription>{completion.message}</AlertDescription>
-        </Alert>
-      )}
-
-      <div className="max-w-4xl space-y-6">
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <ArrowRightLeft className="h-5 w-5" />
+              <ArrowRightLeft />
               Users
             </CardTitle>
-            <CardDescription>
-              Both users must already exist in this tenant. Drive only permits
-              ownership transfers within the same Google Workspace
-              organization.
-            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
-            <div className="flex items-end gap-4 flex-wrap">
-              <div className="flex-1 min-w-[200px] space-y-2">
+            <div className="flex items-end gap-4">
+              <div className="flex-1 space-y-2">
                 <Label htmlFor="fromUser">Current owner</Label>
                 <Input
                   id="fromUser"
                   placeholder="departing@yourdomain.com"
                   value={fromUser}
                   onChange={(e) => setFromUser(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && fromUser.trim() && !rootLoading && !busy) {
+                      void loadRoot();
+                    }
+                  }}
                   disabled={busy}
                 />
               </div>
-              <div className="pb-2">
-                <ArrowRight className="h-5 w-5 text-muted-foreground" />
+              <div className="pb-2.5">
+                <ArrowRight aria-hidden className="size-4 text-muted-foreground" />
               </div>
-              <div className="flex-1 min-w-[200px] space-y-2">
+              <div className="flex-1 space-y-2">
                 <Label htmlFor="toUser">New owner</Label>
                 <Input
                   id="toUser"
@@ -708,58 +710,44 @@ export default function DriveTransfer() {
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
-              <Button
-                onClick={() => void loadRoot()}
-                disabled={!fromUser.trim() || rootLoading || busy}
-              >
-                {rootLoading ? (
-                  <Loader2 className="h-4 w-4 animate-spin mr-1.5" />
-                ) : (
-                  <RefreshCw className="h-4 w-4 mr-1.5" />
-                )}
-                {rootIds === null || treeIsStale ? "Load Drive" : "Reload Drive"}
-              </Button>
-              {selected.size > 0 && (
-                <Badge variant="outline" className="text-xs">
-                  {selected.size} folder{selected.size === 1 ? "" : "s"} selected
-                </Badge>
-              )}
-            </div>
+            <Button
+              variant="secondary"
+              onClick={() => void loadRoot()}
+              disabled={!fromUser.trim() || rootLoading || busy}
+            >
+              {rootLoading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+              {rootIds === null || treeIsStale ? "Load Drive" : "Reload Drive"}
+            </Button>
           </CardContent>
         </Card>
 
         {rootIds !== null && (
           <Card>
             <CardHeader>
-              <CardTitle>
-                Pick folders to transfer
-              </CardTitle>
+              <CardTitle>Pick folders to transfer</CardTitle>
               <CardDescription>
-                Click <ChevronRight className="inline h-3 w-3" /> to expand a
-                folder. Check a folder to include it AND everything inside it.
-                Only folders owned by {treeUser ?? "the source user"} are shown.
+                Ticking a folder includes everything inside it. Only folders
+                owned by {treeUser ?? "the current owner"} are shown.
               </CardDescription>
             </CardHeader>
-            <CardContent>
+            <CardContent className="space-y-4">
               {treeIsStale && (
-                <Alert variant="warning" className="mb-4">
-                  <AlertTriangle className="h-4 w-4 text-warning" />
+                <Alert variant="warning">
+                  <AlertTriangle />
                   <AlertDescription>
                     This is {treeUser}&apos;s Drive. Load the Drive again to
-                    pick folders from {fromUser.trim() || "the new owner"}.
+                    pick folders from {fromUser.trim() || "someone else"}.
                   </AlertDescription>
                 </Alert>
               )}
               {rootIds.length === 0 ? (
-                <div className="text-center py-8 text-sm text-muted-foreground">
-                  No owned folders found at the root of My Drive for{" "}
-                  {treeUser}.
-                </div>
+                <EmptyState>
+                  {treeUser} owns no folders at the top of My Drive.
+                </EmptyState>
               ) : (
-                <div className="rounded-md border bg-muted/20">
-                  <div className="text-xs uppercase tracking-wide text-muted-foreground px-3 py-2 border-b flex items-center gap-2">
-                    <FolderOpen className="h-3.5 w-3.5" />
+                <div className="rounded-lg border bg-muted/20">
+                  <div className="flex items-center gap-2 border-b px-3 py-2 text-xs font-medium text-muted-foreground">
+                    <FolderOpen aria-hidden className="size-3.5" />
                     My Drive
                   </div>
                   <div className="p-2">
@@ -778,15 +766,16 @@ export default function DriveTransfer() {
                       ) : row.kind === "empty" ? (
                         <div
                           key={row.key}
-                          className="text-xs text-muted-foreground py-1"
-                          style={{ paddingLeft: `${row.depth * 14 + 24}px` }}
+                          className="py-1 text-xs text-muted-foreground"
+                          style={{ paddingLeft: `${row.depth * 14 + 38}px` }}
                         >
-                          (no owned subfolders)
+                          No owned subfolders
                         </div>
                       ) : (
                         <div
                           key={row.key}
-                          style={{ paddingLeft: `${row.depth * 14 + 24}px` }}
+                          className="py-1"
+                          style={{ paddingLeft: `${row.depth * 14 + 38}px` }}
                         >
                           <Button
                             size="xs"
@@ -800,7 +789,7 @@ export default function DriveTransfer() {
                             }
                           >
                             {row.node.loadingChildren ? (
-                              <Loader2 className="h-3 w-3 mr-1 animate-spin" />
+                              <Loader2 className="animate-spin" />
                             ) : null}
                             Load more
                           </Button>
@@ -816,41 +805,46 @@ export default function DriveTransfer() {
                         onClick={() => void loadMoreRoot()}
                         disabled={rootLoading || busy || treeIsStale}
                       >
-                        {rootLoading ? (
-                          <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-                        ) : null}
-                        Load more root folders
+                        {rootLoading ? <Loader2 className="animate-spin" /> : null}
+                        Load more
                       </Button>
                     </div>
                   )}
                 </div>
               )}
 
-              <Alert variant="warning" className="mt-4">
-                <AlertTriangle className="h-4 w-4 text-warning" />
-                <AlertDescription>
-                  Drive does not inherit ownership: each file and subfolder is
-                  transferred individually. After the transfer, the source
-                  user keeps writer (edit) access to every item — Drive demotes
-                  them automatically rather than removing access.
-                </AlertDescription>
-              </Alert>
-
               {overSelectionCap && (
-                <Alert variant="destructive" className="mt-4">
-                  <AlertTriangle className="h-4 w-4 text-danger" />
+                <Alert variant="destructive">
+                  <AlertTriangle />
                   <AlertDescription>
-                    You&apos;ve selected {selected.size} folders — the maximum
-                    per run is {FOLDER_SELECTION_CAP}. Unselect{" "}
-                    {selected.size - FOLDER_SELECTION_CAP} before transferring
-                    (each selected folder includes everything inside it).
+                    You have ticked {selected.size} folders, and one run takes
+                    at most {FOLDER_SELECTION_CAP}. Untick{" "}
+                    {selected.size - FOLDER_SELECTION_CAP} to continue. A
+                    ticked folder already includes everything inside it.
                   </AlertDescription>
                 </Alert>
               )}
 
-              <div className="mt-4 flex items-center gap-3 flex-wrap">
+              <div className="space-y-2">
+                <p className="text-sm text-muted-foreground">
+                  The current owner keeps edit access to everything that is
+                  transferred.
+                </p>
+                <MoreInfo label="How the transfer works">
+                  <p>
+                    Drive does not pass ownership down from a folder, so each
+                    subfolder and file is transferred one at a time. Anything
+                    the current owner does not own is skipped.
+                  </p>
+                  <p>
+                    Drive makes the current owner an editor of each item
+                    instead of removing them.
+                  </p>
+                </MoreInfo>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
                 <Button
-                  size="lg"
                   onClick={() => {
                     setError(null);
                     setCompletion(null);
@@ -859,18 +853,22 @@ export default function DriveTransfer() {
                   }}
                   disabled={!canConfirm}
                 >
-                  <ArrowRightLeft className="mr-2 h-4 w-4" />
+                  <ArrowRightLeft />
                   Review &amp; transfer ownership
                 </Button>
                 {selected.size > 0 && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setSelected(new Set())}
-                    disabled={busy}
-                  >
-                    Clear selection
-                  </Button>
+                  <>
+                    <Button
+                      variant="outline"
+                      onClick={() => setSelected(new Set())}
+                      disabled={busy}
+                    >
+                      Clear selection
+                    </Button>
+                    <span className="text-sm text-muted-foreground">
+                      {selected.size} folder{selected.size === 1 ? "" : "s"} selected
+                    </span>
+                  </>
                 )}
               </div>
             </CardContent>
@@ -881,28 +879,8 @@ export default function DriveTransfer() {
           <Card>
             <CardHeader>
               <CardTitle className="flex items-center gap-2">
-                {busy ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : progress.errors.length > 0 ? (
-                  <AlertTriangle className="h-4 w-4 text-warning" />
-                ) : (
-                  <CheckCircle2 className="h-4 w-4 text-success" />
-                )}
+                {busy && <Loader2 className="animate-spin" />}
                 Transfer progress
-                {busy && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => {
-                      cancelRef.current = true;
-                      transferAbortRef.current?.abort();
-                    }}
-                    className="ml-auto"
-                  >
-                    <StopCircle className="h-3.5 w-3.5 mr-1.5" />
-                    Cancel
-                  </Button>
-                )}
               </CardTitle>
               <CardDescription>
                 {runInfo && (
@@ -911,41 +889,65 @@ export default function DriveTransfer() {
                     {runInfo.tenantName ? ` in ${runInfo.tenantName}` : ""} ·{" "}
                   </>
                 )}
-                {progress.chunks} chunk{progress.chunks === 1 ? "" : "s"}{" "}
-                processed
-                {progress.done ? " · done" : busy ? " · running…" : " · paused"}
-                {runInfo?.tenantName && tenant && tenant.name !== runInfo.tenantName
-                  ? ` · you have since switched to ${tenant.name}; this transfer ${busy ? "carries on against" : "ran against"} ${runInfo.tenantName}`
-                  : ""}
+                {progress.done ? "Done" : busy ? "Running…" : "Stopped"}
+                {switchedAway &&
+                  `. You have since switched to ${tenant?.name}: this transfer ${busy ? "is still running in" : "ran in"} ${runInfo?.tenantName}.`}
               </CardDescription>
+              {busy && (
+                <CardAction>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      cancelRef.current = true;
+                      transferAbortRef.current?.abort();
+                    }}
+                  >
+                    <StopCircle />
+                    Cancel
+                  </Button>
+                </CardAction>
+              )}
             </CardHeader>
-            <CardContent>
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
-                <StatTile label="Transferred" value={progress.transferred} tone="success" />
-                <StatTile label="Already owned" value={progress.alreadyOwned} tone="neutral" />
-                <StatTile label="Skipped (not owned)" value={progress.notOwned} tone="neutral" />
-                <StatTile label="Errors" value={progress.errors.length} tone={progress.errors.length > 0 ? "error" : "neutral"} />
-              </div>
+            <CardContent className="space-y-4">
+              <p role="status" className="text-sm text-muted-foreground">
+                <span className="font-medium text-foreground">
+                  {progress.transferred.toLocaleString()} transferred
+                </span>
+                {" · "}
+                {progress.alreadyOwned.toLocaleString()} already owned by the
+                new owner · {progress.notOwned.toLocaleString()} skipped
+                (owned by someone else) ·{" "}
+                <span className={progress.errors.length > 0 ? "font-medium text-danger-fg" : undefined}>
+                  {progress.errors.length.toLocaleString()}
+                  {errorsCapped ? " or more" : ""} failed
+                </span>
+              </p>
               {progress.errors.length > 0 && (
                 <div className="space-y-1.5">
                   <p className="text-xs font-medium text-muted-foreground">
-                    Per-item errors (first {Math.min(progress.errors.length, 200)})
+                    Items that could not be transferred
+                    {errorsCapped ? ` (the first ${ERROR_LIST_CAP})` : ""}
                   </p>
-                  <div className="rounded-md border bg-muted/20 max-h-72 overflow-auto">
-                    {progress.errors.slice(0, 200).map((err, i) => (
+                  <div className="max-h-72 overflow-auto rounded-lg border bg-muted/20">
+                    {progress.errors.slice(0, ERROR_LIST_CAP).map((err, i) => (
                       <div
                         key={`${err.id}-${i}`}
-                        className="px-3 py-2 border-b last:border-b-0 text-xs"
+                        className="border-b px-3 py-2 text-xs last:border-b-0"
                       >
-                        <p className="font-medium truncate">
+                        <p
+                          className="truncate font-medium"
+                          title={err.name || undefined}
+                        >
                           {err.name || "(unnamed item)"}
                         </p>
-                        <p className="text-muted-foreground font-mono text-[10px] truncate">
+                        <p
+                          className="truncate font-mono text-[10px] text-muted-foreground"
+                          title={err.id}
+                        >
                           {err.id}
                         </p>
-                        <p className="text-danger-fg mt-0.5">
-                          {err.message}
-                        </p>
+                        <p className="mt-0.5 text-danger-fg">{err.message}</p>
                       </div>
                     ))}
                   </div>
@@ -954,7 +956,7 @@ export default function DriveTransfer() {
             </CardContent>
           </Card>
         )}
-      </div>
+      </PageBody>
 
       <ConfirmActionDialog
         open={confirmOpen}
@@ -964,49 +966,24 @@ export default function DriveTransfer() {
           setConfirmOpen(o);
         }}
         title="Transfer Drive folder ownership"
-        summary={`Transfer ${selected.size} folder${selected.size === 1 ? "" : "s"} (and everything inside) from ${treeUser ?? ""} to ${toUser.trim()}.`}
+        summary={`Transfer ownership of ${selected.size} folder${selected.size === 1 ? "" : "s"}, and everything inside, from ${treeUser ?? ""} to ${toUser.trim()}.`}
         tenant={tenant ? { name: tenant.name, adminEmail: tenant.adminEmail } : null}
         severity="high"
         confirmPhrase={toUser.trim()}
-        confirmLabel="Transfer ownership"
+        confirmLabel={dialogError ? "Try again" : "Transfer ownership"}
         busy={busy}
         changes={changes}
         warnings={
           <span>
-            Ownership transfers are{" "}
-            <strong>not automatically reversible</strong> — the new owner has
-            to transfer them back if needed. Google sends the new owner an
-            email notification per item (Drive does not allow suppressing this
-            for ownership transfers).
+            There is no undo: to reverse this, the new owner has to transfer
+            the items back. Google emails the new owner about each item, and
+            Drive does not let that be switched off.
           </span>
         }
         error={dialogError}
         onConfirm={runTransfer}
       />
     </>
-  );
-}
-
-function StatTile({
-  label,
-  value,
-  tone,
-}: {
-  label: string;
-  value: number;
-  tone: "success" | "neutral" | "error";
-}) {
-  const toneClass =
-    tone === "success"
-      ? "border-success/25 bg-success/8 text-success-fg"
-      : tone === "error"
-        ? "border-danger/25 bg-danger/8 text-danger-fg"
-        : "bg-muted/40";
-  return (
-    <div className={`rounded-md border px-3 py-2 ${toneClass}`}>
-      <p className="text-[11px] uppercase tracking-wide opacity-80">{label}</p>
-      <p className="text-xl font-semibold mt-0.5">{value.toLocaleString()}</p>
-    </div>
   );
 }
 
@@ -1036,35 +1013,33 @@ const FolderRow = memo(function FolderRow({
 }) {
   return (
     <div
-      className="flex items-center gap-1 py-1 rounded hover:bg-muted/40"
+      className="flex items-center gap-1.5 rounded-md hover:bg-muted/40"
       style={{ paddingLeft: `${depth * 14}px` }}
     >
-      <button
-        type="button"
+      <Button
+        variant="ghost"
+        size="icon-sm"
         onClick={() => onToggleExpand(node.id)}
-        className="h-5 w-5 inline-flex items-center justify-center rounded hover:bg-muted disabled:opacity-30"
         aria-label={node.expanded ? "Collapse" : "Expand"}
         disabled={disabled}
       >
         {node.loadingChildren ? (
-          <Loader2 className="h-3 w-3 animate-spin" />
-        ) : node.expanded ? (
-          <ChevronDown className="h-3.5 w-3.5" />
+          <Loader2 className="animate-spin" />
         ) : (
-          <ChevronRight className="h-3.5 w-3.5" />
+          <ChevronRight
+            className={cn("transition-transform", node.expanded && "rotate-90")}
+          />
         )}
-      </button>
-      <input
-        type="checkbox"
+      </Button>
+      <Checkbox
         checked={isSelected}
         onChange={() => onToggleSelected(node.id)}
         disabled={disabled || covered}
         aria-label={`Select ${node.name}`}
-        className="shrink-0"
       />
-      <Folder className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+      <Folder aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
       <span
-        className={`text-sm truncate ${covered ? "text-muted-foreground italic" : ""}`}
+        className={cn("truncate text-sm", covered && "text-muted-foreground italic")}
         title={covered ? "Already covered by a selected parent" : node.name}
       >
         {node.name}

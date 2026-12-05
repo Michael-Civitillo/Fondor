@@ -13,13 +13,12 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Textarea } from "@/components/ui/textarea";
-import { PageHeader } from "@/components/page-header";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { MoreInfo } from "@/components/more-info";
 import { FeedbackAlert, type Feedback } from "@/components/feedback-alert";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 import {
   AlertTriangle,
-  CheckCircle2,
-  Circle,
   Download,
   Eye,
   Loader2,
@@ -27,7 +26,6 @@ import {
   Signature,
   Users,
   X,
-  XCircle,
 } from "lucide-react";
 import { tfetch, useCurrentTenant, tenantPinProblem } from "@/lib/tenant-client";
 import { isValidEmail } from "@/lib/validate-email";
@@ -151,6 +149,8 @@ export default function Signatures() {
   const [recipientsNote, setRecipientsNote] = useState<Feedback | null>(null);
   const [rows, setRows] = useState<Row[]>([]);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  // Why a run could not start, shown in the dialog that asked for it.
+  const [dialogError, setDialogError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const [ran, setRan] = useState(false);
   // Cancel asked for: no new mailbox starts, the ones in flight finish.
@@ -184,6 +184,7 @@ export default function Signatures() {
     setStopping(false);
     setOriginals({});
     setConfirmOpen(false);
+    setDialogError(null);
     setLoadingEveryone(false);
     return () => abortRef.current?.abort();
   }, [tenantId]);
@@ -302,8 +303,7 @@ export default function Signatures() {
     // goes to whichever tenant the server has active.
     const pinProblem = tenantPinProblem(tenantId);
     if (pinProblem) {
-      setConfirmOpen(false);
-      setRecipientsNote({ type: "error", text: pinProblem });
+      setDialogError(pinProblem);
       return;
     }
 
@@ -420,40 +420,52 @@ export default function Signatures() {
   const n = recipients.users.length;
   const canApply = !problem && !recipientsProblem && n > 0 && !running && !loadingEveryone;
 
-  const statusIcon = (s: RowStatus) => {
+  // The export is offered once there is something to export: a row that ran,
+  // or a signature an earlier run replaced.
+  const canExport =
+    (rows.some((r) => r.status !== "pending") || Object.keys(originals).length > 0) &&
+    !running;
+
+  const statusBadge = (s: RowStatus) => {
     switch (s) {
       case "changed":
+        return <Badge variant="success">Replaced</Badge>;
       case "unchanged":
-        return <CheckCircle2 className="h-4 w-4 shrink-0 text-success" />;
+        return <Badge variant="secondary">Already had it</Badge>;
       case "error":
-        return <XCircle className="h-4 w-4 shrink-0 text-danger" />;
+        return <Badge variant="destructive">Failed</Badge>;
       case "unknown":
-        return <AlertTriangle className="h-4 w-4 shrink-0 text-warning" />;
+        return <Badge variant="warning">Outcome unknown</Badge>;
       case "running":
-        return <Loader2 className="h-4 w-4 shrink-0 animate-spin text-info" />;
+        return (
+          <Badge variant="info">
+            <Loader2 className="animate-spin" />
+            Working…
+          </Badge>
+        );
       default:
-        return <Circle className="h-4 w-4 shrink-0 text-muted-foreground/40" />;
+        return <Badge variant="outline">{running ? "Waiting" : "Not run"}</Badge>;
     }
   };
 
   return (
-    <div>
+    <>
       <PageHeader
         title="Email Signatures"
-        description="Write one signature template and give it to everyone, each filled in with that person's own name, job title and phone number from the directory."
+        description="Give everyone the same signature, filled in with each person's own name, job title and phone number."
       />
 
-      <div className="space-y-6">
+      <PageBody>
         <div className="grid gap-6 lg:grid-cols-2">
           <Card data-testid="signature-template-card">
             <CardHeader>
               <CardTitle className="flex items-center gap-2">
-                <Signature className="h-5 w-5" />
+                <Signature />
                 Template
               </CardTitle>
               <CardDescription>
-                Plain lines. A field in double braces is replaced with each
-                person&apos;s own details.
+                A field in double braces is replaced with each person&apos;s
+                own details.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
@@ -472,44 +484,48 @@ export default function Signatures() {
               />
               <div className="flex flex-wrap gap-1.5">
                 {SIGNATURE_FIELDS.map((f) => (
-                  <button
+                  <Button
                     key={f.key}
-                    type="button"
+                    variant="outline"
+                    size="xs"
                     disabled={running}
                     onClick={() => insertField(f.key)}
-                    className="rounded-md border bg-background px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
                     title={`Insert {{${f.key}}}`}
                   >
                     + {f.label}
-                  </button>
+                  </Button>
                 ))}
               </div>
-              {problem ? (
-                <p className="text-xs text-danger-fg" data-testid="signature-template-problem">
-                  {problem}
-                </p>
-              ) : (
-                <p className="text-xs text-muted-foreground">
-                  A line is left out for anyone who has nothing for it, so a
-                  person with no phone number gets no empty line. Put{" "}
-                  <code className="font-mono">**</code>
-                  {" "}either side of text to make it bold. Web and email addresses become links. Job title,
-                  department and phone come from each person&apos;s directory
-                  profile in the Admin console.
-                </p>
+              {problem && (
+                <div data-testid="signature-template-problem">
+                  <FeedbackAlert message={{ type: "error", text: problem }} />
+                </div>
               )}
+              <MoreInfo label="Formatting help">
+                <p>
+                  A line is left out for anyone who has nothing for it, so a
+                  person with no phone number gets no empty line.
+                </p>
+                <p>
+                  Put <code className="font-mono">**</code> either side of text
+                  to make it bold. Web and email addresses become links.
+                </p>
+                <p>
+                  Job title, department and phone come from each person&apos;s
+                  directory profile in the Admin console.
+                </p>
+              </MoreInfo>
             </CardContent>
           </Card>
 
           <Card data-testid="signature-preview-card">
             <CardHeader>
               <CardTitle className="flex items-center gap-2">
-                <Eye className="h-5 w-5" />
+                <Eye />
                 Try it on one person
               </CardTitle>
               <CardDescription>
-                Shows what they would get next to what they have. Changes
-                nothing.
+                Shows what they would get, without changing anything.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -529,7 +545,7 @@ export default function Signatures() {
                   onClick={() => void runPreview()}
                   disabled={previewing || !!problem || !previewUser.trim()}
                 >
-                  {previewing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Eye className="h-4 w-4" />}
+                  {previewing ? <Loader2 className="animate-spin" /> : <Eye />}
                   Preview
                 </Button>
               </div>
@@ -576,12 +592,12 @@ export default function Signatures() {
         <Card data-testid="signature-apply-card">
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <Users className="h-5 w-5" />
+              <Users />
               Apply it
             </CardTitle>
             <CardDescription>
               Replaces the signature on the address each person normally sends
-              from. They can still change it themselves afterwards.
+              from. They can change it themselves afterwards.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -597,8 +613,9 @@ export default function Signatures() {
                 }}
                 disabled={running || loadingEveryone}
                 placeholder={"jane@yourdomain.com\nsam@yourdomain.com"}
-                className="font-mono text-xs"
+                className="max-h-64 font-mono text-xs"
                 spellCheck={false}
+                aria-invalid={!!recipientsProblem}
               />
               <div className="flex flex-wrap items-center gap-2">
                 <Button
@@ -607,79 +624,72 @@ export default function Signatures() {
                   onClick={() => void addEveryone()}
                   disabled={running || loadingEveryone}
                 >
-                  {loadingEveryone ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Users className="h-4 w-4" />
-                  )}
+                  {loadingEveryone ? <Loader2 className="animate-spin" /> : <Users />}
                   Use everyone with a mailbox
                 </Button>
-                <p className="text-xs text-muted-foreground">
-                  One address per line.{" "}
-                  {n > 0 && `${n.toLocaleString()} ${n === 1 ? "mailbox" : "mailboxes"} listed.`}
-                </p>
+                <p className="text-xs text-muted-foreground">One address per line.</p>
               </div>
               <FeedbackAlert message={recipientsNote} />
               {recipientsProblem && (
-                <p className="text-xs text-danger-fg" data-testid="signature-recipients-problem">
-                  {recipientsProblem}
-                </p>
+                <div data-testid="signature-recipients-problem">
+                  <FeedbackAlert message={{ type: "error", text: recipientsProblem }} />
+                </div>
               )}
             </div>
 
             <div className="flex flex-wrap gap-2">
-              <Button onClick={() => setConfirmOpen(true)} disabled={!canApply}>
-                {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+              <Button
+                onClick={() => {
+                  setDialogError(null);
+                  setConfirmOpen(true);
+                }}
+                disabled={!canApply}
+              >
+                {running ? <Loader2 className="animate-spin" /> : <Play />}
                 {`Review & apply to ${n.toLocaleString()} ${n === 1 ? "mailbox" : "mailboxes"}`}
               </Button>
               {running && (
                 <Button variant="outline" onClick={cancelRun} disabled={stopping}>
-                  <X className="h-4 w-4" />
+                  <X />
                   {stopping ? "Stopping after the mailboxes in progress…" : "Cancel"}
                 </Button>
               )}
-              {(rows.some((r) => r.status !== "pending") || Object.keys(originals).length > 0) &&
-                !running && (
-                <Button variant="secondary" onClick={exportResults}>
-                  <Download className="h-4 w-4" />
+              {canExport && (
+                <Button variant="outline" onClick={exportResults}>
+                  <Download />
                   Export results CSV
                 </Button>
               )}
             </div>
+            {canExport && Object.keys(originals).length > 0 && (
+              <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
+                <AlertTriangle aria-hidden className="mt-px size-3.5 shrink-0 text-warning" />
+                The export holds the only copy of the signatures that were
+                replaced. It is lost when you leave this page.
+              </p>
+            )}
 
             {rows.length > 0 && (
               <div className="space-y-2" data-testid="signature-results">
                 <p role="status" className="text-sm text-muted-foreground" data-testid="signature-status">
                   {running
-                    ? `Working... ${(rows.length - count("pending") - count("running")).toLocaleString()} of ${rows.length.toLocaleString()}`
+                    ? `Working… ${(rows.length - count("pending") - count("running")).toLocaleString()} of ${rows.length.toLocaleString()}`
                     : ran
                       ? `${count("pending") > 0 ? "Stopped early. " : "Done. "}${count("changed")} replaced · ${count("unchanged")} already had it · ${count("error")} failed${
                           count("unknown") > 0 ? ` · ${count("unknown")} outcome unknown` : ""
                         }${count("pending") > 0 ? ` · ${count("pending")} not run` : ""}`
                       : ""}
                 </p>
-                {Object.keys(originals).length > 0 && !running && (
-                  <p className="text-xs text-muted-foreground">
-                    The export includes the signature each person had before
-                    this page first replaced it, from every run since the page
-                    opened, in case one needs putting back. It is only kept
-                    until you leave this page.
-                  </p>
-                )}
                 <div className="space-y-1.5">
                   {rows.map((r) => (
                     <div
                       key={r.user}
                       className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border bg-muted/30 px-3 py-2"
                     >
-                      {statusIcon(r.status)}
                       <span className="min-w-0 flex-1 text-sm break-all">{r.user}</span>
-                      {r.status === "changed" && <Badge variant="success">Replaced</Badge>}
-                      {r.status === "unchanged" && <Badge variant="secondary">Already had it</Badge>}
-                      {r.status === "error" && <Badge variant="destructive">Failed</Badge>}
-                      {r.status === "unknown" && <Badge variant="warning">Outcome unknown</Badge>}
+                      {statusBadge(r.status)}
                       {r.error && (
-                        <span className="basis-full pl-7 text-xs text-danger break-words">
+                        <span className="basis-full text-xs text-danger-fg break-words">
                           {r.error}
                         </span>
                       )}
@@ -690,7 +700,7 @@ export default function Signatures() {
             )}
           </CardContent>
         </Card>
-      </div>
+      </PageBody>
 
       <ConfirmActionDialog
         open={confirmOpen}
@@ -700,8 +710,9 @@ export default function Signatures() {
         tenant={tenant ? { name: tenant.name, adminEmail: tenant.adminEmail } : null}
         severity="high"
         confirmPhrase={`APPLY ${n}`}
-        confirmLabel="Replace signatures"
+        confirmLabel={dialogError ? "Try again" : "Replace signatures"}
         busy={running}
+        error={dialogError}
         onConfirm={run}
         changes={[
           { label: "Mailboxes", after: n.toLocaleString(), emphasis: true },
@@ -719,6 +730,6 @@ export default function Signatures() {
           </p>
         }
       />
-    </div>
+    </>
   );
 }

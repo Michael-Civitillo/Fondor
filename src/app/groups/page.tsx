@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import {
   Card,
   CardContent,
@@ -21,9 +22,12 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { PageHeader } from "@/components/page-header";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { EmptyState } from "@/components/empty-state";
 import { FeedbackAlert } from "@/components/feedback-alert";
 import {
+  AlertTriangle,
   Users,
   Loader2,
   Search,
@@ -32,6 +36,7 @@ import {
   ChevronRight,
 } from "lucide-react";
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
+import { cn } from "@/lib/utils";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 
 interface GroupSummary {
@@ -51,6 +56,28 @@ interface GroupMember {
 }
 
 const ROLES = ["MEMBER", "MANAGER", "OWNER"] as const;
+
+/** Google's role names as the page shows them. */
+const ROLE_LABELS: Record<string, string> = {
+  MEMBER: "Member",
+  MANAGER: "Manager",
+  OWNER: "Owner",
+};
+
+const roleLabel = (role: string) => ROLE_LABELS[role] ?? role;
+
+const ROLE_BADGES: Record<string, "outline" | "warning" | "accent"> = {
+  MEMBER: "outline",
+  MANAGER: "warning",
+  OWNER: "accent",
+};
+
+/** What a member is, when it is not one person inside the organisation. */
+const TYPE_LABELS: Record<string, string> = {
+  GROUP: "Group",
+  CUSTOMER: "Everyone in the organisation",
+  EXTERNAL: "External",
+};
 
 /** An add as it stood when its confirmation opened. */
 interface PendingAdd {
@@ -89,6 +116,8 @@ export default function Groups() {
     group: string;
     member: string;
   } | null>(null);
+  // A failed removal is shown in the dialog that started it, like a failed add.
+  const [removeError, setRemoveError] = useState<string | null>(null);
   // Tenant's verified domains (aliases included), for flagging an outside
   // member. null = not loaded / lookup failed → treated as outside, the same
   // fail-safe the server's gate uses.
@@ -143,6 +172,7 @@ export default function Groups() {
     setPendingAdd(null);
     setAddError(null);
     setConfirmRemoveTarget(null);
+    setRemoveError(null);
     setVerifiedDomains(null);
     tfetch("/api/admin/domains", {}, tenantId)
       .then((r) => r.json())
@@ -207,7 +237,7 @@ export default function Groups() {
         });
       }
     } catch {
-      setMessage({ type: "error", text: "Failed to connect to the API" });
+      setMessage({ type: "error", text: "Could not reach the server." });
     } finally {
       setGroupsLoading(false);
     }
@@ -243,7 +273,7 @@ export default function Groups() {
         });
       }
     } catch {
-      setMessage({ type: "error", text: "Failed to connect to the API" });
+      setMessage({ type: "error", text: "Could not reach the server." });
     } finally {
       setMembersLoading(false);
     }
@@ -303,9 +333,9 @@ export default function Groups() {
           type: "success",
           text: result.data?.alreadyMember
             ? result.data?.roleChanged
-              ? `${p.member} was already a member of ${p.group} — role changed from ${result.data?.previousRole ?? "?"} to ${p.role}`
+              ? `${p.member} was already a member of ${p.group}. Role changed from ${result.data?.previousRole ? roleLabel(result.data.previousRole) : "?"} to ${roleLabel(p.role)}`
               : `${p.member} was already a member of ${p.group}`
-            : `Added ${p.member} to ${p.group} as ${p.role}`,
+            : `Added ${p.member} to ${p.group} as ${roleLabel(p.role).toLowerCase()}`,
         });
       } else {
         // Stay in the dialog: that is where the operator is looking.
@@ -313,7 +343,7 @@ export default function Groups() {
       }
     } catch {
       if (tenantIdRef.current !== pinnedTenantId) return;
-      setAddError("Failed to connect to the API");
+      setAddError("Could not reach the server.");
     } finally {
       setAdding(false);
     }
@@ -322,6 +352,7 @@ export default function Groups() {
   const removeMember = async (group: string, member: string) => {
     setRemoving(`${group}:${member}`);
     setMessage(null);
+    setRemoveError(null);
     try {
       const res = await tfetch(
         "/api/admin/groups/members",
@@ -352,15 +383,11 @@ export default function Groups() {
             : `${member} was not a member of ${group}`,
         });
       } else {
-        setConfirmRemoveTarget(null);
-        setMessage({
-          type: "error",
-          text: result.error || "Failed to remove group member",
-        });
+        // Stay in the dialog: that is where the operator is looking.
+        setRemoveError(result.error || "Failed to remove group member");
       }
     } catch {
-      setConfirmRemoveTarget(null);
-      setMessage({ type: "error", text: "Failed to connect to the API" });
+      setRemoveError("Could not reach the server.");
     } finally {
       setRemoving(null);
     }
@@ -404,7 +431,7 @@ export default function Groups() {
         });
       }
     } catch {
-      setMessage({ type: "error", text: "Failed to connect to the API" });
+      setMessage({ type: "error", text: "Could not reach the server." });
     } finally {
       setUserGroupsLoading(false);
     }
@@ -414,13 +441,6 @@ export default function Groups() {
   const addNeedsTyping =
     !!pendingAdd && (pendingAdd.external || pendingAdd.role === "OWNER");
 
-  const roleBadgeClass = (role: string) =>
-    role === "OWNER"
-      ? "border-danger/40 text-danger-fg"
-      : role === "MANAGER"
-        ? "border-warning/40 text-warning-fg"
-        : "";
-
   return (
     <>
       <PageHeader
@@ -428,344 +448,378 @@ export default function Groups() {
         description="Browse groups, manage their members, and see every group a user belongs to."
       />
 
-      <FeedbackAlert message={message} className="mb-6" />
+      <PageBody>
+        <FeedbackAlert message={message} />
 
-      <Tabs defaultValue="browse">
-        <TabsList className="mb-4">
-          <TabsTrigger value="browse">Browse groups</TabsTrigger>
-          <TabsTrigger value="memberships">User memberships</TabsTrigger>
-        </TabsList>
+        <Tabs defaultValue="browse" className="gap-4">
+          <TabsList>
+            <TabsTrigger value="browse">Browse groups</TabsTrigger>
+            <TabsTrigger value="memberships">User memberships</TabsTrigger>
+          </TabsList>
 
-        <TabsContent value="browse">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <TabsContent value="browse">
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+              <Card>
+                <CardHeader>
+                  <CardTitle className="flex items-center gap-2">
+                    <Users />
+                    Groups
+                  </CardTitle>
+                  <CardDescription>
+                    Leave the search empty to list every group, or narrow it
+                    with <code className="text-xs">email:eng-*</code> or{" "}
+                    <code className="text-xs">name:contractors</code>.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <div className="flex gap-2">
+                    <Input
+                      aria-label="Search groups"
+                      placeholder="Search groups (optional)"
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !groupsLoading) {
+                          void loadGroups(false);
+                        }
+                      }}
+                    />
+                    <Button
+                      variant="secondary"
+                      onClick={() => loadGroups(false)}
+                      disabled={groupsLoading}
+                    >
+                      {groupsLoading ? <Loader2 className="animate-spin" /> : <Search />}
+                      Search
+                    </Button>
+                  </div>
+
+                  {groups.length === 0 ? (
+                    <EmptyState>
+                      {groupsSearched && !groupsLoading
+                        ? "No groups found."
+                        : "Search to list groups."}
+                    </EmptyState>
+                  ) : (
+                    <div className="space-y-2">
+                      {groups.map((g) => (
+                        <button
+                          key={g.email}
+                          type="button"
+                          aria-current={selectedGroup === g.email ? "true" : undefined}
+                          onClick={() => loadMembers(g.email, false)}
+                          className={cn(
+                            "flex w-full items-center justify-between gap-3 rounded-lg border p-3 text-left outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/40",
+                            selectedGroup === g.email
+                              ? "border-primary bg-primary/5"
+                              : "bg-muted/30 hover:bg-muted/60"
+                          )}
+                        >
+                          <div className="min-w-0">
+                            <p
+                              className="truncate text-sm font-medium"
+                              title={g.name || g.email}
+                            >
+                              {g.name || g.email}
+                            </p>
+                            {g.name && (
+                              <p
+                                className="truncate text-xs text-muted-foreground"
+                                title={g.email}
+                              >
+                                {g.email}
+                              </p>
+                            )}
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            {g.directMembersCount && (
+                              <Badge variant="outline">
+                                {g.directMembersCount} member
+                                {g.directMembersCount === "1" ? "" : "s"}
+                              </Badge>
+                            )}
+                            <ChevronRight
+                              aria-hidden
+                              className="size-4 text-muted-foreground"
+                            />
+                          </div>
+                        </button>
+                      ))}
+                      {groupsPageToken && (
+                        <Button
+                          variant="outline"
+                          onClick={() => loadGroups(true)}
+                          disabled={groupsLoading}
+                        >
+                          {groupsLoading ? <Loader2 className="animate-spin" /> : null}
+                          Load more
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader>
+                  <CardTitle>Members</CardTitle>
+                  {selectedGroup && (
+                    <CardDescription>
+                      Direct members of {selectedGroup}
+                    </CardDescription>
+                  )}
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  {selectedGroup && (
+                    <>
+                      <div className="space-y-2">
+                        <Label htmlFor="new-member">Add a member</Label>
+                        <div className="flex flex-wrap gap-2">
+                          <Input
+                            id="new-member"
+                            className="min-w-48 flex-1"
+                            placeholder="user@yourdomain.com"
+                            value={newMember}
+                            onChange={(e) => setNewMember(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !adding) openAdd();
+                            }}
+                          />
+                          <Select
+                            value={newRole}
+                            onValueChange={(v) => v && setNewRole(v)}
+                            items={ROLE_LABELS}
+                          >
+                            <SelectTrigger
+                              className="w-32 shrink-0"
+                              aria-label="Member role"
+                            >
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {ROLES.map((r) => (
+                                <SelectItem key={r} value={r}>
+                                  {ROLE_LABELS[r]}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                          <Button
+                            onClick={openAdd}
+                            disabled={!newMember.trim() || adding}
+                          >
+                            {adding ? <Loader2 className="animate-spin" /> : <UserPlus />}
+                            Review &amp; add
+                          </Button>
+                        </div>
+                      </div>
+                      {newMember.trim() && isExternal(newMember.trim()) && (
+                        <Alert variant="warning">
+                          <AlertTriangle />
+                          <AlertDescription>
+                            This address is outside your organisation
+                            {verifiedDomains === null
+                              ? " (or the tenant's domains couldn't be checked)"
+                              : ""}
+                            .
+                          </AlertDescription>
+                        </Alert>
+                      )}
+                      <Separator />
+                    </>
+                  )}
+
+                  {members.length === 0 ? (
+                    <EmptyState>
+                      {membersLoading
+                        ? "Loading members…"
+                        : selectedGroup
+                          ? `${selectedGroup} has no direct members.`
+                          : "Select a group to manage its members."}
+                    </EmptyState>
+                  ) : (
+                    <div className="space-y-2">
+                      {members.map((m) => (
+                        <div
+                          key={m.email || m.id}
+                          className="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 p-3"
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <p
+                              className="truncate text-sm font-medium"
+                              title={m.email || undefined}
+                            >
+                              {m.email || "(no email)"}
+                            </p>
+                            <div className="flex items-center gap-2">
+                              <Badge variant={ROLE_BADGES[m.role] ?? "outline"}>
+                                {ROLE_LABELS[m.role] ?? m.role}
+                              </Badge>
+                              {m.type && m.type !== "USER" && (
+                                <span className="text-xs text-muted-foreground">
+                                  {TYPE_LABELS[m.type] ?? m.type}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={`Remove ${m.email || "this member"}`}
+                            onClick={() => {
+                              setMessage(null);
+                              setRemoveError(null);
+                              setConfirmRemoveTarget({
+                                group: selectedGroup,
+                                member: m.email,
+                              });
+                            }}
+                            disabled={
+                              !m.email ||
+                              removing === `${selectedGroup}:${m.email}`
+                            }
+                          >
+                            {removing === `${selectedGroup}:${m.email}` ? (
+                              <Loader2 className="animate-spin" />
+                            ) : (
+                              <Trash2 className="text-danger" />
+                            )}
+                          </Button>
+                        </div>
+                      ))}
+                      {membersPageToken && (
+                        <Button
+                          variant="outline"
+                          onClick={() => loadMembers(selectedGroup, true)}
+                          disabled={membersLoading}
+                        >
+                          {membersLoading ? <Loader2 className="animate-spin" /> : null}
+                          Load more
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            </div>
+          </TabsContent>
+
+          <TabsContent value="memberships">
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-2">
-                  <Users className="h-5 w-5" />
-                  Groups
+                  <Users />
+                  User memberships
                 </CardTitle>
                 <CardDescription>
-                  Search by Directory query (e.g.{" "}
-                  <code className="text-xs">email:eng-*</code> or{" "}
-                  <code className="text-xs">name:contractors</code>), or leave
-                  blank to list everything.
+                  Direct memberships only. To remove someone from every group
+                  at once, use{" "}
+                  <Link href="/offboarding" className="underline underline-offset-2">
+                    Offboarding
+                  </Link>
+                  .
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
-                <div className="flex gap-2">
-                  <Input
-                    placeholder="Search groups (optional)"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !groupsLoading) {
-                        void loadGroups(false);
-                      }
-                    }}
-                  />
-                  <Button
-                    variant="secondary"
-                    onClick={() => loadGroups(false)}
-                    disabled={groupsLoading}
-                  >
-                    {groupsLoading ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Search className="h-4 w-4" />
-                    )}
-                  </Button>
+                <div className="max-w-lg space-y-2">
+                  <Label htmlFor="member-user">User</Label>
+                  <div className="flex gap-2">
+                    <Input
+                      id="member-user"
+                      placeholder="user@yourdomain.com"
+                      value={memberUser}
+                      onChange={(e) => setMemberUser(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !userGroupsLoading && memberUser) {
+                          void loadUserGroups(false);
+                        }
+                      }}
+                    />
+                    <Button
+                      variant="secondary"
+                      onClick={() => loadUserGroups(false)}
+                      disabled={!memberUser || userGroupsLoading}
+                    >
+                      {userGroupsLoading ? (
+                        <Loader2 className="animate-spin" />
+                      ) : (
+                        <Search />
+                      )}
+                      Look up
+                    </Button>
+                  </div>
                 </div>
 
-                {groups.length === 0 ? (
-                  <div className="text-center py-8 text-muted-foreground text-sm">
-                    {groupsSearched && !groupsLoading
-                      ? "No groups found"
-                      : "Search to list groups"}
-                  </div>
+                {userGroups.length === 0 ? (
+                  <EmptyState>
+                    {userGroupsSearched && !userGroupsLoading
+                      ? `${listedMemberUser} is not a direct member of any group.`
+                      : "Look up a user to see the groups they belong to."}
+                  </EmptyState>
                 ) : (
                   <div className="space-y-2">
-                    {groups.map((g) => (
-                      <button
+                    {userGroups.map((g) => (
+                      <div
                         key={g.email}
-                        type="button"
-                        onClick={() => loadMembers(g.email, false)}
-                        className={`w-full flex items-center justify-between gap-3 p-3 rounded-lg border text-left transition-colors ${selectedGroup === g.email ? "border-primary bg-primary/5" : "bg-muted/30 hover:bg-muted/60"}`}
+                        className="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 p-3"
                       >
                         <div className="min-w-0">
-                          <p className="text-sm font-medium truncate">
+                          <p
+                            className="truncate text-sm font-medium"
+                            title={g.name || g.email}
+                          >
                             {g.name || g.email}
                           </p>
-                          <p className="text-xs text-muted-foreground truncate">
-                            {g.email}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          {g.directMembersCount && (
-                            <Badge variant="outline">
-                              {g.directMembersCount} member
-                              {g.directMembersCount === "1" ? "" : "s"}
-                            </Badge>
-                          )}
-                          <ChevronRight className="h-4 w-4 text-muted-foreground" />
-                        </div>
-                      </button>
-                    ))}
-                    {groupsPageToken && (
-                      <Button
-                        variant="outline"
-                        className="w-full"
-                        onClick={() => loadGroups(true)}
-                        disabled={groupsLoading}
-                      >
-                        {groupsLoading ? (
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                        ) : null}
-                        Load more groups
-                      </Button>
-                    )}
-                  </div>
-                )}
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardHeader>
-                <CardTitle>Members</CardTitle>
-                <CardDescription>
-                  {selectedGroup
-                    ? `Direct members of ${selectedGroup}`
-                    : "Select a group to manage its members"}
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                {selectedGroup && (
-                  <>
-                    <div className="space-y-2">
-                      <Label htmlFor="new-member">Add member</Label>
-                      <div className="flex gap-2">
-                        <Input
-                          id="new-member"
-                          placeholder="user@yourdomain.com"
-                          value={newMember}
-                          onChange={(e) => setNewMember(e.target.value)}
-                        />
-                        <Select
-                          value={newRole}
-                          onValueChange={(v) => v && setNewRole(v)}
-                          items={{ MEMBER: "Member", MANAGER: "Manager", OWNER: "Owner" }}
-                        >
-                          <SelectTrigger
-                            className="w-32 shrink-0"
-                            aria-label="Member role"
-                          >
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {ROLES.map((r) => (
-                              <SelectItem key={r} value={r}>
-                                {r.charAt(0) + r.slice(1).toLowerCase()}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                        <Button
-                          onClick={openAdd}
-                          disabled={!newMember.trim() || adding}
-                        >
-                          {adding ? (
-                            <Loader2 className="h-4 w-4 animate-spin" />
-                          ) : (
-                            <UserPlus className="h-4 w-4" />
-                          )}
-                        </Button>
-                      </div>
-                      {newMember.trim() && isExternal(newMember.trim()) && (
-                        <p className="text-xs text-warning-fg">
-                          This address is outside your organisation
-                          {verifiedDomains === null
-                            ? " (or the tenant's domains couldn't be checked)"
-                            : ""}
-                          .
-                        </p>
-                      )}
-                    </div>
-                    <Separator />
-                  </>
-                )}
-
-                {members.length === 0 ? (
-                  <div className="text-center py-8 text-muted-foreground text-sm">
-                    {selectedGroup && !membersLoading
-                      ? "No direct members"
-                      : "No members to display"}
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {members.map((m) => (
-                      <div
-                        key={m.email || m.id}
-                        className="flex items-center justify-between gap-3 p-3 rounded-lg border bg-muted/30"
-                      >
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium truncate">
-                            {m.email || "(no email)"}
-                          </p>
-                          <div className="flex items-center gap-2 mt-0.5">
-                            <Badge
-                              variant="outline"
-                              className={roleBadgeClass(m.role)}
+                          {g.name && (
+                            <p
+                              className="truncate text-xs text-muted-foreground"
+                              title={g.email}
                             >
-                              {m.role}
-                            </Badge>
-                            {m.type && m.type !== "USER" && (
-                              <span className="text-xs text-muted-foreground">
-                                {m.type}
-                              </span>
-                            )}
-                          </div>
+                              {g.email}
+                            </p>
+                          )}
                         </div>
                         <Button
                           variant="ghost"
-                          size="sm"
+                          size="icon-sm"
+                          aria-label={`Remove ${listedMemberUser} from ${g.email}`}
                           onClick={() => {
                             setMessage(null);
+                            setRemoveError(null);
                             setConfirmRemoveTarget({
-                              group: selectedGroup,
-                              member: m.email,
+                              group: g.email,
+                              member: listedMemberUser,
                             });
                           }}
                           disabled={
-                            !m.email ||
-                            removing === `${selectedGroup}:${m.email}`
+                            removing === `${g.email}:${listedMemberUser}`
                           }
                         >
-                          {removing === `${selectedGroup}:${m.email}` ? (
-                            <Loader2 className="h-4 w-4 animate-spin" />
+                          {removing === `${g.email}:${listedMemberUser}` ? (
+                            <Loader2 className="animate-spin" />
                           ) : (
-                            <Trash2 className="h-4 w-4 text-danger" />
+                            <Trash2 className="text-danger" />
                           )}
                         </Button>
                       </div>
                     ))}
-                    {membersPageToken && (
+                    {userGroupsPageToken && (
                       <Button
                         variant="outline"
-                        className="w-full"
-                        onClick={() => loadMembers(selectedGroup, true)}
-                        disabled={membersLoading}
+                        onClick={() => loadUserGroups(true)}
+                        disabled={userGroupsLoading}
                       >
-                        {membersLoading ? (
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                        ) : null}
-                        Load more members
+                        {userGroupsLoading ? <Loader2 className="animate-spin" /> : null}
+                        Load more
                       </Button>
                     )}
                   </div>
                 )}
               </CardContent>
             </Card>
-          </div>
-        </TabsContent>
-
-        <TabsContent value="memberships">
-          <Card>
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2">
-                <Users className="h-5 w-5" />
-                User Memberships
-              </CardTitle>
-              <CardDescription>
-                Every group the user is a direct member of. To remove someone
-                from all groups at once, use the Offboarding flow.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="flex gap-2 max-w-lg">
-                <Input
-                  placeholder="user@yourdomain.com"
-                  value={memberUser}
-                  onChange={(e) => setMemberUser(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !userGroupsLoading && memberUser) {
-                      void loadUserGroups(false);
-                    }
-                  }}
-                />
-                <Button
-                  variant="secondary"
-                  onClick={() => loadUserGroups(false)}
-                  disabled={!memberUser || userGroupsLoading}
-                >
-                  {userGroupsLoading ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Search className="h-4 w-4" />
-                  )}
-                </Button>
-              </div>
-
-              {userGroups.length === 0 ? (
-                <div className="text-center py-8 text-muted-foreground text-sm">
-                  {userGroupsSearched && !userGroupsLoading
-                    ? `${listedMemberUser} is not a direct member of any group`
-                    : "Search for a user to see their memberships"}
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {userGroups.map((g) => (
-                    <div
-                      key={g.email}
-                      className="flex items-center justify-between gap-3 p-3 rounded-lg border bg-muted/30"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium truncate">
-                          {g.name || g.email}
-                        </p>
-                        <p className="text-xs text-muted-foreground truncate">
-                          {g.email}
-                        </p>
-                      </div>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => {
-                          setMessage(null);
-                          setConfirmRemoveTarget({
-                            group: g.email,
-                            member: listedMemberUser,
-                          });
-                        }}
-                        disabled={
-                          removing === `${g.email}:${listedMemberUser}`
-                        }
-                      >
-                        {removing === `${g.email}:${listedMemberUser}` ? (
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                        ) : (
-                          <Trash2 className="h-4 w-4 text-danger" />
-                        )}
-                      </Button>
-                    </div>
-                  ))}
-                  {userGroupsPageToken && (
-                    <Button
-                      variant="outline"
-                      className="w-full"
-                      onClick={() => loadUserGroups(true)}
-                      disabled={userGroupsLoading}
-                    >
-                      {userGroupsLoading ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : null}
-                      Load more
-                    </Button>
-                  )}
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        </TabsContent>
-      </Tabs>
+          </TabsContent>
+        </Tabs>
+      </PageBody>
 
       <ConfirmActionDialog
         open={!!pendingAdd}
@@ -775,7 +829,7 @@ export default function Groups() {
           setAddError(null);
         }}
         title="Add group member"
-        summary={`Add ${pendingAdd?.member ?? "—"} to ${pendingAdd?.group ?? "—"} as ${pendingAdd?.role ?? ""}.`}
+        summary={`Add ${pendingAdd?.member ?? "—"} to ${pendingAdd?.group ?? "—"} as ${roleLabel(pendingAdd?.role ?? "").toLowerCase()}.`}
         tenant={
           tenant ? { name: tenant.name, adminEmail: tenant.adminEmail } : null
         }
@@ -794,7 +848,7 @@ export default function Groups() {
           },
           {
             label: "Role",
-            after: pendingAdd?.role ?? "",
+            after: roleLabel(pendingAdd?.role ?? ""),
             emphasis: !!pendingAdd && pendingAdd.role !== "MEMBER",
           },
         ]}
@@ -808,7 +862,7 @@ export default function Groups() {
                   {verifiedDomains === null
                     ? " (or the tenant's domains couldn't be checked)"
                     : ""}
-                  : they will get whatever this group gives its members — its
+                  . They will get whatever this group gives its members: its
                   mail, and any files, calendars or sites shared with it.
                 </p>
               )}
@@ -830,14 +884,18 @@ export default function Groups() {
 
       <ConfirmActionDialog
         open={!!confirmRemoveTarget}
-        onOpenChange={(o) => !removing && !o && setConfirmRemoveTarget(null)}
+        onOpenChange={(o) => {
+          if (removing || o) return;
+          setConfirmRemoveTarget(null);
+          setRemoveError(null);
+        }}
         title="Remove group member"
         summary={`${confirmRemoveTarget?.member ?? ""} will be removed from ${confirmRemoveTarget?.group ?? ""}.`}
         tenant={
           tenant ? { name: tenant.name, adminEmail: tenant.adminEmail } : null
         }
         severity="medium"
-        confirmLabel="Remove member"
+        confirmLabel={removeError ? "Try again" : "Remove member"}
         busy={!!removing}
         changes={[
           { label: "Group", after: confirmRemoveTarget?.group ?? "" },
@@ -848,6 +906,7 @@ export default function Groups() {
             emphasis: true,
           },
         ]}
+        error={removeError}
         onConfirm={() => {
           if (confirmRemoveTarget) {
             void removeMember(

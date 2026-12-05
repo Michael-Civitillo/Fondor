@@ -13,7 +13,9 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { PageHeader } from "@/components/page-header";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { EmptyState } from "@/components/empty-state";
+import { MoreInfo } from "@/components/more-info";
 import { FeedbackAlert, type Feedback } from "@/components/feedback-alert";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 import { ReactivateAccountDialog } from "@/components/reactivate-account-dialog";
@@ -26,8 +28,10 @@ import {
   AlertTriangle,
   X,
   UserCheck,
+  ChevronRight,
 } from "lucide-react";
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
+import { cn } from "@/lib/utils";
 
 interface DelegateInfo {
   primaryEmail: string;
@@ -78,6 +82,17 @@ type HistoryState = "idle" | "waiting" | "loading" | "done" | "failed";
 
 // The history route takes up to 5,000 pairs per request.
 const HISTORY_CHUNK = 2000;
+
+/** Gmail's words for where a delegation stands, as the page shows them. */
+const VERIFICATION: Record<
+  string,
+  { label: string; variant: "success" | "warning" | "destructive" }
+> = {
+  accepted: { label: "Accepted", variant: "success" },
+  pending: { label: "Waiting for the delegate", variant: "warning" },
+  rejected: { label: "Declined", variant: "destructive" },
+  expired: { label: "Expired", variant: "destructive" },
+};
 
 /**
  * One mailbox can hold two grants for the same person (their primary address
@@ -342,8 +357,8 @@ export default function DelegationLookup() {
         outcome = "cancelled";
       } else {
         outcome = "failed";
-        setFailReason("Failed to connect to the API");
-        setMessage({ type: "error", text: "Failed to connect to the API" });
+        setFailReason("Could not reach the server.");
+        setMessage({ type: "error", text: "Could not reach the server." });
       }
     }
     if (!live()) return;
@@ -408,7 +423,7 @@ export default function DelegationLookup() {
       }
     } catch {
       if (tenantIdRef.current !== pinnedTenantId) return;
-      setRemoveError({ message: "Failed to connect to the API" });
+      setRemoveError({ message: "Could not reach the server." });
     } finally {
       if (tenantIdRef.current === pinnedTenantId) setRemoving(null);
     }
@@ -442,7 +457,7 @@ export default function DelegationLookup() {
       if (isJustNow(h.firstSeenAt)) {
         return (
           <p className="text-xs text-muted-foreground">
-            Grant date unknown — first noticed by Open Admin today
+            Grant date unknown · first noticed by Open Admin today
           </p>
         );
       }
@@ -460,7 +475,7 @@ export default function DelegationLookup() {
   };
 
   const summaryLine = () => {
-    if (!progress) return "Search for a user to see the mailboxes they can access";
+    if (!progress) return "";
     const parts = [
       `${plural(progress.scannedUsers, "mailbox", "mailboxes")} checked`,
     ];
@@ -476,9 +491,9 @@ export default function DelegationLookup() {
       scanState === "scanning"
         ? "Scanning…"
         : scanState === "cancelled"
-          ? "Cancelled — results are partial."
+          ? "Cancelled: results are partial."
           : scanState === "failed"
-            ? "Stopped early — the scan did not finish, so results are incomplete."
+            ? "Stopped early: the scan did not finish, so results are incomplete."
             : scanState === "complete"
               ? unscanned.length > 0
                 ? `Finished, but ${plural(unscanned.length, "mailbox", "mailboxes")} couldn't be checked.`
@@ -492,14 +507,14 @@ export default function DelegationLookup() {
       case "scanning":
         return "Nothing found yet…";
       case "complete":
-        if (unscanned.length === 0) return "No mailboxes are delegated to this user";
+        if (unscanned.length === 0) return "No mailboxes are delegated to this user.";
         return `None of the ${plural(progress?.scannedUsers ?? 0, "mailbox", "mailboxes")} checked are delegated to this user. ${plural(unscanned.length, "mailbox", "mailboxes")} couldn't be checked, so delegation there is unknown.`;
       case "cancelled":
-        return "No delegated mailboxes found before the scan was cancelled";
+        return "No delegated mailboxes found before the scan was cancelled.";
       case "failed":
         return "No delegated mailboxes found before the scan stopped. The rest of the tenant was not checked.";
       default:
-        return "No delegated mailboxes to display";
+        return "Search for a person to see the mailboxes they can access.";
     }
   };
 
@@ -514,218 +529,227 @@ export default function DelegationLookup() {
     <>
       <PageHeader
         title="Delegate Lookup"
-        description="Find every mailbox a person has delegate access to, and how long they've had it. The reverse of Email Delegation: start from the delegate, not the mailbox."
+        description="Find every mailbox a person has delegate access to, and how long they have had it."
       />
 
-      <FeedbackAlert message={message} className="mb-6" />
+      <PageBody>
+        <FeedbackAlert message={message} />
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <UserSearch className="h-5 w-5" />
-              Look up a delegate
-            </CardTitle>
-            <CardDescription>
-              Gmail only lists delegates per mailbox, so this checks every
-              active mailbox in the tenant. It runs in pages and can be
-              cancelled. Suspended accounts are skipped: Google won&apos;t read
-              their settings.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="delegate">Delegate</Label>
-              <div className="flex gap-2">
-                <Input
-                  id="delegate"
-                  placeholder="person@yourdomain.com"
-                  value={delegate}
-                  onChange={(e) => setDelegate(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && delegate && !scanning) {
-                      void runLookup();
-                    }
-                  }}
-                  disabled={scanning}
-                />
-                {scanning ? (
-                  <Button variant="secondary" onClick={cancelLookup}>
-                    <X className="h-4 w-4" />
-                    Cancel
-                  </Button>
-                ) : (
-                  <Button onClick={() => void runLookup()} disabled={!delegate}>
-                    <Search className="h-4 w-4" />
-                    Search
-                  </Button>
-                )}
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <UserSearch />
+                Look up a delegate
+              </CardTitle>
+              <CardDescription>
+                Gmail lists delegates per mailbox, so this checks every active
+                mailbox in the tenant.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="space-y-2">
+                <Label htmlFor="delegate">Delegate</Label>
+                <div className="flex gap-2">
+                  <Input
+                    id="delegate"
+                    placeholder="person@yourdomain.com"
+                    value={delegate}
+                    onChange={(e) => setDelegate(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && delegate && !scanning) {
+                        void runLookup();
+                      }
+                    }}
+                    disabled={scanning}
+                  />
+                  {scanning ? (
+                    <Button variant="outline" onClick={cancelLookup}>
+                      <X />
+                      Cancel
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="secondary"
+                      onClick={() => void runLookup()}
+                      disabled={!delegate}
+                    >
+                      <Search />
+                      Search
+                    </Button>
+                  )}
+                </div>
               </div>
-            </div>
 
-            {progress && (
-              <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                {scanning && <Loader2 className="h-4 w-4 animate-spin" />}
-                {scanState === "failed" && (
-                  <AlertTriangle className="h-4 w-4 text-warning shrink-0" />
-                )}
-                <span>
-                  {summaryLine()}
-                  {scanState === "failed" && failReason ? ` (${failReason})` : ""}
-                </span>
-              </div>
-            )}
-
-            <div className="rounded-lg border bg-muted/30 p-3 text-xs text-muted-foreground space-y-1.5">
-              <p className="font-medium text-foreground">How the dates work</p>
-              <p>
-                Google doesn&apos;t record when a delegate was added. Open
-                Admin knows the exact date for delegations granted through it
-                (from the{" "}
-                <Link href="/audit-log" className="underline underline-offset-2">
-                  audit log
-                </Link>
-                ). For everything else it remembers when it first noticed the
-                delegation, so the longer you use this lookup the more useful
-                the dates become.
-              </p>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <Inbox className="h-5 w-5" />
-              Delegated mailboxes
-            </CardTitle>
-            <CardDescription>
-              {delegateInfo ? (
-                <span className="flex flex-wrap items-center gap-2">
-                  <span>
-                    {delegateInfo.fullName
-                      ? `${delegateInfo.fullName} · ${delegateInfo.primaryEmail}`
-                      : delegateInfo.primaryEmail}
-                  </span>
-                  {delegateInfo.suspended && (
-                    <Badge variant="warning">suspended</Badge>
+              {progress && (
+                <div className="flex items-start gap-2 text-sm text-muted-foreground">
+                  {scanning && (
+                    <Loader2 className="mt-0.5 size-4 shrink-0 animate-spin" />
+                  )}
+                  {scanState === "failed" && (
+                    <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" />
                   )}
                   <span>
-                    · {plural(matches.length, "mailbox", "mailboxes")}
-                    {countSuffix}
+                    {summaryLine()}
+                    {scanState === "failed" && failReason ? ` (${failReason})` : ""}
                   </span>
-                </span>
-              ) : (
-                summaryLine()
+                </div>
               )}
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            {matches.length === 0 ? (
-              <div className="text-center py-8 text-muted-foreground text-sm">
-                {emptyText()}
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {matches.map((m) => {
-                  const key = matchKey(m);
-                  return (
-                    <div
-                      key={key}
-                      className="flex items-start justify-between gap-3 p-3 rounded-lg border bg-muted/30"
-                    >
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p className="text-sm font-medium truncate">
-                            {m.ownerName ? `${m.ownerName} · ${m.owner}` : m.owner}
-                          </p>
-                          <Badge
-                            variant={
-                              m.verificationStatus === "accepted"
-                                ? "success"
-                                : "warning"
-                            }
-                          >
-                            {m.verificationStatus}
-                          </Badge>
-                          {m.ownerSuspended && (
-                            <Badge variant="outline">suspended</Badge>
-                          )}
-                          {delegateInfo &&
-                            m.delegateAddress !== delegateInfo.primaryEmail && (
-                              <Badge variant="outline">
-                                via alias {m.delegateAddress}
-                              </Badge>
-                            )}
-                        </div>
-                        {renderSince(m)}
-                      </div>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        aria-label={`Remove delegate access to ${m.owner}`}
-                        onClick={() => {
-                          setMessage(null);
-                          setRemoveError(null);
-                          setConfirmRemoveTarget(m);
-                        }}
-                        disabled={removing === key || scanning}
-                      >
-                        {removing === key ? (
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                        ) : (
-                          <Trash2 className="h-4 w-4 text-danger" />
-                        )}
-                      </Button>
-                    </div>
-                  );
-                })}
-                {historyIncomplete && (
-                  <p className="text-xs text-muted-foreground">
-                    The audit log was too long to read to the end, so some
-                    grant dates may be missing.
-                  </p>
-                )}
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
 
-      {unscanned.length > 0 && (
-        <Card className="mt-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <AlertTriangle className="h-4 w-4 text-warning-fg" />
-              {unscanned.length} mailbox{unscanned.length === 1 ? "" : "es"}{" "}
-              couldn&apos;t be checked
-            </CardTitle>
-            <CardDescription>
-              Usually accounts without a Gmail licence. Any delegation on these
-              mailboxes is not reflected above.{" "}
-              <button
-                type="button"
-                className="underline underline-offset-2"
+              <MoreInfo label="How the dates work">
+                <p>
+                  Google doesn&apos;t record when a delegate was added. Open
+                  Admin knows the exact date for delegations granted through
+                  it (from the{" "}
+                  <Link href="/audit-log" className="underline underline-offset-2">
+                    audit log
+                  </Link>
+                  ). For everything else it remembers when it first noticed the
+                  delegation, so the longer you use this lookup the more
+                  useful the dates become.
+                </p>
+              </MoreInfo>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Inbox />
+                Delegated mailboxes
+              </CardTitle>
+              {delegateInfo && (
+                <CardDescription>
+                  <span className="flex flex-wrap items-center gap-2">
+                    <span>
+                      {delegateInfo.fullName
+                        ? `${delegateInfo.fullName} · ${delegateInfo.primaryEmail}`
+                        : delegateInfo.primaryEmail}
+                    </span>
+                    {delegateInfo.suspended && (
+                      <Badge variant="warning">Suspended</Badge>
+                    )}
+                    <span>
+                      · {plural(matches.length, "mailbox", "mailboxes")}
+                      {countSuffix}
+                    </span>
+                  </span>
+                </CardDescription>
+              )}
+            </CardHeader>
+            <CardContent>
+              {matches.length === 0 ? (
+                <EmptyState>{emptyText()}</EmptyState>
+              ) : (
+                <div className="space-y-2">
+                  {matches.map((m) => {
+                    const key = matchKey(m);
+                    const state = VERIFICATION[m.verificationStatus];
+                    const ownerLine = m.ownerName
+                      ? `${m.ownerName} · ${m.owner}`
+                      : m.owner;
+                    return (
+                      <div
+                        key={key}
+                        className="flex items-start justify-between gap-3 rounded-lg border bg-muted/30 p-3"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p
+                              className="truncate text-sm font-medium"
+                              title={ownerLine}
+                            >
+                              {ownerLine}
+                            </p>
+                            <Badge variant={state?.variant ?? "warning"}>
+                              {state?.label ?? m.verificationStatus}
+                            </Badge>
+                            {m.ownerSuspended && (
+                              <Badge variant="outline">Suspended</Badge>
+                            )}
+                            {delegateInfo &&
+                              m.delegateAddress !== delegateInfo.primaryEmail && (
+                                <Badge variant="outline">
+                                  Via alias {m.delegateAddress}
+                                </Badge>
+                              )}
+                          </div>
+                          {renderSince(m)}
+                        </div>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label={`Remove delegate access to ${m.owner}`}
+                          onClick={() => {
+                            setMessage(null);
+                            setRemoveError(null);
+                            setConfirmRemoveTarget(m);
+                          }}
+                          disabled={removing === key || scanning}
+                        >
+                          {removing === key ? (
+                            <Loader2 className="animate-spin" />
+                          ) : (
+                            <Trash2 className="text-danger" />
+                          )}
+                        </Button>
+                      </div>
+                    );
+                  })}
+                  {historyIncomplete && (
+                    <p className="text-xs text-muted-foreground">
+                      The audit log was too long to read to the end, so some
+                      grant dates may be missing.
+                    </p>
+                  )}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+
+        {unscanned.length > 0 && (
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <AlertTriangle className="text-warning!" />
+                {unscanned.length} mailbox{unscanned.length === 1 ? "" : "es"}{" "}
+                couldn&apos;t be checked
+              </CardTitle>
+              <CardDescription>
+                Usually accounts without a Gmail licence. Any delegation on
+                these mailboxes is not shown above.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <Button
+                variant="outline"
+                size="sm"
+                aria-expanded={showUnscanned}
                 onClick={() => setShowUnscanned((v) => !v)}
               >
+                <ChevronRight
+                  className={cn(
+                    "transition-transform",
+                    showUnscanned && "rotate-90"
+                  )}
+                />
                 {showUnscanned ? "Hide details" : "Show details"}
-              </button>
-            </CardDescription>
-          </CardHeader>
-          {showUnscanned && (
-            <CardContent>
-              <ul className="space-y-1 text-xs">
-                {unscanned.map((u) => (
-                  <li key={u.owner} className="flex flex-wrap gap-x-2">
-                    <span className="font-medium">{u.owner}</span>
-                    <span className="text-muted-foreground">{u.error}</span>
-                  </li>
-                ))}
-              </ul>
+              </Button>
+              {showUnscanned && (
+                <ul className="space-y-1 text-xs">
+                  {unscanned.map((u) => (
+                    <li key={u.owner} className="flex flex-wrap gap-x-2">
+                      <span className="font-medium">{u.owner}</span>
+                      <span className="text-muted-foreground">{u.error}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </CardContent>
-          )}
-        </Card>
-      )}
+          </Card>
+        )}
+      </PageBody>
 
       <ConfirmActionDialog
         open={!!confirmRemoveTarget}
@@ -761,7 +785,7 @@ export default function DelegationLookup() {
               variant="outline"
               onClick={() => setReactivateUser(removeError.suspendedUser as string)}
             >
-              <UserCheck className="h-3.5 w-3.5" />
+              <UserCheck />
               Re-enable {removeError.suspendedUser}…
             </Button>
           ) : null

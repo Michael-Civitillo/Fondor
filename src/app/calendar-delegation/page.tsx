@@ -20,9 +20,18 @@ import {
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Badge } from "@/components/ui/badge";
-import { PageHeader } from "@/components/page-header";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { PageBody, PageHeader } from "@/components/page-header";
+import { EmptyState } from "@/components/empty-state";
 import { FeedbackAlert } from "@/components/feedback-alert";
-import { CalendarDays, Loader2, Trash2, UserPlus, Search } from "lucide-react";
+import {
+  AlertTriangle,
+  CalendarDays,
+  Loader2,
+  Trash2,
+  UserPlus,
+  Search,
+} from "lucide-react";
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 
@@ -35,19 +44,31 @@ interface AclRule {
   };
 }
 
-const roleDescriptions: Record<string, string> = {
-  freeBusyReader: "See free/busy only",
-  reader: "See all event details",
-  writer: "Make changes to events",
-  owner: "Full ownership and sharing control",
+/** The levels this page can grant, in Google's order, as the page words them. */
+const ROLE_LABELS: Record<string, string> = {
+  freeBusyReader: "Free/busy only",
+  reader: "View all details",
+  writer: "Edit events",
+  owner: "Full control (owner)",
 };
 
-const roleBadgeColors: Record<string, string> = {
-  freeBusyReader: "border-border bg-muted text-muted-foreground",
-  reader: "border-info/25 bg-info/10 text-info-fg",
-  writer: "border-warning/30 bg-warning/10 text-warning-fg",
-  owner: "border-primary/20 bg-primary/10 text-primary",
+const ROLE_BADGES: Record<string, "secondary" | "info" | "warning" | "accent"> = {
+  freeBusyReader: "secondary",
+  reader: "info",
+  writer: "warning",
+  owner: "accent",
 };
+
+/** A rule's level in the page's words. "none" is one Google can return. */
+const roleLabel = (role: string) =>
+  ROLE_LABELS[role] ?? (role === "none" ? "No access" : role);
+
+/** Who a rule is for. Google's "default" scope is the public. */
+function scopeLabel(scope: AclRule["scope"] | undefined): string {
+  if (scope?.type === "default") return "Anyone (public)";
+  if (scope?.type === "domain" && scope.value) return `Everyone at ${scope.value}`;
+  return scope?.value || scope?.type || "";
+}
 
 /** A grant as it stood when its confirmation opened. */
 interface PendingAdd {
@@ -88,7 +109,7 @@ export default function CalendarDelegation() {
   // fail-safe the server's gate uses.
   const [verifiedDomains, setVerifiedDomains] = useState<string[] | null>(null);
   const [message, setMessage] = useState<{
-    type: "success" | "error";
+    type: "success" | "error" | "warning";
     text: string;
   } | null>(null);
 
@@ -168,20 +189,19 @@ export default function CalendarDelegation() {
           // The server caps the walk at 1,000 rules and tells us more exist —
           // dropping that signal would present a partial ACL as the whole one.
           setMessage({
-            type: "success",
-            text: `Showing the first ${result.data.items.length} access rules — this calendar has more that are not listed here.`,
+            type: "warning",
+            text: `Showing the first ${result.data.items.length} access rules. This calendar has more that are not listed here.`,
           });
         }
       } else if (result.success) {
         setAclRules([]);
         setListedCalendar(calendar);
-        setMessage({ type: "success", text: "No ACL rules found." });
       } else {
-        setMessage({ type: "error", text: result.error || "Failed to list ACL rules" });
+        setMessage({ type: "error", text: result.error || "Could not load the access rules." });
       }
     } catch {
       if (!isLatest()) return;
-      setMessage({ type: "error", text: "Failed to connect to the API" });
+      setMessage({ type: "error", text: "Could not reach the server." });
     } finally {
       if (listSeq.current === seq) setLoading(false);
     }
@@ -238,15 +258,15 @@ export default function CalendarDelegation() {
         if (tenantIdRef.current !== pinnedTenantId) return;
         setMessage({
           type: "success",
-          text: `Granted ${p.role} access to ${p.delegate}`,
+          text: `Gave ${p.delegate} access to ${p.calendar}'s calendar`,
         });
       } else {
         // Stay in the dialog: that is where the operator is looking.
-        setAddError(result.error || "Failed to add access");
+        setAddError(result.error || "The access could not be granted.");
       }
     } catch {
       if (tenantIdRef.current !== pinnedTenantId) return;
-      setAddError("Failed to connect to the API");
+      setAddError("Could not reach the server.");
     } finally {
       setAdding(false);
     }
@@ -285,13 +305,16 @@ export default function CalendarDelegation() {
         // erase this success text in the same batched render.
         await listAcl(p.calendar);
         if (tenantIdRef.current !== pinnedTenantId) return;
-        setMessage({ type: "success", text: "Access removed successfully" });
+        setMessage({
+          type: "success",
+          text: `Removed ${scopeLabel(p.rule.scope)}'s access to ${p.calendar}'s calendar`,
+        });
       } else {
-        setRemoveError(result.error || "Failed to remove access");
+        setRemoveError(result.error || "The access could not be removed.");
       }
     } catch {
       if (tenantIdRef.current !== pinnedTenantId) return;
-      setRemoveError("Failed to connect to the API");
+      setRemoveError("Could not reach the server.");
     } finally {
       setRemoving(null);
     }
@@ -304,179 +327,167 @@ export default function CalendarDelegation() {
     <>
       <PageHeader
         title="Calendar Delegation"
-        description="Share calendar access with other users. Control what they can see and do."
+        description="Share a user's calendar with someone else, and choose what they can see and do."
       />
 
-      <FeedbackAlert message={message} className="mb-6" />
+      <PageBody>
+        <FeedbackAlert message={message} />
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Manage */}
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <CalendarDays className="h-5 w-5" />
-              Manage Calendar Access
-            </CardTitle>
-            <CardDescription>
-              Look up current sharing rules or grant new access.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="calendarId">Calendar (User Email)</Label>
-              <div className="flex gap-2">
-                <Input
-                  id="calendarId"
-                  placeholder="user@yourdomain.com"
-                  value={calendarId}
-                  onChange={(e) => setCalendarId(e.target.value)}
-                />
-                <Button
-                  variant="secondary"
-                  onClick={() => listAcl()}
-                  disabled={!calendarId || loading}
-                >
-                  {loading ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Search className="h-4 w-4" />
-                  )}
-                </Button>
-              </div>
-            </div>
-
-            <Separator />
-
-            <div className="space-y-2">
-              <Label htmlFor="delegateEmail">Grant Access To</Label>
-              <Input
-                id="delegateEmail"
-                placeholder="colleague@yourdomain.com"
-                value={delegateEmail}
-                onChange={(e) => setDelegateEmail(e.target.value)}
-              />
-              {delegateLooksExternal && (
-                <p className="text-xs text-warning-fg">
-                  This address is outside your organisation
-                  {verifiedDomains === null
-                    ? " (or the tenant's domains couldn't be checked)"
-                    : ""}
-                  .
-                </p>
-              )}
-            </div>
-
-            <div className="space-y-2">
-              <Label>Permission Level</Label>
-              <Select
-                value={role}
-                onValueChange={(v) => v && setRole(v)}
-                items={{
-                  freeBusyReader: "Free/Busy Only",
-                  reader: "View All Details",
-                  writer: "Edit Events",
-                  owner: "Full Control (Owner)",
-                }}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="freeBusyReader">
-                    Free/Busy Only
-                  </SelectItem>
-                  <SelectItem value="reader">View All Details</SelectItem>
-                  <SelectItem value="writer">Edit Events</SelectItem>
-                  <SelectItem value="owner">Full Control (Owner)</SelectItem>
-                </SelectContent>
-              </Select>
-              <p className="text-xs text-muted-foreground">
-                {roleDescriptions[role]}
-              </p>
-            </div>
-
-            <Button
-              className="w-full"
-              onClick={openAdd}
-              disabled={!calendarId.trim() || !delegateEmail.trim() || adding}
-            >
-              {adding ? (
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              ) : (
-                <UserPlus className="mr-2 h-4 w-4" />
-              )}
-              Review &amp; Grant Access
-            </Button>
-          </CardContent>
-        </Card>
-
-        {/* Current ACL */}
-        <Card>
-          <CardHeader>
-            <CardTitle>Current Access Rules</CardTitle>
-            <CardDescription>
-              {aclRules.length > 0
-                ? `${aclRules.length} rule${aclRules.length > 1 ? "s" : ""} found for ${listedCalendar}`
-                : "Search for a calendar to see access rules"}
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            {aclRules.length === 0 ? (
-              <div className="text-center py-8 text-muted-foreground text-sm">
-                No access rules to display
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {aclRules.map((rule) => (
-                  <div
-                    key={rule.id}
-                    className="flex items-center justify-between p-3 rounded-lg border bg-muted/30"
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <CalendarDays />
+                Manage calendar access
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="space-y-2">
+                <Label htmlFor="calendarId">Calendar (the user&apos;s email address)</Label>
+                <div className="flex gap-2">
+                  <Input
+                    id="calendarId"
+                    placeholder="user@yourdomain.com"
+                    value={calendarId}
+                    onChange={(e) => setCalendarId(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && calendarId && !loading) void listAcl();
+                    }}
+                  />
+                  <Button
+                    variant="secondary"
+                    onClick={() => listAcl()}
+                    disabled={!calendarId || loading}
                   >
-                    <div className="flex items-center gap-3">
-                      <div className="h-8 w-8 rounded-full bg-success/10 flex items-center justify-center">
-                        <CalendarDays className="h-4 w-4 text-success" />
-                      </div>
-                      <div>
-                        <p className="text-sm font-medium">
-                          {rule.scope?.value || rule.scope?.type}
-                        </p>
-                        <Badge
-                          variant="outline"
-                          className={
-                            roleBadgeColors[rule.role] ||
-                            "bg-muted text-muted-foreground"
-                          }
-                        >
-                          {rule.role}
-                        </Badge>
-                      </div>
-                    </div>
-                    {rule.scope?.type === "user" && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => {
-                          if (!listedCalendar) return;
-                          setMessage(null);
-                          setRemoveError(null);
-                          setPendingRemove({ calendar: listedCalendar, rule });
-                        }}
-                        disabled={removing === rule.id}
-                      >
-                        {removing === rule.id ? (
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                        ) : (
-                          <Trash2 className="h-4 w-4 text-danger" />
-                        )}
-                      </Button>
-                    )}
-                  </div>
-                ))}
+                    {loading ? <Loader2 className="animate-spin" /> : <Search />}
+                    Look up
+                  </Button>
+                </div>
               </div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
+
+              <Separator />
+
+              <div className="space-y-2">
+                <Label htmlFor="delegateEmail">Grant access to</Label>
+                <Input
+                  id="delegateEmail"
+                  placeholder="colleague@yourdomain.com"
+                  value={delegateEmail}
+                  onChange={(e) => setDelegateEmail(e.target.value)}
+                />
+              </div>
+
+              {delegateLooksExternal && (
+                <Alert variant="warning">
+                  <AlertTriangle />
+                  <AlertDescription>
+                    This address is outside your organisation
+                    {verifiedDomains === null
+                      ? " (or the tenant's domains couldn't be checked)"
+                      : ""}
+                    .
+                  </AlertDescription>
+                </Alert>
+              )}
+
+              <div className="space-y-2">
+                <Label htmlFor="role">Permission level</Label>
+                <Select
+                  value={role}
+                  onValueChange={(v) => v && setRole(v)}
+                  items={ROLE_LABELS}
+                >
+                  <SelectTrigger id="role">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {Object.entries(ROLE_LABELS).map(([value, label]) => (
+                      <SelectItem key={value} value={value}>
+                        {label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {role === "owner" && (
+                  <p className="text-xs text-muted-foreground">
+                    An owner can also change who the calendar is shared with,
+                    and delete it.
+                  </p>
+                )}
+              </div>
+
+              <Button
+                onClick={openAdd}
+                disabled={!calendarId.trim() || !delegateEmail.trim() || adding}
+              >
+                {adding ? <Loader2 className="animate-spin" /> : <UserPlus />}
+                Review &amp; grant access
+              </Button>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>Current access rules</CardTitle>
+              {listedCalendar && aclRules.length > 0 && (
+                <CardDescription>
+                  {aclRules.length} for {listedCalendar}
+                </CardDescription>
+              )}
+            </CardHeader>
+            <CardContent>
+              {aclRules.length === 0 ? (
+                <EmptyState>
+                  {listedCalendar
+                    ? `No access rules for ${listedCalendar}.`
+                    : "Look up a calendar to see who has access to it."}
+                </EmptyState>
+              ) : (
+                <div className="space-y-2">
+                  {aclRules.map((rule) => {
+                    const who = scopeLabel(rule.scope);
+                    return (
+                      <div
+                        key={rule.id}
+                        className="flex items-center justify-between gap-3 rounded-lg border bg-muted/30 p-3"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <p className="truncate text-sm font-medium" title={who}>
+                            {who}
+                          </p>
+                          <Badge variant={ROLE_BADGES[rule.role] ?? "outline"}>
+                            {roleLabel(rule.role)}
+                          </Badge>
+                        </div>
+                        {rule.scope?.type === "user" && (
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={`Remove ${rule.scope.value}'s access`}
+                            onClick={() => {
+                              if (!listedCalendar) return;
+                              setMessage(null);
+                              setRemoveError(null);
+                              setPendingRemove({ calendar: listedCalendar, rule });
+                            }}
+                            disabled={removing === rule.id}
+                          >
+                            {removing === rule.id ? (
+                              <Loader2 className="animate-spin" />
+                            ) : (
+                              <Trash2 className="text-danger" />
+                            )}
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+      </PageBody>
 
       <ConfirmActionDialog
         open={!!pendingAdd}
@@ -486,7 +497,7 @@ export default function CalendarDelegation() {
           setAddError(null);
         }}
         title="Grant calendar access"
-        summary={`Give ${pendingAdd?.delegate ?? "—"} ${pendingAdd?.role ?? ""} access to ${pendingAdd?.calendar ?? "—"}'s calendar.`}
+        summary={`Give ${pendingAdd?.delegate ?? "—"} access to ${pendingAdd?.calendar ?? "—"}'s calendar.`}
         tenant={tenant ? { name: tenant.name, adminEmail: tenant.adminEmail } : null}
         severity={addIsOwner ? "high" : "medium"}
         confirmPhrase={addIsOwner ? pendingAdd?.delegate : undefined}
@@ -495,13 +506,15 @@ export default function CalendarDelegation() {
         changes={[
           { label: "Calendar", after: pendingAdd?.calendar ?? "" },
           {
-            label: pendingAdd?.external ? "Grantee (outside your organisation)" : "Grantee",
+            label: pendingAdd?.external
+              ? "Grant access to (outside your organisation)"
+              : "Grant access to",
             after: pendingAdd?.delegate ?? "",
             emphasis: !!pendingAdd?.external,
           },
           {
-            label: "Role",
-            after: `${pendingAdd?.role ?? ""} — ${roleDescriptions[pendingAdd?.role ?? ""] ?? ""}`,
+            label: "Permission level",
+            after: roleLabel(pendingAdd?.role ?? ""),
             emphasis: pendingAdd?.role === "owner" || pendingAdd?.role === "writer",
           },
         ]}
@@ -521,9 +534,9 @@ export default function CalendarDelegation() {
               )}
               {addIsOwner && (
                 <p>
-                  <strong>Owner</strong> can re-share, transfer, and delete the
-                  calendar. Only grant this if {pendingAdd?.delegate} should
-                  have full control.
+                  An owner can change who the calendar is shared with, transfer
+                  it and delete it. Only grant this if {pendingAdd?.delegate}{" "}
+                  should have full control.
                 </p>
               )}
             </>
@@ -543,7 +556,7 @@ export default function CalendarDelegation() {
           setRemoveError(null);
         }}
         title="Remove calendar access"
-        summary={`Revoke ${pendingRemove?.rule.scope?.value ?? ""}'s ${pendingRemove?.rule.role ?? ""} access to ${pendingRemove?.calendar ?? ""}.`}
+        summary={`${pendingRemove?.rule.scope?.value ?? ""} will lose access to ${pendingRemove?.calendar ?? ""}'s calendar.`}
         tenant={tenant ? { name: tenant.name, adminEmail: tenant.adminEmail } : null}
         severity={pendingRemove?.rule.role === "owner" ? "high" : "medium"}
         confirmPhrase={
@@ -554,8 +567,8 @@ export default function CalendarDelegation() {
         changes={[
           { label: "Calendar", after: pendingRemove?.calendar ?? "" },
           {
-            label: "Removing",
-            before: `${pendingRemove?.rule.scope?.value ?? ""} (${pendingRemove?.rule.role ?? ""})`,
+            label: "Access to remove",
+            before: `${pendingRemove?.rule.scope?.value ?? ""} (${roleLabel(pendingRemove?.rule.role ?? "")})`,
             after: "no longer has access",
             emphasis: true,
           },
