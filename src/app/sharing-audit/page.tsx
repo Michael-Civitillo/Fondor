@@ -559,7 +559,7 @@ export default function SharingAudit() {
   };
 
   // Export-CSV state. Resolution can take many seconds for large audits so
-  // we surface a "Resolving paths…" indicator on the export button, with a
+  // we surface a "Preparing export…" indicator on the export button, with a
   // Cancel next to it that aborts the resolution (no file is produced then).
   const [exportBusy, setExportBusy] = useState(false);
 

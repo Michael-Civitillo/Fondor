@@ -444,7 +444,7 @@ export default function AuditLog() {
     <>
       <PageHeader
         title="Audit Log"
-        description="Every change made through Open Admin, newest first."
+        description="Every change Open Admin has made, newest first."
       />
 
       <PageBody>

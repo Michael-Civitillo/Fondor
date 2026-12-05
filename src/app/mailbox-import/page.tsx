@@ -717,20 +717,20 @@ export default function MailboxImport() {
           if (auditBaseline === null) {
             return {
               ok: false,
-              reason: `the connection dropped while ${range} were being sent, and the audit log can't be read to tell whether they were stored`,
+              reason: `the connection dropped while ${range} were being sent, and the audit log can't be read to tell whether they were added`,
             };
           }
           if (lostChecks >= LOST_CHECK_DELAYS_MS.length) {
             return {
               ok: false,
               reason: answeredSince
-                ? `the connection dropped while ${range} were being sent, and the server has no record of them. They were probably not stored, unless Open Admin's server stopped part-way through them`
+                ? `the connection dropped while ${range} were being sent, and the server has no record of them. They were probably not added, unless Open Admin's server stopped part-way through them`
                 : `the connection dropped while ${range} were being sent, and Open Admin's server hasn't answered since`,
             };
           }
           const wait = LOST_CHECK_DELAYS_MS[lostChecks++];
           showProgress(
-            `The connection dropped. Checking in ${Math.round(wait / 1000)} s whether ${range} were stored…`
+            `The connection dropped. Checking in ${Math.round(wait / 1000)} s whether ${range} were added…`
           );
           await sleep(wait, signal);
           let check: { count: number; newest: AuditEntry | null };
@@ -752,7 +752,7 @@ export default function MailboxImport() {
           if (ours !== auditRecorded + 1 || params.batchSize !== toSend.length) {
             return {
               ok: false,
-              reason: `the connection dropped while ${range} were being sent, and the audit log shows other imports into ${p.target} since, so it can't tell which of them were stored`,
+              reason: `the connection dropped while ${range} were being sent, and the audit log shows other imports into ${p.target} since, so it can't tell which of them were added`,
             };
           }
           auditRecorded++;
@@ -1064,7 +1064,7 @@ export default function MailboxImport() {
     // look that up rather than guess.
     const interrupted = inFlight as { batch: PendingMessage[]; lastLine: number } | null;
     if (interrupted && alive.current && auditBaseline !== null) {
-      showProgress("Cancelling. Checking which of the last messages sent were stored…");
+      showProgress("Cancelling. Checking which of the last messages sent were added…");
       const checkAc = new AbortController();
       abortRef.current = checkAc;
       try {

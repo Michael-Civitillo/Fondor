@@ -84,8 +84,7 @@ const STEPS: StepDefinition[] = [
   {
     id: "vacation",
     title: "Set vacation responder",
-    description:
-      "Replies to incoming mail to say they have left.",
+    description: "Replies to incoming mail to say they have left.",
     order: 1,
     needsSuccessor: false,
     defaultEnabled: true,
@@ -139,8 +138,7 @@ const STEPS: StepDefinition[] = [
   {
     id: "signOut",
     title: "Sign out of all sessions",
-    description:
-      "Ends their web and mobile sessions at once.",
+    description: "Ends their web and mobile sessions at once.",
     order: 7,
     needsSuccessor: false,
     defaultEnabled: true,
@@ -776,8 +774,8 @@ export default function Offboarding() {
                 )}
 
                 <p className="text-sm text-muted-foreground">
-                  If a step fails, the steps already done stay applied and the
-                  account is not signed out or suspended. Fix the problem, then
+                  If a step fails, the steps already done stay applied, and
+                  sign-out and suspension are held back. Fix the problem, then
                   run the steps that are left.
                 </p>
 

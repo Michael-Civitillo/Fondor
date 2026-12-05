@@ -140,11 +140,11 @@ export const SSO_PROVIDER_PRESETS: Record<SsoProvider, SsoProviderPreset> = {
     steps: [
       "In Google Cloud Console open APIs & Services → Credentials, then Create credentials → OAuth client ID.",
       "Pick Web application and add the redirect URI shown below under Authorized redirect URIs.",
-      "Copy the Client ID and Client secret — you'll paste them in the next step.",
-      "Under Google Auth Platform → Audience keep the user type Internal, so only accounts in your Workspace organization can complete sign-in.",
+      "Copy the Client ID and Client secret. You'll paste them in the next step.",
+      "Under Google Auth Platform → Audience keep the user type Internal, so only accounts in your Workspace organisation can complete sign-in.",
     ],
     notes: [
-      "Google accounts are public, so the allowlist step is mandatory for this provider: at least one domain or email must be listed.",
+      "Google accounts are public, so the \"Who can sign in\" step is required for this provider: at least one domain or email must be listed.",
     ],
   },
   entra: {
@@ -153,7 +153,7 @@ export const SSO_PROVIDER_PRESETS: Record<SsoProvider, SsoProviderPreset> = {
     fixedIssuer: null,
     issuerPlaceholder: "https://login.microsoftonline.com/<tenant-id>/v2.0",
     issuerHint:
-      "Use your Directory (tenant) ID from the app's Overview page — not \"common\" or \"organizations\".",
+      "Use your Directory (tenant) ID from the app's Overview page, not \"common\" or \"organizations\".",
     consoleUrl:
       "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
     consoleLabel: "Open Microsoft Entra admin center → App registrations",
@@ -200,7 +200,7 @@ export const SSO_PROVIDER_PRESETS: Record<SsoProvider, SsoProviderPreset> = {
       "Create a confidential web application that uses the authorization code flow.",
       "Register the redirect URI shown below.",
       "Note the issuer URL, the Client ID and the Client secret for the next step.",
-      "Make sure ID tokens include an email claim — the app requests the openid, email and profile scopes.",
+      "Make sure ID tokens include an email claim. The app requests the openid, email and profile scopes.",
     ],
     notes: [
       "ID tokens must be signed with an asymmetric algorithm (RS256, ES256, …) published at the provider's jwks_uri.",
