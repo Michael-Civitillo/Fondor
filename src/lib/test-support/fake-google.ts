@@ -101,10 +101,18 @@ export class FakeGoogle {
     const grant = bearer ? this.tokens.get(bearer) : undefined;
     let parsedBody: unknown = null;
     if (init.body !== undefined && init.body !== null) {
+      // A file upload arrives as a stream; "latin1" keeps its bytes as they are.
+      const streamed = Symbol.asyncIterator in Object(init.body);
+      let text = streamed ? "" : String(init.body);
+      if (streamed) {
+        for await (const chunk of init.body as unknown as AsyncIterable<Buffer | string>) {
+          text += Buffer.from(chunk as Buffer).toString("latin1");
+        }
+      }
       try {
-        parsedBody = JSON.parse(String(init.body));
+        parsedBody = JSON.parse(text);
       } catch {
-        parsedBody = String(init.body);
+        parsedBody = text;
       }
     }
     const call: Call = {

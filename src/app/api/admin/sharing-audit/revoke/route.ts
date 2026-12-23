@@ -11,6 +11,7 @@ import { errorStatusFor } from "@/lib/api-errors";
 const VALID_CATEGORIES: ReadonlySet<RevokeCategory> = new Set([
   "anyone",
   "domain",
+  "audience",
   "user",
   "group",
 ]);
@@ -103,7 +104,7 @@ export async function POST(request: NextRequest) {
       for (const c of body.categories) {
         if (typeof c !== "string" || !VALID_CATEGORIES.has(c as RevokeCategory)) {
           throw new ValidationError(
-            `Invalid category ${JSON.stringify(c)} — must be one of anyone, domain, user, group`
+            `Invalid category ${JSON.stringify(c)} — must be one of ${[...VALID_CATEGORIES].join(", ")}`
           );
         }
         parsed.push(c as RevokeCategory);

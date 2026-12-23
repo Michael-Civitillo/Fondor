@@ -7,6 +7,7 @@ import {
   GoogleTimeoutError,
   googleHttpStatus,
   isAbortError,
+  isPassingFailure,
   LicenseChangedError,
   NoSuchAccountError,
   SecurityFixStaleError,
@@ -44,14 +45,18 @@ export function errorStatusFor(e: unknown): number {
   return 500;
 }
 
-/** The standard `{ success: false, error }` failure body with a matching status. */
+/**
+ * The standard `{ success: false, error }` failure body with a matching
+ * status. `retry: true` is added when Google was only out of reach for the
+ * moment, so a page with a long job waits and asks again (see job-request.ts).
+ */
 export function errorResponse(
   e: unknown,
   fallback = "Unexpected error"
 ): NextResponse {
   const message = e instanceof Error ? e.message : fallback;
   return NextResponse.json(
-    { success: false, error: message },
+    { success: false, error: message, ...(isPassingFailure(e) ? { retry: true } : {}) },
     { status: errorStatusFor(e) }
   );
 }

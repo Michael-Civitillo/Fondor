@@ -1,7 +1,7 @@
 /**
- * The errors the Google helpers throw, and the two questions routes ask of
- * any error: what HTTP status did Google answer with, and was the request
- * cancelled.
+ * The errors the Google helpers throw, and the questions asked of any error:
+ * what HTTP status did Google answer with, was the request cancelled, and is
+ * it worth asking again.
  *
  * They live apart from admin-sdk.ts so that code which only needs to
  * recognise an error does not load the Google client libraries with it.
@@ -10,9 +10,10 @@
  * routes): when these lived in admin-sdk.ts, the first page anyone opened
  * loaded seven Google API clients and the auth stack behind them.
  *
- * No imports, on purpose. admin-sdk.ts re-exports everything here, so
- * existing imports from it keep working.
+ * Imports nothing but one small module, on purpose. admin-sdk.ts re-exports
+ * what routes use from here, so existing imports from it keep working.
  */
+import { tokenAnswerOf } from "./connection-diagnosis";
 
 /** What a licence change was about to act on is no longer what was confirmed. */
 export class LicenseChangedError extends Error {
@@ -123,4 +124,211 @@ export function isAbortError(e: unknown): boolean {
     err.code === "ABORT_ERR" ||
     err.code === "ERR_CANCELED"
   );
+}
+
+// ---------------------------------------------------------------------------
+// What a failure means
+// ---------------------------------------------------------------------------
+
+/** Where every access token comes from. */
+export const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
+
+/**
+ * Collect the machine-readable `reason` codes (and any quota-limit names) a
+ * Google API error carries, from every place the client libraries put them:
+ * the legacy `errors[].reason` list (Drive, Gmail, Calendar) and the newer
+ * ErrorInfo `details[]` entries (Admin SDK, Reports). Lower-cased.
+ */
+export function googleErrorInfo(e: unknown): { reasons: string[]; quotaLimits: string[] } {
+  const reasons: string[] = [];
+  const quotaLimits: string[] = [];
+  if (typeof e !== "object" || e === null) return { reasons, quotaLimits };
+  const err = e as {
+    errors?: unknown;
+    response?: { data?: { error?: { errors?: unknown; details?: unknown } } };
+  };
+  const collect = (list: unknown) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      const entry = item as
+        | { reason?: unknown; metadata?: { quota_limit?: unknown } }
+        | null;
+      if (typeof entry?.reason === "string" && entry.reason) {
+        reasons.push(entry.reason.toLowerCase());
+      }
+      const limit = entry?.metadata?.quota_limit;
+      if (typeof limit === "string" && limit) quotaLimits.push(limit.toLowerCase());
+    }
+  };
+  collect(err.errors);
+  collect(err.response?.data?.error?.errors);
+  collect(err.response?.data?.error?.details);
+  return { reasons, quotaLimits };
+}
+
+// Per-user / per-minute throttles: the request was rejected before any work,
+// so backing off and retrying is safe and usually succeeds.
+const RATE_LIMIT_REASONS = new Set([
+  "ratelimitexceeded",
+  "userratelimitexceeded",
+  "sharingratelimitexceeded",
+  "rate_limit_exceeded",
+  "resource_exhausted",
+]);
+// Budget exhaustion: a retry seconds later can never succeed and only burns
+// the whole backoff schedule (~10 s) before surfacing the same error.
+const EXHAUSTED_QUOTA_REASONS = new Set([
+  "dailylimitexceeded",
+  "storagequotaexceeded",
+]);
+
+/** Whether Google's refusal is about rate or quota, and which kind. */
+export function quotaState(e: unknown): { rateLimited: boolean; exhausted: boolean; msg: string } {
+  const msg =
+    typeof e === "object" && e && "message" in e
+      ? String((e as { message?: unknown }).message ?? "").toLowerCase()
+      : "";
+  const { reasons, quotaLimits } = googleErrorInfo(e);
+  const exhausted =
+    reasons.some((r) => EXHAUSTED_QUOTA_REASONS.has(r)) ||
+    quotaLimits.some((q) => q.includes("perday")) ||
+    /per day|daily limit|daily quota|storage quota/.test(msg);
+  const rateLimited =
+    reasons.some((r) => RATE_LIMIT_REASONS.has(r)) ||
+    msg.includes("rate limit") ||
+    msg.includes("ratelimit") ||
+    msg.includes("user rate") ||
+    msg.includes("quota");
+  return { rateLimited, exhausted, msg };
+}
+
+/** Google said "slow down" or "out of quota", which says nothing about the request itself. */
+export function isQuotaRefusal(e: unknown): boolean {
+  const status = httpStatusOf(e);
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  const { rateLimited, exhausted } = quotaState(e);
+  return rateLimited || exhausted;
+}
+
+/**
+ * The system error code of a call that got no answer at all, from wherever
+ * the HTTP client left it: on the error itself, or down its chain of causes
+ * (Node's "fetch failed" carries the real reason one or two levels down).
+ */
+export function networkErrorCode(e: unknown): string | null {
+  let cur: unknown = e;
+  for (let depth = 0; depth < 5 && typeof cur === "object" && cur !== null; depth++) {
+    const code = (cur as { code?: unknown }).code;
+    if (typeof code === "string" && /^[A-Z][A-Z0-9_]+$/.test(code)) return code;
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return null;
+}
+
+// Nothing left this machine: the name didn't resolve, or nothing accepted the
+// connection. Sending again can't repeat anything, so even a write may retry.
+export const NEVER_SENT_CODES = new Set([
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ECONNREFUSED",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+// The connection failed somewhere along the way. The request may have
+// arrived, so only a call that is safe to repeat retries these.
+export const DROPPED_CONNECTION_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ECONNABORTED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EHOSTDOWN",
+  "ENETDOWN",
+  "UND_ERR_SOCKET",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  // The answer stopped half-way.
+  "ERR_STREAM_PREMATURE_CLOSE",
+]);
+
+/**
+ * Whether a call got no answer because of the connection, as far as can be
+ * told: by the code, or by what Node's fetch and the older node-fetch say for
+ * any failed connection whose code got lost on the way.
+ */
+export function isConnectionFault(e: unknown): boolean {
+  const code = networkErrorCode(e);
+  if (code && (NEVER_SENT_CODES.has(code) || DROPPED_CONNECTION_CODES.has(code))) return true;
+  const msg = quotaState(e).msg;
+  return (
+    /econnreset|etimedout|socket hang up|network|timeout|fetch failed/.test(msg) ||
+    /^request to .* failed/.test(msg)
+  );
+}
+
+/** The failed request was the one for an access token: the call itself was never made. */
+function failedAtTokenRequest(e: unknown): boolean {
+  let cur: unknown = e;
+  for (let depth = 0; depth < 5 && typeof cur === "object" && cur !== null; depth++) {
+    const { config, cause } = cur as { config?: { url?: unknown }; cause?: unknown };
+    if (config?.url !== undefined) return String(config.url) === TOKEN_ENDPOINT;
+    cur = cause;
+  }
+  return false;
+}
+
+/** What a failed call says about the calls that were to come after it. */
+export interface FailureVerdict {
+  /**
+   * "item": Google refused this one thing, and the next is another question.
+   * "moment": Google could not be asked just now (no connection, "slow down",
+   * a fault on its side), so the same call is worth making again soon.
+   * "access": the next call would be refused too, and so would this one again:
+   * the key, the permission, the account, or a limit that lasts for hours.
+   */
+  about: "item" | "moment" | "access";
+  /** Whether a write may have been carried out all the same. */
+  applied: "no" | "unknown";
+}
+
+/**
+ * Tell a refusal of one item apart from Google being out of reach.
+ *
+ * Long jobs take one item after another, and used to put down every failure
+ * to the item in hand. A connection lost for ten seconds then "failed" every
+ * message it met on the way, at full speed, and the job reported itself
+ * finished with most of a mailbox missing.
+ */
+export function judgeFailure(e: unknown): FailureVerdict {
+  if (failedAtTokenRequest(e)) {
+    const answer = tokenAnswerOf(e);
+    return { about: answer === "none" ? "moment" : "access", applied: "no" };
+  }
+  const status = httpStatusOf(e);
+  if (status === null) {
+    const code = networkErrorCode(e);
+    return {
+      // Neither an answer nor a connection fault: nothing to wait out.
+      about: isConnectionFault(e) ? "moment" : "item",
+      applied: code && NEVER_SENT_CODES.has(code) ? "no" : "unknown",
+    };
+  }
+  if (isQuotaRefusal(e)) {
+    return { about: quotaState(e).exhausted ? "access" : "moment", applied: "no" };
+  }
+  if (status >= 500) return { about: "moment", applied: "unknown" };
+  const { reasons } = googleErrorInfo(e);
+  const access = status === 401 || status === 403 || reasons.includes("failedprecondition");
+  return { about: access ? "access" : "item", applied: "no" };
+}
+
+/**
+ * Whether the same request may well succeed in a moment: Google could not be
+ * reached, asked for a pause, or had a fault of its own. Routes pass this on
+ * so that a page with a long job waits and asks again, and gives up on
+ * everything else at once.
+ */
+export function isPassingFailure(e: unknown): boolean {
+  return judgeFailure(e).about === "moment";
 }

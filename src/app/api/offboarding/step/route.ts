@@ -5,6 +5,8 @@ import type { Tenant } from "@/lib/tenant-types";
 import {
   buildGmailClient,
   buildCalendarClient,
+  listDomains,
+  lockPassword,
   removeUserFromAllGroups,
   revokeAllOAuthTokens,
   signOutAllSessions,
@@ -38,6 +40,7 @@ const KNOWN_STEPS: ReadonlySet<string> = new Set([
   "drive",
   "groups",
   "revokeTokens",
+  "password",
   "signOut",
   "suspend",
 ]);
@@ -70,7 +73,7 @@ const GMAIL_VACATION_SCOPES = [
  *
  * Body: {
  *   step: "vacation" | "forward" | "calendar" | "drive" | "groups"
- *       | "revokeTokens" | "signOut" | "suspend",
+ *       | "revokeTokens" | "password" | "signOut" | "suspend",
  *   user: string,                         // user being offboarded
  *   confirm: string,                      // must equal `user` (typed confirmation)
  *   successor?: string,                   // for forward/calendar/drive
@@ -411,6 +414,15 @@ export async function POST(request: NextRequest) {
         // Handing an entire Drive to an address outside the verified domains is
         // the largest data egress of any step — gate it like forward/calendar.
         await requireInternalOrConfirmed(successor);
+        // Confirmed or not, Google moves files only between accounts of one
+        // organisation, and its own answer to this ("Resource Not Found:
+        // userKey") names neither the successor nor the reason.
+        const domains = await listDomains(tenant).catch(() => null);
+        if (domains && !domains.some((d) => d.verified && d.domainName === emailDomain(successor))) {
+          throw new ValidationError(
+            `Google only hands Drive files over inside the organisation, and ${successor} is outside it. Leave this step out, or run it on its own with somebody inside.`
+          );
+        }
         const result = await transferDrive(tenant, user, successor);
         audit({
           action: "offboarding.drive",
@@ -489,6 +501,21 @@ export async function POST(request: NextRequest) {
           },
           { status: result.failed > 0 ? 502 : 200 }
         );
+      }
+
+      case "password": {
+        await lockPassword(tenant, user);
+        audit({
+          action: "offboarding.password",
+          ...auditBase,
+          params: { user },
+          outcome: "success",
+          actor,
+        });
+        return NextResponse.json({
+          success: true,
+          data: { message: "Password changed to one nobody has" },
+        });
       }
 
       case "signOut": {

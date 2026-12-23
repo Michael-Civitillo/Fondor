@@ -47,6 +47,11 @@ export default function CalendarTransfer() {
     // a stale set could classify an external target as internal and set the
     // dialog severity wrong. The tenantId pin keeps the request itself
     // consistent with the tenant this effect run is for.
+    // A dialog opened for one tenant must not stay open and be confirmed for
+    // another, and what the last one said is about the tenant it was in.
+    setConfirmOpen(false);
+    setDialogError(null);
+    setMessage(null);
     let cancelled = false;
     setVerifiedDomains(null);
     tfetch("/api/admin/domains", {}, tenantId)

@@ -57,6 +57,11 @@ export default function EmailTransfer() {
   } | null>(null);
 
   useEffect(() => {
+    // A dialog opened for one tenant must not stay open and be confirmed for
+    // another, and what the last one said is about the tenant it was in.
+    setConfirmOpen(false);
+    setDialogError(null);
+    setMessage(null);
     let cancelled = false;
     setDomainsKnown(false);
     tfetch("/api/admin/domains", {}, tenantId)

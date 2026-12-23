@@ -55,7 +55,6 @@ interface GroupMember {
   status: string;
 }
 
-const ROLES = ["MEMBER", "MANAGER", "OWNER"] as const;
 
 /** Google's role names as the page shows them. */
 const ROLE_LABELS: Record<string, string> = {
@@ -65,6 +64,21 @@ const ROLE_LABELS: Record<string, string> = {
 };
 
 const roleLabel = (role: string) => ROLE_LABELS[role] ?? role;
+
+/**
+ * What the add form offers. "Member" is what it starts on, so it says nothing
+ * about somebody who is in the group already: sent as a role, it took a
+ * group's only owner down to a member because nobody had touched the box.
+ * Taking a role away is a choice of its own.
+ */
+const NO_ROLE = "NONE";
+const ADD_ROLES: ReadonlyArray<readonly [value: string, label: string]> = [
+  [NO_ROLE, "Member"],
+  ["MANAGER", "Manager"],
+  ["OWNER", "Owner"],
+  ["MEMBER", "Member, taking away a higher role"],
+];
+const ADD_ROLE_LABELS = Object.fromEntries(ADD_ROLES);
 
 const ROLE_BADGES: Record<string, "outline" | "warning" | "accent"> = {
   MEMBER: "outline",
@@ -104,7 +118,7 @@ export default function Groups() {
   const [membersPageToken, setMembersPageToken] = useState<string | null>(null);
   const [membersLoading, setMembersLoading] = useState(false);
   const [newMember, setNewMember] = useState("");
-  const [newRole, setNewRole] = useState("MEMBER");
+  const [newRole, setNewRole] = useState(NO_ROLE);
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<string | null>(null);
   // The group, member and role the add dialog acts on, pinned when it opens:
@@ -306,7 +320,9 @@ export default function Groups() {
           body: JSON.stringify({
             group: p.group,
             member: p.member,
-            role: p.role,
+            // Left out unless one was picked: the server then adds a member,
+            // and leaves somebody who is in the group as they are.
+            role: p.role === NO_ROLE ? undefined : p.role,
             // Both are the member's address as the operator typed it in the
             // dialog, which asks for it whenever either applies: the server
             // wants it for an Owner, and for anyone outside the tenant.
@@ -334,8 +350,8 @@ export default function Groups() {
           text: result.data?.alreadyMember
             ? result.data?.roleChanged
               ? `${p.member} was already a member of ${p.group}. Role changed from ${result.data?.previousRole ? roleLabel(result.data.previousRole) : "?"} to ${roleLabel(p.role)}`
-              : `${p.member} was already a member of ${p.group}`
-            : `Added ${p.member} to ${p.group} as ${roleLabel(p.role).toLowerCase()}`,
+              : `${p.member} was already in ${p.group}, and keeps the role they have`
+            : `Added ${p.member} to ${p.group} as ${p.role === NO_ROLE ? "member" : roleLabel(p.role).toLowerCase()}`,
         });
       } else {
         // Stay in the dialog: that is where the operator is looking.
@@ -588,7 +604,7 @@ export default function Groups() {
                           <Select
                             value={newRole}
                             onValueChange={(v) => v && setNewRole(v)}
-                            items={ROLE_LABELS}
+                            items={ADD_ROLE_LABELS}
                           >
                             <SelectTrigger
                               className="w-32 shrink-0"
@@ -597,9 +613,9 @@ export default function Groups() {
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
-                              {ROLES.map((r) => (
-                                <SelectItem key={r} value={r}>
-                                  {ROLE_LABELS[r]}
+                              {ADD_ROLES.map(([value, label]) => (
+                                <SelectItem key={value} value={value}>
+                                  {label}
                                 </SelectItem>
                               ))}
                             </SelectContent>
@@ -829,7 +845,7 @@ export default function Groups() {
           setAddError(null);
         }}
         title="Add group member"
-        summary={`Add ${pendingAdd?.member ?? "—"} to ${pendingAdd?.group ?? "—"} as ${roleLabel(pendingAdd?.role ?? "").toLowerCase()}.`}
+        summary={`Add ${pendingAdd?.member ?? "—"} to ${pendingAdd?.group ?? "—"} as ${(ADD_ROLE_LABELS[pendingAdd?.role ?? NO_ROLE] ?? "").toLowerCase()}.`}
         tenant={
           tenant ? { name: tenant.name, adminEmail: tenant.adminEmail } : null
         }
@@ -848,8 +864,13 @@ export default function Groups() {
           },
           {
             label: "Role",
-            after: roleLabel(pendingAdd?.role ?? ""),
-            emphasis: !!pendingAdd && pendingAdd.role !== "MEMBER",
+            after:
+              pendingAdd?.role === NO_ROLE
+                ? "Member. Somebody already in the group keeps the role they have"
+                : pendingAdd?.role === "MEMBER"
+                  ? "Member, also when they are an owner or manager now"
+                  : roleLabel(pendingAdd?.role ?? ""),
+            emphasis: !!pendingAdd && pendingAdd.role !== NO_ROLE,
           },
         ]}
         warnings={

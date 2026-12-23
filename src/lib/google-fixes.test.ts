@@ -10,18 +10,24 @@ import {
   assertNotImpersonatedAdmin,
   buildInitialTransferCursor,
   changePrimaryDomain,
+  exportMailboxPage,
   getUser,
   importMessageBatch,
   isAlreadyExistsError,
+  listDriveFolders,
   listExternallySharedDriveFiles,
   listExternallySharedFiles,
   NoSuchAccountError,
   resolveImportLabels,
   revokeAllOAuthTokens,
   revokeExternalPermissions,
+  sanitizeTransferCursor,
   transferDriveFoldersOwnership,
   withGoogleRetry,
+  type DriveTransferCursor,
+  type DriveTransferProgress,
 } from "./admin-sdk";
+import { isPassingFailure } from "./google-errors";
 import { ValidationError } from "./validate";
 import type { Tenant } from "./tenant-types";
 import {
@@ -30,6 +36,7 @@ import {
   installFakeGoogle,
   json,
   type Call,
+  type Handler,
 } from "./test-support/fake-google";
 
 const fake = installFakeGoogle();
@@ -64,7 +71,7 @@ const USERS_PATH = "/admin/directory/v1/users";
 
 /** Domains and user lookups, then whatever `rest` answers. */
 const withDirectory =
-  (rest: (call: Call, path: string) => Response | undefined = () => undefined) =>
+  (rest: Handler | ((call: Call, path: string) => ReturnType<Handler>) = () => undefined) =>
   (call: Call) => {
     const path = decodeURIComponent(call.url.pathname);
     if (path.endsWith("/customer/my_customer/domains")) return json(DOMAINS);
@@ -174,7 +181,63 @@ describe("shared drive scan", () => {
   });
 });
 
+describe("a share with one of the organisation's own target audiences", () => {
+  const audience = { id: "aud", type: "domain", role: "reader", domain: "01x7abc.audience.googledomains.com" };
+  const withFile = (extra: unknown[]) =>
+    google.reset(
+      withDirectory((call, path) => {
+        const permissions = [perm("alice@example.com", { role: "owner" }), audience, ...extra];
+        if (path === "/drive/v3/files") return json({ files: [{ id: "doc1", name: "Plan", permissions }] });
+        if (path === "/drive/v3/files/doc1") return json({ id: "doc1", name: "Plan" });
+        if (path === "/drive/v3/files/doc1/permissions") return json({ permissions });
+        return call.method === "DELETE" ? new Response(null, { status: 204 }) : undefined;
+      })
+    );
+  const removed = () => google.calls.filter((c) => c.method === "DELETE").map((c) => decodeURIComponent(c.url.pathname.split("/").pop() ?? ""));
+
+  it("is shown as that, not as a company's whole domain", async () => {
+    withFile([]);
+    const { files } = await listExternallySharedFiles(tenant, "alice@example.com");
+    assert.deepEqual(files[0].external.map((p) => [p.type, p.target]), [["audience", "01x7abc"]]);
+  });
+
+  it("stays when outside sharing is removed, unless it is asked for", async () => {
+    withFile([perm("partner@outside.org")]);
+    await revokeExternalPermissions(tenant, "alice@example.com", ["doc1"]);
+    assert.deepEqual(removed(), ["p-partner@outside.org"]);
+    withFile([]);
+    await revokeExternalPermissions(tenant, "alice@example.com", ["doc1"], { categories: ["audience"] });
+    assert.deepEqual(removed(), ["aud"]);
+  });
+});
+
 describe("removing outside sharing", () => {
+  it("does not report files as shared that lost it with their folder", async () => {
+    // The files' turn comes before the folder's, which holds the grant.
+    let shared = true;
+    const ids = ["doc1", "doc2", "doc3", "folder1"];
+    google.reset(
+      withDirectory(async (call, path) => {
+        const id = path.split("/")[4];
+        if (call.method === "DELETE") {
+          if (id !== "folder1") return googleError(403, "The permission is inherited and cannot be deleted.", "cannotDeletePermission");
+          await new Promise((r) => setTimeout(r, 50));
+          shared = false;
+          return new Response(null, { status: 204 });
+        }
+        if (path.endsWith("/permissions")) return json({ permissions: shared ? [perm("partner@outside.org")] : [] });
+        return json({ id, name: id });
+      })
+    );
+    const { results } = await revokeExternalPermissions(tenant, "alice@example.com", ids);
+    assert.deepEqual(results.map((r) => [r.fileId, r.removed, r.errors.length]), [
+      ["doc1", 0, 0],
+      ["doc2", 0, 0],
+      ["doc3", 0, 0],
+      ["folder1", 1, 0],
+    ]);
+  });
+
   const FILE = "/drive/v3/files/doc1";
   const outside = perm("partner@outside.org");
 
@@ -274,6 +337,87 @@ describe("Drive folder transfer", () => {
     // needed its own permissions.list.
     const lists = google.calls.filter((c) => c.method === "GET" && c.url.pathname.endsWith("/permissions"));
     assert.deepEqual(lists.map((c) => c.url.pathname.split("/")[4]), ["folderTop001"]);
+  });
+
+  /** Run chunk after chunk, as the page does, and add up what they say. */
+  const runAll = async (cursor: DriveTransferCursor | null, chunks = 10) => {
+    const totals = { transferred: 0, alreadyOwned: 0, notOwned: 0, errors: 0, unopened: 0 };
+    let stalled: DriveTransferProgress["stalled"];
+    for (let i = 0; cursor && i < chunks && !stalled; i++) {
+      const out: DriveTransferProgress = await transferDriveFoldersOwnership(tenant, "alice@example.com", "bob@example.com", sanitizeTransferCursor(JSON.parse(JSON.stringify(cursor))));
+      totals.transferred += out.transferred;
+      totals.alreadyOwned += out.alreadyOwned;
+      totals.notOwned += out.notOwned;
+      totals.errors += out.errors.length;
+      totals.unopened += out.unopened.length;
+      stalled = out.stalled;
+      cursor = out.nextCursor;
+    }
+    return { totals, cursor, stalled };
+  };
+
+  it("hands over the selected folder last, so a stopped transfer can be found again", async () => {
+    const owners: Record<string, string> = {};
+    google.reset(withDirectory((call, path) => tree(call, path, owners)));
+    await runAll(buildInitialTransferCursor(["folderTop001"]));
+    const order = google.calls
+      .filter((c) => c.method === "POST" && c.url.pathname.endsWith("/permissions"))
+      .map((c) => c.url.pathname.split("/")[4]);
+    assert.deepEqual(order, ["folderSub001", "fileDoc00001", "folderTop001"]);
+  });
+
+  it("carries on where it was when Google drops out, and counts nothing twice", async () => {
+    const owners: Record<string, string> = {};
+    const names = Array.from({ length: 40 }, (_, i) => `fileMany${String(i).padStart(4, "0")}`);
+    let left = 15;
+    google.reset(
+      withDirectory((call, path) => {
+        if (path === "/drive/v3/files" && call.url.searchParams.get("q")?.includes("folderSub001")) {
+          return json({ files: names.map((id) => ({ id, name: id, mimeType: "text/plain", ownedByMe: owners[id] === undefined, owners: [{ emailAddress: owners[id] ?? "alice@example.com" }], permissions: [perm(owners[id] ?? "alice@example.com", { role: "owner" })] })) });
+        }
+        if (call.method === "POST" && path.includes("fileMany") && left-- <= 0) return networkError("ENOTFOUND");
+        return tree(call, path, owners);
+      })
+    );
+    const first = await runAll(buildInitialTransferCursor(["folderTop001"]));
+    assert.equal(first.stalled?.retry, true);
+    assert.deepEqual([first.totals.errors, owners.folderTop001], [0, undefined], "no item is blamed, and the folder stays");
+    left = Infinity;
+    const rest = await runAll(first.cursor);
+    assert.equal(rest.stalled, undefined);
+    // 40 files, the subfolder and the selected folder.
+    assert.equal(first.totals.transferred + rest.totals.transferred, 42);
+    assert.deepEqual([first.totals.alreadyOwned + rest.totals.alreadyOwned, rest.totals.errors], [0, 0]);
+  });
+
+  it("asks again for a folder it could not list, and names one Drive won't open", async () => {
+    const owners: Record<string, string> = {};
+    let answer: (() => Response) | null = () => networkError("ECONNRESET");
+    google.reset(
+      withDirectory((call, path) =>
+        answer && path === "/drive/v3/files" && call.url.searchParams.get("q")?.includes("folderSub001") ? answer() : tree(call, path, owners)
+      )
+    );
+    const first = await runAll(buildInitialTransferCursor(["folderTop001"]));
+    assert.equal(first.stalled?.retry, true);
+    assert.equal(first.cursor?.current?.folderId, "folderSub001");
+    answer = null;
+    assert.equal((await runAll(first.cursor)).totals.transferred, 2, "the file in it, and the selected folder");
+
+    answer = () => googleError(403, "The user does not have sufficient permissions for this file.", "insufficientFilePermissions");
+    const refused = await runAll(buildInitialTransferCursor(["folderTop001"]));
+    assert.deepEqual([refused.totals.unopened, refused.totals.errors, refused.cursor], [1, 0, null]);
+  });
+
+  it("lists folders at the top whoever owns them", async () => {
+    google.reset((call) =>
+      call.url.pathname === "/drive/v3/files"
+        ? json({ files: [{ id: "folderTop001", name: "Projects", ownedByMe: false }, { id: "folderTop002", name: "Notes", ownedByMe: true }] })
+        : undefined
+    );
+    const { folders } = await listDriveFolders(tenant, "alice@example.com");
+    assert.deepEqual(folders.map((f) => [f.name, f.ownedByUser]), [["Projects", false], ["Notes", true]]);
+    assert.ok(!/in owners/.test(google.calls[0].url.searchParams.get("q") ?? ""));
   });
 
   it("recognises the receiver by account when an alias was typed", async () => {
@@ -377,6 +521,55 @@ describe("token revoke", () => {
   });
 });
 
+/** Run with no `window`. (The HTTP client keeps the stand-in's fetch once it has used it.) */
+async function withoutWindow<T>(work: () => Promise<T>): Promise<T> {
+  const g = globalThis as { window?: unknown };
+  const { window } = g;
+  delete g.window;
+  try {
+    return await work();
+  } finally {
+    g.window = window;
+  }
+}
+
+/** The connection breaks before an answer comes. */
+const networkError = (code: string) => {
+  throw Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error(code), { code }) });
+};
+
+describe("mailbox export", () => {
+  const LIST = "/gmail/v1/users/me/messages";
+  const mailbox = (get: (id: string) => Response) =>
+    google.reset((call) => {
+      const path = call.url.pathname;
+      if (path === LIST) return json({ messages: ["a", "b", "c", "d", "e", "f"].map((id) => ({ id })) });
+      if (path === "/gmail/v1/users/me/labels") return json({ labels: [] });
+      return path.startsWith(`${LIST}/`) ? get(path.split("/").pop()!) : undefined;
+    });
+  const mail = (id: string) => json({ id, raw: "UmF3" });
+
+  it("leaves out only a message Google refuses, by name", async () => {
+    mailbox((id) => (id === "c" ? googleError(404, "Requested entity was not found.", "notFound") : mail(id)));
+    const page = await exportMailboxPage(tenant, "alice@example.com");
+    assert.deepEqual(page.messages.map((m) => m.id), ["a", "b", "d", "e", "f"]);
+    assert.deepEqual(page.skipped.map((s) => s.id), ["c"]);
+    assert.equal(page.pendingIds, null);
+  });
+
+  it("asks again for what a passing fault kept it from reading", async () => {
+    let down = true;
+    mailbox((id) => (down && id > "b" ? networkError("ECONNRESET") : mail(id)));
+    const first = await exportMailboxPage(tenant, "alice@example.com");
+    assert.deepEqual([first.skipped, first.pendingIds], [[], ["c", "d", "e", "f"]]);
+    // Still down, and nothing to hand over: that is the answer then.
+    await assert.rejects(exportMailboxPage(tenant, "alice@example.com", { pendingIds: first.pendingIds! }), isPassingFailure);
+    down = false;
+    const rest = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: first.pendingIds! });
+    assert.deepEqual(rest.messages.map((m) => m.id), ["c", "d", "e", "f"]);
+  });
+});
+
 describe("mailbox import", () => {
   const MESSAGES = "/gmail/v1/users/me/messages";
 
@@ -401,9 +594,96 @@ describe("mailbox import", () => {
     });
     const result = await importMessageBatch(tenant, "alice@example.com", [{ raw: "UmF3", labelIds: ["INBOX"] }]);
     assert.equal(result.inserted, 0);
-    assert.equal(result.failed, 1);
+    assert.equal(result.failed, 0, "nothing is wrong with the message");
+    assert.deepEqual(result.interrupted, { reason: "Daily limit exceeded", retry: false });
     assert.equal(result.insertedWithoutLabels, undefined);
     assert.equal(google.calls.filter((c) => c.method === "POST").length, 1, "no label-less second insert");
+  });
+
+  /** Ten messages, of which Google takes the first `accepted` and then does something else. */
+  const importTen = async (accepted: number, then: (n: number) => Response) => {
+    let n = 0;
+    google.reset((call) => {
+      if (call.url.pathname !== MESSAGES || call.method !== "POST") return undefined;
+      return ++n <= accepted ? json({ id: `m${n}` }) : then(n);
+    });
+    const messages = Array.from({ length: 10 }, (_, i) => ({ raw: Buffer.from(`m${i}`).toString("base64url") }));
+    return importMessageBatch(tenant, "alice@example.com", messages);
+  };
+  it("stops at a lost connection, and says which messages are settled", async () => {
+    // Certainly never sent: everything after the first four goes again.
+    const offline = await importTen(4, () => networkError("ENOTFOUND"));
+    assert.deepEqual([offline.inserted, offline.failed, offline.interrupted?.retry], [4, 0, true]);
+    assert.deepEqual(offline.insertedIndexes, [0, 1, 2, 3]);
+
+    // Sent, and no answer: those few may be there, so they are not sent twice.
+    const dropped = await importTen(4, () => networkError("ECONNRESET"));
+    assert.equal(dropped.inserted, 4);
+    assert.ok(dropped.failed >= 1 && dropped.failed <= 3, String(dropped.failed));
+    assert.equal(dropped.failed, dropped.errors.length);
+    assert.match(dropped.errors[0].message, /may have added it all the same/);
+    assert.equal(dropped.interrupted?.retry, true);
+  });
+
+  it("risks one message, not three, on finding out whether Google is back", async () => {
+    google.reset((call) => (call.url.pathname === MESSAGES ? networkError("ECONNRESET") : undefined));
+    const messages = Array.from({ length: 10 }, () => ({ raw: "UmF3" }));
+    const down = await importMessageBatch(tenant, "alice@example.com", messages, { probe: true });
+    assert.deepEqual([down.inserted, down.failed, down.interrupted?.retry], [0, 1, true]);
+    google.reset((call) => (call.url.pathname === MESSAGES ? json({ id: "m" }) : undefined));
+    const back = await importMessageBatch(tenant, "alice@example.com", messages, { probe: true });
+    assert.deepEqual([back.inserted, back.failed], [10, 0]);
+  });
+
+  it("knows a lost connection by its words when its code got lost too", async () => {
+    google.reset((call) => {
+      if (call.url.pathname !== MESSAGES) return undefined;
+      throw new Error("request to https://gmail.googleapis.com/x failed, reason: read ECONNRESET");
+    });
+    const down = await importMessageBatch(tenant, "alice@example.com", [{ raw: "UmF3" }, { raw: "UmF3" }], { probe: true });
+    assert.deepEqual([down.failed, down.interrupted?.retry], [1, true]);
+  });
+
+  it("stops when Google asks for a pause it does not take back, or has a fault", async () => {
+    const faulty = await importTen(2, () => googleError(503, "Backend Error", "backendError"));
+    assert.deepEqual([faulty.inserted, faulty.interrupted?.retry], [2, true]);
+    assert.ok(faulty.failed <= 3);
+  });
+
+  it("does not come back for an account that is refused, whatever the message", async () => {
+    const refused = await importTen(0, () => googleError(400, "Mail service not enabled", "failedPrecondition"));
+    assert.deepEqual([refused.inserted, refused.failed, refused.interrupted], [0, 0, { reason: "Mail service not enabled", retry: false }]);
+    google.reset(() => undefined);
+    google.tokenFailure = () => json({ error: "invalid_grant", error_description: "Invalid email or User ID" }, 400);
+    const noSuchUser = await importMessageBatch(tenant, "nobody@example.com", [{ raw: "UmF3" }, { raw: "UmF3" }]);
+    assert.deepEqual([noSuchUser.failed, noSuchUser.interrupted?.retry], [0, false]);
+  });
+
+  it("carries on past a message Google won't have", async () => {
+    let n = 0;
+    google.reset((call) =>
+      call.url.pathname !== MESSAGES ? undefined : ++n === 2 ? googleError(400, "Invalid raw", "invalidArgument") : json({ id: "m" })
+    );
+    const result = await importMessageBatch(tenant, "alice@example.com", [{ raw: "UmF3" }, { raw: "UmF3" }, { raw: "UmF3" }, { raw: "UmF3" }]);
+    assert.deepEqual([result.inserted, result.failed, result.interrupted], [3, 1, undefined]);
+  });
+
+  it("uploads a large message as the mail itself, byte for byte", async () => {
+    google.reset((call) => (call.url.pathname === `/upload${MESSAGES}` ? json({ id: "m1" }) : undefined));
+    const mail = Buffer.alloc(5 * 1024 * 1024, "Subject: caf\u00e9\r\n\r\nbody \xff\x00 ", "latin1");
+    // The stand-in is installed as `window`, and where there is one Google's
+    // library builds uploads the way a browser would. The server has none.
+    const result = await withoutWindow(() =>
+      importMessageBatch(tenant, "alice@example.com", [{ raw: mail.toString("base64url"), labelIds: ["INBOX"] }])
+    );
+    assert.deepEqual([result.inserted, result.failed], [1, 0]);
+    const [call] = google.calls;
+    assert.equal(call.url.searchParams.get("uploadType"), "multipart");
+    assert.equal(call.url.searchParams.get("internalDateSource"), "dateHeader");
+    const sent = String(call.body);
+    assert.match(sent.slice(0, 400), /"labelIds":\["INBOX"\]/);
+    assert.match(sent.slice(0, 400), /content-type: message\/rfc822/i);
+    assert.ok(Buffer.from(sent, "latin1").includes(mail), "the message arrives unchanged");
   });
 
   it("says which labels could not be created", async () => {

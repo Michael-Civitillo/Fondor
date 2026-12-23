@@ -30,6 +30,8 @@ import {
   StopCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { askForStep, PATIENCE_MS, sentence, wait } from "@/lib/job-request";
+import { useLeaveGuard } from "@/lib/use-leave-guard";
 import {
   tfetch,
   useCurrentTenant,
@@ -43,6 +45,8 @@ import {
 interface FolderNode {
   id: string;
   name: string;
+  /** False for a folder that is somebody else's already. */
+  ownedByUser: boolean;
   parentId: string | null;
   childrenIds: string[];
   childrenLoaded: boolean;
@@ -57,20 +61,24 @@ interface FolderListResponse {
   nextPageToken: string | null;
 }
 
-interface TransferCursor {
-  queue: string[];
-  current: {
-    folderId: string;
-    pageToken: string | null;
-    selfTransferred: boolean;
-  } | null;
+/** Where the server is in the walk. It is handed back as it came. */
+type TransferCursor = { readonly __cursor: unique symbol };
+
+interface FailedItem {
+  id: string;
+  name: string | null;
+  message: string;
 }
 
 interface TransferProgress {
   transferred: number;
   alreadyOwned: number;
   notOwned: number;
-  errors: Array<{ id: string; name: string | null; message: string }>;
+  errors: FailedItem[];
+  /** Folders Drive would not open: nothing in them was looked at. */
+  unopened: FailedItem[];
+  /** Google could not be used for the rest; `nextCursor` carries on from there. */
+  stalled?: { reason: string; retry: boolean };
   nextCursor: TransferCursor | null;
 }
 
@@ -78,9 +86,33 @@ interface ProgressTotals {
   transferred: number;
   alreadyOwned: number;
   notOwned: number;
-  errors: Array<{ id: string; name: string | null; message: string }>;
-  chunks: number;
+  /** The first ERROR_LIST_CAP of them; the counts are of all. */
+  errors: FailedItem[];
+  errorCount: number;
+  unopened: FailedItem[];
+  unopenedCount: number;
   done: boolean;
+}
+
+const NOTHING_YET: ProgressTotals = {
+  transferred: 0,
+  alreadyOwned: 0,
+  notOwned: 0,
+  errors: [],
+  errorCount: 0,
+  unopened: [],
+  unopenedCount: 0,
+  done: false,
+};
+
+/** A transfer that stopped part-way, with everything needed to go on with it. */
+interface StoppedRun {
+  cursor: TransferCursor;
+  from: string;
+  to: string;
+  tenantId: string | null;
+  tenantName: string | null;
+  totals: ProgressTotals;
 }
 
 /** One line of the folder tree as drawn: a folder, or a note under one. */
@@ -98,11 +130,12 @@ const FOLDER_SELECTION_CAP = 100;
 const ERROR_LIST_CAP = 200;
 
 const newNode = (
-  f: { id: string; name: string },
+  f: { id: string; name: string; ownedByUser: boolean },
   parentId: string | null
 ): FolderNode => ({
   id: f.id,
   name: f.name,
+  ownedByUser: f.ownedByUser,
   parentId,
   childrenIds: [],
   childrenLoaded: false,
@@ -151,14 +184,22 @@ export default function DriveTransfer() {
   // clicked Cancel or navigated away.
   const transferAbortRef = useRef<AbortController | null>(null);
   const alive = useRef(true);
+  const stopForGood = () => {
+    alive.current = false;
+    cancelRef.current = true;
+    transferAbortRef.current?.abort();
+  };
   useEffect(() => {
     alive.current = true;
-    return () => {
-      alive.current = false;
-      cancelRef.current = true;
-      transferAbortRef.current?.abort();
-    };
+    return stopForGood;
   }, []);
+  useLeaveGuard(
+    busy ? "The transfer is still running. Leave this page and it stops part-way?" : null,
+    stopForGood
+  );
+  // Why a running transfer is waiting before it asks again, if it is.
+  const [note, setNote] = useState<string | null>(null);
+  const [stopped, setStopped] = useState<StoppedRun | null>(null);
   const [progress, setProgress] = useState<ProgressTotals | null>(null);
   const [completion, setCompletion] = useState<
     | { tone: "success" | "error"; message: string }
@@ -195,6 +236,7 @@ export default function DriveTransfer() {
     resetTree();
     setConfirmOpen(false);
     setDialogError(null);
+    setStopped(null);
     if (!busyRef.current) {
       setProgress(null);
       setCompletion(null);
@@ -213,6 +255,7 @@ export default function DriveTransfer() {
     setProgress(null);
     setCompletion(null);
     setRunInfo(null);
+    setStopped(null);
     const seq = loadSeq.current;
     const pinnedTenantId = tenantId;
     const isCurrent = () =>
@@ -477,13 +520,17 @@ export default function DriveTransfer() {
     !overSelectionCap &&
     !busy;
 
-  async function runTransfer() {
-    if (selected.size === 0 || !treeUser || busyRef.current) return;
-    const pinnedTenantId = tenantId;
-    const problem = await tenantPinProblem(pinnedTenantId);
-    if (problem) {
-      setDialogError(problem);
-      return;
+  /** Transfer what is ticked, or go on with a run that stopped part-way. */
+  async function runTransfer(resume?: StoppedRun) {
+    if (busyRef.current) return;
+    if (!resume && (selected.size === 0 || !treeUser)) return;
+    const pinnedTenantId = resume ? resume.tenantId : tenantId;
+    if (!resume) {
+      const problem = await tenantPinProblem(pinnedTenantId);
+      if (problem) {
+        setDialogError(problem);
+        return;
+      }
     }
     if (!alive.current) return;
     if (tenantIdRef.current !== pinnedTenantId) {
@@ -503,14 +550,7 @@ export default function DriveTransfer() {
     transferAbortRef.current = ac;
     setError(null);
     setCompletion(null);
-    setProgress({
-      transferred: 0,
-      alreadyOwned: 0,
-      notOwned: 0,
-      errors: [],
-      chunks: 0,
-      done: false,
-    });
+    setStopped(null);
 
     // Snapshot the selection so a click after we kick off can't change what
     // we're actually transferring mid-flight. The source is the user the tree
@@ -518,106 +558,121 @@ export default function DriveTransfer() {
     // Trim the target once here — a pasted trailing space would otherwise
     // fail the server's strict email validation after the operator already
     // confirmed the dialog.
-    const initialFolderIds = Array.from(selected);
-    const from = treeUser;
-    const to = toUser.trim();
-    const pinnedTenantName = tenant?.name ?? null;
+    const folderIds = Array.from(selected);
+    const from = resume?.from ?? (treeUser as string);
+    const to = resume?.to ?? toUser.trim();
+    const pinnedTenantName = resume ? resume.tenantName : tenant?.name ?? null;
     setRunInfo({ from, to, tenantName: pinnedTenantName });
 
-    let cursor: TransferCursor | null = null;
-    let chunkIndex = 0;
-    let totalErrors: ProgressTotals["errors"] = [];
-    let aborted: string | null = null;
+    let cursor: TransferCursor | null = resume?.cursor ?? null;
+    let totals: ProgressTotals = resume?.totals ?? NOTHING_YET;
+    setProgress(totals);
+    let stoppedBy: string | null = null;
+    // Waits in a row for the same place in the walk.
+    let waits = 0;
 
     try {
       while (true) {
         if (cancelRef.current) {
-          aborted = "cancelled";
+          stoppedBy = "cancelled";
           break;
         }
-        chunkIndex++;
         // The server re-checks the typed confirmation on every chunk, not just
-        // the first, so each continuation has to carry it too.
-        const body =
-          cursor === null
-            ? {
-                fromUser: from,
-                toUser: to,
-                confirm: to,
-                folderIds: initialFolderIds,
-              }
-            : { fromUser: from, toUser: to, confirm: to, cursor };
-        let res: Response;
-        try {
-          res = await tfetch(
-            "/api/admin/drive-transfer/transfer",
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(body),
-              signal: ac.signal,
+        // the first, so each continuation has to carry it too. Sending a chunk
+        // again is safe: an item that has changed hands is left as it is.
+        const body = { fromUser: from, toUser: to, confirm: to, ...(cursor ? { cursor } : { folderIds }) };
+        const reply = await askForStep<TransferProgress>(
+          () =>
+            tfetch(
+              "/api/admin/drive-transfer/transfer",
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(body),
+                signal: ac.signal,
+              },
+              pinnedTenantId
+            ),
+          {
+            signal: ac.signal,
+            onWait: (text) => {
+              if (alive.current) setNote(text);
             },
-            pinnedTenantId
-          );
-        } catch {
-          // An abort is the operator cancelling (or leaving the page), not a
-          // network failure. The server finishes the chunk it was given, which
-          // the "some items may already have been transferred" note covers.
-          aborted = ac.signal.aborted ? "cancelled" : "could not reach the server";
+          }
+        );
+        if (!reply.ok) {
+          stoppedBy = reply.error;
           break;
         }
-        let data;
-        try {
-          data = await res.json();
-        } catch {
-          aborted = `the server gave an answer that could not be read (HTTP ${res.status})`;
-          break;
-        }
-        if (!data.success) {
-          aborted = data.error || "the transfer failed";
-          break;
-        }
-        const p = data.data as TransferProgress;
-        totalErrors = totalErrors.concat(p.errors);
-        if (!alive.current) break;
-        setProgress((prev) => ({
-          transferred: (prev?.transferred ?? 0) + p.transferred,
-          alreadyOwned: (prev?.alreadyOwned ?? 0) + p.alreadyOwned,
-          notOwned: (prev?.notOwned ?? 0) + p.notOwned,
-          errors: [
-            ...(prev?.errors ?? []),
-            ...p.errors,
-          ].slice(0, ERROR_LIST_CAP),
-          chunks: chunkIndex,
-          done: p.nextCursor === null,
-        }));
-        if (p.nextCursor === null) {
-          cursor = null;
-          break;
-        }
+        const p = reply.data;
         cursor = p.nextCursor;
+        totals = {
+          transferred: totals.transferred + p.transferred,
+          alreadyOwned: totals.alreadyOwned + p.alreadyOwned,
+          notOwned: totals.notOwned + p.notOwned,
+          errors: [...totals.errors, ...p.errors].slice(0, ERROR_LIST_CAP),
+          errorCount: totals.errorCount + p.errors.length,
+          unopened: [...totals.unopened, ...p.unopened].slice(0, ERROR_LIST_CAP),
+          unopenedCount: totals.unopenedCount + p.unopened.length,
+          done: cursor === null,
+        };
+        if (!alive.current) break;
+        setProgress(totals);
+        if (cursor === null) break;
+        if (!p.stalled) {
+          waits = 0;
+          continue;
+        }
+        // Google dropped out in the middle of a chunk. Nothing is wrong with
+        // what was left: go on from there once it is back.
+        if (p.transferred + p.alreadyOwned + p.notOwned + p.errors.length > 0) waits = 0;
+        if (!p.stalled.retry || waits >= PATIENCE_MS.length) {
+          stoppedBy = p.stalled.reason;
+          break;
+        }
+        const ms = PATIENCE_MS[waits++];
+        setNote(`${sentence(p.stalled.reason)} Trying again in ${Math.round(ms / 1000)} s…`);
+        await wait(ms, ac.signal);
+        setNote(null);
       }
+    } catch {
+      // An abort: the operator cancelled, or left the page. The
+      // server stops between items, and what it was doing just then is
+      // covered by "some items may already have been transferred".
+      stoppedBy = ac.signal.aborted ? "cancelled" : "something went wrong in this page";
     } finally {
       busyRef.current = false;
-      if (alive.current) setBusy(false);
+      if (alive.current) {
+        setBusy(false);
+        setNote(null);
+      }
     }
     if (!alive.current) return;
 
     const where = pinnedTenantName ? ` (in ${pinnedTenantName})` : "";
-    if (aborted) {
+    if (stoppedBy) {
+      if (cursor && tenantIdRef.current === pinnedTenantId) {
+        setStopped({ cursor, from, to, tenantId: pinnedTenantId, tenantName: pinnedTenantName, totals });
+      }
       setCompletion({
         tone: "error",
-        message: `Transfer stopped${where}: ${aborted.replace(/\.$/, "")}. Some items may already have been transferred. Run it again to carry on.`,
+        message:
+          `Transfer stopped${where}: ${sentence(stoppedBy)} Not everything was transferred: ${from} still owns the rest, ` +
+          `and the folders you picked. ${cursor ? "Carry on below, or" : "To go on,"} transfer the same folders again at any time.`,
       });
       return;
     }
 
-    const hadErrors = totalErrors.length > 0;
+    const plural = (n: number, one: string) => `${n.toLocaleString()} ${one}${n === 1 ? "" : "s"}`;
+    const left = [
+      totals.unopenedCount > 0
+        ? `${plural(totals.unopenedCount, "folder")} could not be opened, and everything in ${totals.unopenedCount === 1 ? "it" : "them"} still belongs to ${from}`
+        : "",
+      totals.errorCount > 0 ? `${plural(totals.errorCount, "item")} could not be transferred` : "",
+    ].filter(Boolean);
     setCompletion({
-      tone: hadErrors ? "error" : "success",
-      message: hadErrors
-        ? `Finished${where}, but ${totalErrors.length.toLocaleString()} item${totalErrors.length === 1 ? "" : "s"} could not be transferred. They are listed below.`
-        : `Transfer complete${where}.`,
+      tone: left.length > 0 ? "error" : "success",
+      message: left.length > 0 ? `Finished${where}, but ${left.join(", and ")}. They are listed below.` : `Transfer complete${where}.`,
     });
   }
 
@@ -647,7 +702,6 @@ export default function DriveTransfer() {
     },
   ];
 
-  const errorsCapped = (progress?.errors.length ?? 0) >= ERROR_LIST_CAP;
   const switchedAway =
     !!runInfo?.tenantName && !!tenant && tenant.name !== runInfo.tenantName;
 
@@ -726,8 +780,8 @@ export default function DriveTransfer() {
             <CardHeader>
               <CardTitle>Pick folders to transfer</CardTitle>
               <CardDescription>
-                Ticking a folder includes everything inside it. Only folders
-                owned by {treeUser ?? "the current owner"} are shown.
+                Ticking a folder includes everything inside it. Whatever{" "}
+                {treeUser ?? "the current owner"} does not own is left as it is.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -742,7 +796,8 @@ export default function DriveTransfer() {
               )}
               {rootIds.length === 0 ? (
                 <EmptyState>
-                  {treeUser} owns no folders at the top of My Drive.
+                  {treeUser} has no folders in My Drive. Files that are in no
+                  folder can&apos;t be transferred here.
                 </EmptyState>
               ) : (
                 <div className="rounded-lg border bg-muted/20">
@@ -769,7 +824,7 @@ export default function DriveTransfer() {
                           className="py-1 text-xs text-muted-foreground"
                           style={{ paddingLeft: `${row.depth * 14 + 38}px` }}
                         >
-                          No owned subfolders
+                          No subfolders
                         </div>
                       ) : (
                         <div
@@ -840,6 +895,11 @@ export default function DriveTransfer() {
                     Drive makes the current owner an editor of each item
                     instead of removing them.
                   </p>
+                  <p>
+                    The folders you tick change hands last. As long as one is
+                    still {treeUser ?? "the current owner"}&apos;s, a transfer
+                    of it is not finished.
+                  </p>
                 </MoreInfo>
               </div>
 
@@ -893,6 +953,14 @@ export default function DriveTransfer() {
                 {switchedAway &&
                   `. You have since switched to ${tenant?.name}: this transfer ${busy ? "is still running in" : "ran in"} ${runInfo?.tenantName}.`}
               </CardDescription>
+              {!busy && stopped && (
+                <CardAction>
+                  <Button size="sm" onClick={() => void runTransfer(stopped)} data-testid="transfer-carry-on">
+                    <ArrowRightLeft />
+                    Carry on
+                  </Button>
+                </CardAction>
+              )}
               {busy && (
                 <CardAction>
                   <Button
@@ -918,16 +986,48 @@ export default function DriveTransfer() {
                 {progress.alreadyOwned.toLocaleString()} already owned by the
                 new owner · {progress.notOwned.toLocaleString()} skipped
                 (owned by someone else) ·{" "}
-                <span className={progress.errors.length > 0 ? "font-medium text-danger-fg" : undefined}>
-                  {progress.errors.length.toLocaleString()}
-                  {errorsCapped ? " or more" : ""} failed
+                <span className={progress.errorCount > 0 ? "font-medium text-danger-fg" : undefined}>
+                  {progress.errorCount.toLocaleString()} failed
                 </span>
+                {progress.unopenedCount > 0 && (
+                  <>
+                    {" · "}
+                    <span className="font-medium text-danger-fg">
+                      {progress.unopenedCount.toLocaleString()} folder
+                      {progress.unopenedCount === 1 ? "" : "s"} not opened
+                    </span>
+                  </>
+                )}
               </p>
+              {busy && note && <p className="text-sm text-muted-foreground">{note}</p>}
+              {progress.unopened.length > 0 && (
+                <div className="space-y-1.5" data-testid="transfer-unopened">
+                  <p className="text-xs font-medium text-muted-foreground">
+                    Folders that could not be opened: everything in them still belongs to{" "}
+                    {runInfo?.from ?? "the current owner"}
+                  </p>
+                  <ul className="max-h-40 list-disc space-y-0.5 overflow-auto pl-4 text-xs">
+                    {progress.unopened.map((f) => (
+                      <li key={f.id} className="break-words">
+                        <a
+                          href={`https://drive.google.com/drive/folders/${encodeURIComponent(f.id)}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="font-mono underline underline-offset-2"
+                        >
+                          {f.id}
+                        </a>
+                        : <span className="text-danger-fg">{f.message}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {progress.errors.length > 0 && (
                 <div className="space-y-1.5">
                   <p className="text-xs font-medium text-muted-foreground">
                     Items that could not be transferred
-                    {errorsCapped ? ` (the first ${ERROR_LIST_CAP})` : ""}
+                    {progress.errorCount > progress.errors.length ? ` (the first ${progress.errors.length})` : ""}
                   </p>
                   <div className="max-h-72 overflow-auto rounded-lg border bg-muted/20">
                     {progress.errors.slice(0, ERROR_LIST_CAP).map((err, i) => (
@@ -981,7 +1081,7 @@ export default function DriveTransfer() {
           </span>
         }
         error={dialogError}
-        onConfirm={runTransfer}
+        onConfirm={() => void runTransfer()}
       />
     </>
   );
@@ -1044,6 +1144,11 @@ const FolderRow = memo(function FolderRow({
       >
         {node.name}
       </span>
+      {!node.ownedByUser && (
+        <span className="shrink-0 text-xs text-muted-foreground">
+          (owned by someone else, checked for files inside)
+        </span>
+      )}
     </div>
   );
 });

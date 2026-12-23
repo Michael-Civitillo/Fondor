@@ -258,8 +258,10 @@ const PAGES: Record<string, Doing> = {
       "list folders": () => get(driveFolders, `?user=${ANN}`),
       "transfer": async () => {
         const res = await send(driveTransfer, "POST", "/api/x", { fromUser: ANN, toUser: BOB, confirm: BOB, folderIds: ["folder-1"] });
-        // A folder that couldn't be read is listed, not an error.
-        return res.status < 400 && (await res.json()).data.errors.length === 0;
+        // What could not be done is in the answer, not an error.
+        if (res.status >= 400) return false;
+        const { errors, unopened, stalled } = (await res.json()).data;
+        return errors.length === 0 && unopened.length === 0 && !stalled;
       },
     },
   },
@@ -279,7 +281,7 @@ const PAGES: Record<string, Doing> = {
     main: { "change": () => post(changeDomain, { currentEmail: ANN, confirm: ANN, newDomain: "second.example" }) },
   },
   "/offboarding": {
-    main: { "look the leaver up": () => get(offboardingPreflight, `?user=${ANN}`), "suspend": () => step("suspend") },
+    main: { "look the leaver up": () => get(offboardingPreflight, `?user=${ANN}`), "change the password": () => step("password"), "suspend": () => step("suspend") },
     parts: {
       "Mail forwarding": () => step("forward"),
       "The out-of-office reply": () => step("vacation", { vacationMessage: "Gone" }),

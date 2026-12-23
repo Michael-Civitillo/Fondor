@@ -31,6 +31,8 @@ import {
   useCurrentTenant,
   tenantPinProblem,
 } from "@/lib/tenant-client";
+import { useLeaveGuard } from "@/lib/use-leave-guard";
+import { cn } from "@/lib/utils";
 import {
   ConfirmActionDialog,
   type DiffRow,
@@ -58,6 +60,7 @@ type StepId =
   | "drive"
   | "groups"
   | "revokeTokens"
+  | "password"
   | "signOut"
   | "suspend";
 
@@ -84,7 +87,8 @@ const STEPS: StepDefinition[] = [
   {
     id: "vacation",
     title: "Set vacation responder",
-    description: "Replies to incoming mail to say they have left.",
+    description:
+      "Replies to incoming mail to say they have left, for as long as the account is not suspended.",
     order: 1,
     needsSuccessor: false,
     defaultEnabled: true,
@@ -93,7 +97,7 @@ const STEPS: StepDefinition[] = [
     id: "forward",
     title: "Forward email to successor",
     description:
-      "New mail goes to the successor. The original is archived in the leaver's mailbox.",
+      "New mail goes to the successor, for as long as the account is not suspended. The original is archived in the leaver's mailbox.",
     order: 2,
     needsSuccessor: true,
     defaultEnabled: true,
@@ -102,7 +106,7 @@ const STEPS: StepDefinition[] = [
     id: "calendar",
     title: "Grant calendar ownership to successor",
     description:
-      "The successor becomes an owner of the leaver's primary calendar. The leaver keeps access until they are suspended.",
+      "The successor becomes an owner of the leaver's primary calendar. The leaver stays an owner too.",
     order: 3,
     needsSuccessor: true,
     defaultEnabled: true,
@@ -136,10 +140,19 @@ const STEPS: StepDefinition[] = [
     defaultEnabled: true,
   },
   {
+    id: "password",
+    title: "Change the password",
+    description:
+      "To a random one that nobody gets to see, so they can't sign in again. The mailbox keeps working. If your people sign in through another provider, such as Okta or Entra, block them there as well.",
+    order: 7,
+    needsSuccessor: false,
+    defaultEnabled: true,
+  },
+  {
     id: "signOut",
     title: "Sign out of all sessions",
     description: "Ends their web and mobile sessions at once.",
-    order: 7,
+    order: 8,
     needsSuccessor: false,
     defaultEnabled: true,
   },
@@ -147,10 +160,12 @@ const STEPS: StepDefinition[] = [
     id: "suspend",
     title: "Suspend the account",
     description:
-      "They can no longer sign in. Mail still arrives, so forwarding keeps working. An admin can lift the suspension later.",
-    order: 8,
+      "They can no longer sign in, and Google refuses new mail and invitations: forwarding and the vacation responder stop working. Leave it for later if mail still has to reach the successor. An admin can lift it again.",
+    order: 9,
     needsSuccessor: false,
-    defaultEnabled: true,
+    // Not by default: it undoes the first two steps, and the two before it
+    // already keep the leaver out.
+    defaultEnabled: false,
     emphasis: true,
   },
 ];
@@ -222,6 +237,10 @@ export default function Offboarding() {
       alive.current = false;
     };
   }, []);
+  useLeaveGuard(
+    running ? "The offboarding is still running. Leave this page and the steps that are left don't run?" : null,
+    () => (alive.current = false)
+  );
   const tenantIdRef = useRef(tenantId);
   tenantIdRef.current = tenantId;
 
@@ -333,7 +352,13 @@ export default function Offboarding() {
     }
   };
 
-  const selectedSteps = STEPS.filter((s) => enabled[s.id]);
+  // Google hands Drive files over inside the organisation only. Known only
+  // once the verified domains are: until then the server decides.
+  const driveNeedsInsider = successorIsExternal && verifiedDomains !== null;
+  const runs = (id: StepId) => enabled[id] && !(id === "drive" && driveNeedsInsider);
+  const selectedSteps = STEPS.filter((s) => runs(s.id));
+  const mailStops = runs("suspend") && (runs("forward") || runs("vacation"));
+  const canStillSignIn = !runs("suspend") && !(runs("password") && runs("signOut"));
   const needsSuccessor = selectedSteps.some((s) => s.needsSuccessor);
   // Compared with the account the lookup found, not with what was typed in
   // the Leaver box: that may be an alias, or edited since the lookup.
@@ -381,7 +406,7 @@ export default function Offboarding() {
       after: `${selectedSteps.length}, in the order below`,
     });
     for (const id of RUN_ORDER) {
-      if (!enabled[id]) continue;
+      if (!runs(id)) continue;
       const def = STEPS.find((s) => s.id === id)!;
       let detail = def.title;
       if (id === "vacation") {
@@ -399,8 +424,12 @@ export default function Offboarding() {
             : `Revoke ${preflight.tokenCount} OAuth token${preflight.tokenCount === 1 ? "" : "s"}`;
       } else if (id === "signOut") {
         detail = "Sign out of all sessions";
+      } else if (id === "password") {
+        detail = "Change the password to a random one that nobody sees";
       } else if (id === "suspend") {
-        detail = "Suspend the account, so they can no longer sign in";
+        detail = mailStops
+          ? "Suspend the account. New mail is refused from then on, so the forwarding and vacation responder above stop"
+          : "Suspend the account: they can no longer sign in, and new mail is refused";
       }
       rows.push({
         label: def.title,
@@ -431,7 +460,7 @@ export default function Offboarding() {
     // while it runs (or a tenant switch) changes what the later steps do.
     const pinnedUser = preflight.user.primaryEmail;
     const pinnedSuccessor = successor.trim();
-    const pinnedEnabled = { ...enabled };
+    const pinnedSteps = new Set(selectedSteps.map((s) => s.id));
     const pinnedVacationSubject = vacationSubject;
     const pinnedVacationMessage = vacationMessage;
     // Sent only when the page judged the successor external, and only as the
@@ -448,25 +477,24 @@ export default function Offboarding() {
     setConfirmOpen(false);
     const newResults: StepResults = {} as StepResults;
 
-    // Once any step fails, do NOT run the irreversible account-cutoff steps
-    // (sign-out, suspend). Suspending after a failed forward/calendar step would
-    // strand the leaver — mail unforwarded and, once suspended, Gmail-settings
-    // retries rejected. Holding these back keeps the run re-runnable: fix the
-    // failure and re-run only what's left.
+    // Once any step fails, the account is not suspended: Google won't let
+    // anybody change a suspended mailbox, so the failed step could not be run
+    // again. The password change and the sign-out still run. They get in
+    // nobody's way, and a leaver must not keep their access because a file
+    // transfer failed.
     let hadFailure = false;
-    const TERMINAL_STEPS: ReadonlySet<StepId> = new Set(["signOut", "suspend"]);
 
     for (const id of RUN_ORDER) {
       if (!alive.current) return;
-      if (!pinnedEnabled[id]) {
+      if (!pinnedSteps.has(id)) {
         newResults[id] = { status: "skipped" };
         setResults({ ...newResults });
         continue;
       }
-      if (hadFailure && TERMINAL_STEPS.has(id)) {
+      if (hadFailure && id === "suspend") {
         newResults[id] = {
           status: "skipped",
-          message: "Not run because an earlier step failed. Fix that, then run again.",
+          message: "Held back because an earlier step failed. Fix that, then run again.",
         };
         setResults({ ...newResults });
         continue;
@@ -517,6 +545,18 @@ export default function Offboarding() {
     if (!alive.current) return;
     setRunning(false);
   };
+
+  // How the last run went, in a line that is true of a run that failed too.
+  const failedSteps = STEPS.filter((s) => results[s.id]?.status === "error");
+  const heldBack = STEPS.filter((s) => results[s.id]?.status === "skipped" && results[s.id]?.message);
+  const outcome = [
+    failedSteps.length > 0
+      ? `${failedSteps.map((s) => `"${s.title}"`).join(", ")} failed`
+      : "",
+    heldBack.length > 0 ? "the account was not suspended" : "",
+  ]
+    .filter(Boolean)
+    .join(", and ");
 
   const statusIcon = (s: StepStatus) => {
     switch (s) {
@@ -644,9 +684,8 @@ export default function Offboarding() {
                             {verifiedDomains === null
                               ? ", or its domains could not be checked"
                               : ""}
-                            . The leaver&apos;s forwarded mail, primary calendar
-                            and every Drive file they own would go to an account
-                            you do not control.
+                            . The leaver&apos;s forwarded mail and primary
+                            calendar would go to an account you do not control.
                           </AlertDescription>
                         </Alert>
                         <div className="space-y-1.5">
@@ -685,7 +724,7 @@ export default function Offboarding() {
                       >
                         <Checkbox
                           id={`step-${s.id}`}
-                          checked={enabled[s.id]}
+                          checked={runs(s.id)}
                           onChange={(e) =>
                             setEnabled((prev) => ({
                               ...prev,
@@ -693,7 +732,7 @@ export default function Offboarding() {
                             }))
                           }
                           className="mt-0.5"
-                          disabled={running}
+                          disabled={running || (s.id === "drive" && driveNeedsInsider)}
                         />
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
@@ -714,13 +753,37 @@ export default function Offboarding() {
                             )}
                           </div>
                           <p className="mt-0.5 text-xs text-muted-foreground">
-                            {s.description}
+                            {s.id === "drive" && driveNeedsInsider
+                              ? `Google only hands Drive files over inside the organisation, and ${successor.trim()} is outside it. Transfer them to somebody inside in a run of its own.`
+                              : s.description}
                           </p>
                         </div>
                       </li>
                     ))}
                   </ul>
                 </div>
+
+                {(mailStops || canStillSignIn) && (
+                  <Alert variant="warning" data-testid="offboarding-conflict">
+                    <AlertTriangle />
+                    <AlertDescription>
+                      {mailStops ? (
+                        <>
+                          <strong>Suspending stops the mail.</strong> Google refuses new mail to a
+                          suspended account, so the forwarding and the vacation responder set up
+                          here stop as soon as the last step has run. To keep them, leave Suspend
+                          off: a changed password and a sign-out keep the leaver out.
+                        </>
+                      ) : (
+                        <>
+                          <strong>The leaver can still get in.</strong> Pick &quot;Change the
+                          password&quot; and &quot;Sign out of all sessions&quot;, or suspend the
+                          account.
+                        </>
+                      )}
+                    </AlertDescription>
+                  </Alert>
+                )}
 
                 {enabled.vacation && (
                   <div className="space-y-2 rounded-lg border p-3">
@@ -752,11 +815,22 @@ export default function Offboarding() {
                 )}
 
                 {runInfo && (running || Object.keys(results).length > 0) && (
-                  <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <p
+                    data-testid="offboarding-outcome"
+                    className={cn(
+                      "flex items-center gap-1.5 text-xs",
+                      !running && outcome ? "font-medium text-danger-fg" : "text-muted-foreground"
+                    )}
+                  >
                     {running && <Loader2 className="size-3.5 shrink-0 animate-spin" />}
-                    {running ? "Offboarding" : "Offboarded"} {runInfo.user}
+                    {running
+                      ? "Offboarding"
+                      : outcome
+                        ? "The offboarding is not finished for"
+                        : "All the steps you picked are done for"}{" "}
+                    {runInfo.user}
                     {runInfo.tenantName ? ` in ${runInfo.tenantName}` : ""}
-                    {running ? "…" : "."}
+                    {running ? "…" : outcome ? `: ${outcome}.` : "."}
                     {runInfo.tenantName && tenant && tenant.name !== runInfo.tenantName
                       ? ` You have since switched to ${tenant.name}; ${running ? "this run carries on against" : "this ran against"} ${runInfo.tenantName}.`
                       : ""}
@@ -774,9 +848,9 @@ export default function Offboarding() {
                 )}
 
                 <p className="text-sm text-muted-foreground">
-                  If a step fails, the steps already done stay applied, and
-                  sign-out and suspension are held back. Fix the problem, then
-                  run the steps that are left.
+                  If a step fails, the others still run, except that the account
+                  is not suspended: Google won&apos;t let anybody change a suspended
+                  mailbox. Fix the problem, then run the steps that are left.
                 </p>
 
                 <Button
@@ -804,7 +878,7 @@ export default function Offboarding() {
             setConfirmOpen(o);
           }}
           title={`Offboard ${preflight.user.primaryEmail}`}
-          summary="The steps run one after another. If one fails, sign-out and suspension are held back so you can fix it and run what is left."
+          summary="The steps run one after another. If one fails, the others still run, but the account is not suspended, so you can fix the problem and run what is left."
           tenant={tenant ? { name: tenant.name, adminEmail: tenant.adminEmail } : null}
           severity="high"
           confirmPhrase={preflight.user.primaryEmail}
@@ -816,9 +890,14 @@ export default function Offboarding() {
               {externalConfirmNeeded && successor.trim() && (
                 <p className="mb-2">
                   <strong>{successor.trim()}</strong> is outside this
-                  tenant&apos;s verified domains: forwarded mail, calendar
-                  ownership and the leaver&apos;s Drive files will be handed to
-                  an external account.
+                  tenant&apos;s verified domains: what is handed over goes to an
+                  external account.
+                </p>
+              )}
+              {mailStops && (
+                <p className="mb-2">
+                  <strong>New mail stops with the suspension.</strong> It is not
+                  forwarded and nobody gets the vacation reply: Google refuses it.
                 </p>
               )}
               <strong>Drive transfer is irreversible without admin support.</strong>{" "}

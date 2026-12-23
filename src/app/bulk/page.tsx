@@ -8,6 +8,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -34,12 +35,15 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { tfetch, useCurrentTenant, tenantPinProblem } from "@/lib/tenant-client";
+import { sentence, SIGNED_OUT } from "@/lib/job-request";
+import { useLeaveGuard } from "@/lib/use-leave-guard";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 import {
   confirmPhraseFor,
   duplicateRows,
   OPERATIONS,
-  parseCsv,
+  readBulkInput,
+  rowProblem,
   type OperationDef,
   type OperationId,
 } from "@/lib/bulk-operations";
@@ -88,7 +92,12 @@ export default function BulkOperations() {
   const [csvText, setCsvText] = useState("");
   const [rows, setRows] = useState<BulkRow[]>([]);
   const [parseError, setParseError] = useState<string | null>(null);
+  const [parseNote, setParseNote] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
+  // For the tenant effect, which must leave a run and its results alone.
+  const runningRef = useRef(false);
+  // The tenant the run in progress, or the last one, belongs to.
+  const [runTenant, setRunTenant] = useState<string | null>(null);
   const [ran, setRan] = useState(false);
   // Cancel asked for: the row in flight finishes, no new row starts.
   const [stopping, setStopping] = useState(false);
@@ -106,21 +115,30 @@ export default function BulkOperations() {
   const tenantIdRef = useRef(tenantId);
   tenantIdRef.current = tenantId;
 
-  useEffect(() => {
-    return () => {
-      cancelRef.current = true;
-      abortRef.current?.abort();
-      if (previewTimer.current) clearTimeout(previewTimer.current);
-    };
-  }, []);
-
-  // A preview built under tenant A must not be runnable against tenant B.
-  useEffect(() => {
+  const stopForGood = () => {
     cancelRef.current = true;
     abortRef.current?.abort();
+    if (previewTimer.current) clearTimeout(previewTimer.current);
+  };
+  useEffect(() => stopForGood, []);
+  useLeaveGuard(
+    running
+      ? "The run is still going. Leave this page and the rows that are left don't run, and the results so far are lost?"
+      : null,
+    stopForGood
+  );
+
+  // A preview built under tenant A must not be runnable against tenant B. A
+  // run that is going is left alone: its requests are pinned to its tenant,
+  // and wiping the page would stop it half-way without a word about which
+  // rows were done.
+  useEffect(() => {
+    if (runningRef.current) return;
     setRows([]);
     setRan(false);
+    setRunTenant(null);
     setParseError(null);
+    setParseNote(null);
   }, [tenantId]);
 
   const op = OPERATIONS[operation];
@@ -133,23 +151,18 @@ export default function BulkOperations() {
     }
     const def = OPERATIONS[opId];
     setParseError(null);
+    setParseNote(null);
     setRan(false);
+    setRunTenant(null);
     setMessage(null);
     if (!text.trim()) {
       setRows([]);
       return;
     }
-    let parsed = parseCsv(text);
-    // Tolerate a header row: drop row 0 if its first cell names the first column.
-    if (
-      parsed.length > 0 &&
-      parsed[0][0]?.toLowerCase() === def.columns[0].toLowerCase()
-    ) {
-      parsed = parsed.slice(1);
-    }
-    if (parsed.length === 0) {
+    const { rows: parsed, problem, note } = readBulkInput(text, def);
+    if (problem || parsed.length === 0) {
       setRows([]);
-      setParseError("No data rows found.");
+      setParseError(problem ?? "No data rows found.");
       return;
     }
     if (parsed.length > MAX_ROWS) {
@@ -159,11 +172,12 @@ export default function BulkOperations() {
       );
       return;
     }
+    setParseNote(note ?? null);
     const repeats = duplicateRows(parsed, def);
     setRows(
       parsed.map((cells, index) => {
         const error =
-          def.validateRow(cells) ??
+          rowProblem(cells, def) ??
           (repeats.has(index) ? "same as an earlier row" : null);
         return {
           index,
@@ -229,7 +243,9 @@ export default function BulkOperations() {
     }
 
     setConfirmOpen(false);
+    runningRef.current = true;
     setRunning(true);
+    setRunTenant(tenant?.name ?? null);
     setStopping(false);
     setMessage(null);
     cancelRef.current = false;
@@ -252,6 +268,8 @@ export default function BulkOperations() {
         );
         let status: RowStatus = "error";
         let error: string | undefined;
+        // Set when the rows after this one would only run into the same thing.
+        let stop: string | null = null;
         try {
           const res = await tfetch(
             def.endpoint,
@@ -264,22 +282,25 @@ export default function BulkOperations() {
             pinnedTenantId
           );
           const result = await res.json();
-          if (result.success) {
-            status = "success";
+          if (res.status === 401) {
+            // Turned away at the gate: the row did not run.
+            status = "pending";
+            stop = SIGNED_OUT;
+          } else if (result.success) {
+            const nothing = def.nothingDone?.(result.data ?? {}) ?? null;
+            status = nothing ? "error" : "success";
+            if (nothing) error = nothing;
           } else {
             error = result.error || `The server answered ${res.status}`;
+            if (result.retry) stop = `${sentence(error as string)} Google can't be used just now.`;
           }
         } catch {
-          if (ac.signal.aborted) {
-            // Cut off mid-request (the tenant was switched, or the page
-            // left): the server may well have finished it, so it is not
-            // "pending" — it may have run.
-            status = "unknown";
-            error =
-              "Cut off while this row was running: it may or may not have been done. Check before running it again.";
-          } else {
-            error = "Could not reach the server.";
-          }
+          // No answer. The server may well have finished the row, so it is
+          // neither "failed" nor "pending": it may have been done.
+          status = "unknown";
+          error =
+            "No answer came back for this row: it may or may not have been done. Check before running it again.";
+          stop = "The connection to Open Admin's server was lost.";
         }
         setRows((prev) =>
           prev.map((r, idx) =>
@@ -287,9 +308,17 @@ export default function BulkOperations() {
           )
         );
         if (ac.signal.aborted) break;
+        if (stop) {
+          setMessage({
+            type: "error",
+            text: `${stop} The run was stopped, and the rows after this one have not run. Press Run to go on with them.`,
+          });
+          break;
+        }
       }
       setRan(true);
     } finally {
+      runningRef.current = false;
       setRunning(false);
       setStopping(false);
     }
@@ -420,7 +449,8 @@ export default function BulkOperations() {
                   Upload CSV file
                 </Button>
                 <p className="text-xs text-muted-foreground">
-                  Up to {MAX_ROWS} rows per run. A header row is skipped.
+                  Up to {MAX_ROWS} rows per run. A first row may name the
+                  columns, in any order.
                 </p>
               </div>
             </div>
@@ -428,6 +458,7 @@ export default function BulkOperations() {
             <FeedbackAlert
               message={parseError ? { type: "error", text: parseError } : null}
             />
+            {parseNote && <p className="text-xs text-muted-foreground">{parseNote}</p>}
           </CardContent>
         </Card>
 
@@ -444,13 +475,25 @@ export default function BulkOperations() {
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
+              {runTenant && tenant && tenant.name !== runTenant && (
+                <Alert variant="warning" data-testid="bulk-other-tenant">
+                  <AlertTriangle />
+                  <AlertDescription>
+                    {running
+                      ? `You have since switched to ${tenant.name}. This run carries on in ${runTenant}.`
+                      : `This run was in ${runTenant}, and you have since switched to ${tenant.name}. To run rows there, paste them again.`}
+                  </AlertDescription>
+                </Alert>
+              )}
               <div className="flex flex-wrap gap-2">
                 <Button
                   onClick={() => {
                     setMessage(null);
                     setConfirmOpen(true);
                   }}
-                  disabled={validCount === 0 || running}
+                  disabled={
+                    validCount === 0 || running || (!!runTenant && !!tenant && tenant.name !== runTenant)
+                  }
                 >
                   {running ? <Loader2 className="animate-spin" /> : <Play />}
                   Run {validCount} row{validCount === 1 ? "" : "s"}

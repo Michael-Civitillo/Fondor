@@ -10,6 +10,8 @@ import {
   duplicateRows,
   OPERATIONS,
   parseCsv,
+  readBulkInput,
+  rowProblem,
   type OperationId,
 } from "./bulk-operations";
 
@@ -39,12 +41,18 @@ describe("every operation", () => {
     }
   });
 
-  it("skips its own header row the way the page does: by the first column's name", () => {
+  it("reads its example the same with its own header row and without", () => {
     for (const id of ids) {
       const def = OPERATIONS[id];
       const header = def.columns.map((c) => c.split(" ")[0]).join(",");
-      const [first] = parseCsv(`${header}\n${def.example}`);
-      assert.equal(first[0].toLowerCase(), def.columns[0].toLowerCase(), id);
+      const cells = (text: string) => {
+        const { rows, problem } = readBulkInput(text, def);
+        assert.equal(problem, undefined, id);
+        assert.equal(rows.length, 1, id);
+        return def.toBody(rows[0]);
+      };
+      assert.deepEqual(cells(`${header}\n${def.example}`), cells(def.example), id);
+      assert.deepEqual(cells(`${def.columns.join(",")}\n${def.example}`), cells(def.example), id);
     }
   });
 
@@ -189,6 +197,56 @@ describe("duplicateRows", () => {
   it("ignores rows that are invalid anyway", () => {
     const rows = parseCsv(`nope\nnope\n${A}`);
     assert.equal(duplicateRows(rows, OPERATIONS.suspend).size, 0);
+  });
+});
+
+describe("readBulkInput", () => {
+  const add = OPERATIONS.delegation_add;
+  const bodies = (text: string, def = add) => readBulkInput(text, def).rows.map((r) => def.toBody(r));
+
+  it("goes by the names of the columns, in whatever order they are", () => {
+    assert.deepEqual(bodies(`delegate,user\n${B},${A}`), [{ user: A, delegate: B }]);
+    assert.deepEqual(bodies(` Delegate , USER \n${B},${A}`), [{ user: A, delegate: B }]);
+    const forward = OPERATIONS.set_forwarding;
+    assert.deepEqual(bodies(`Target user,action,source_user\n${B},Trash,${A}`, forward), [
+      { sourceUser: A, targetUser: B, action: "trash" },
+    ]);
+  });
+
+  it("reads its own exported results, and says which columns it did not use", () => {
+    const { rows, note } = readBulkInput(`"user","delegate","status","error"\n"${A}","${B}","error","No such user"`, add);
+    assert.deepEqual(rows.map((r) => add.toBody(r)), [{ user: A, delegate: B }]);
+    assert.match(note ?? "", /status, error/);
+  });
+
+  it("refuses a first row that names columns it can't place, rather than guess", () => {
+    for (const header of ["mailbox,delegate", "Name,E-mail", "user", "user,user,delegate"]) {
+      const { rows, problem } = readBulkInput(`${header}\n${A},${B},${G}`, add);
+      assert.deepEqual(rows, [], header);
+      assert.ok(problem, header);
+    }
+    assert.match(readBulkInput(`mailbox,delegate\n${A},${B}`, add).problem ?? "", /does not name "user"/);
+  });
+
+  it("takes any name for the only column there is", () => {
+    assert.deepEqual(bodies(`E-mail address\n${A}\n${B}`, OPERATIONS.suspend).map((b) => b.user), [A, B]);
+  });
+
+  it("without names, goes by position and drops no address on the way", () => {
+    assert.deepEqual(bodies(`${A},${B}`), [{ user: A, delegate: B }]);
+    assert.equal(rowProblem([A, B], add), null);
+    assert.equal(rowProblem([A, B, ""], add), null);
+    assert.match(rowProblem([A, B, G], add) ?? "", /more than the 2 columns expected: user, delegate/);
+    assert.match(rowProblem([G, A, B], OPERATIONS.group_remove) ?? "", /more than the 2 columns/);
+    assert.match(rowProblem([A, B, "keep", G], OPERATIONS.set_forwarding) ?? "", /more than the 3 columns/);
+  });
+});
+
+describe("a row that changed nothing", () => {
+  it("is not a success: the person was never in that group", () => {
+    const { nothingDone } = OPERATIONS.group_remove;
+    assert.equal(nothingDone?.({ removed: true }), null);
+    assert.equal(nothingDone?.({ removed: false, message: "a was not a member of b" }), "a was not a member of b");
   });
 });
 

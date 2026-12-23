@@ -30,6 +30,8 @@ import {
   tenantPinProblem,
 } from "@/lib/tenant-client";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
+import { sentence, SIGNED_OUT } from "@/lib/job-request";
+import { useLeaveGuard } from "@/lib/use-leave-guard";
 
 const EXPORT_TYPE = "gws-mailbox-export";
 /** The export format this page reads (Mailbox Export's EXPORT_VERSION). */
@@ -102,6 +104,12 @@ interface BatchOutcome {
    * even Inbox or Unread.
    */
   insertedWithoutLabels?: number[];
+  /**
+   * Google could not be used for the rest of the batch. Messages in neither
+   * `insertedIndexes` nor `errors` were not stored and have to go again.
+   */
+  interrupted?: { reason: string; retry: boolean };
+  insertedIndexes?: number[];
 }
 
 /** Labels the target mailbox could not match or create. */
@@ -332,9 +340,13 @@ function saveProgress(key: string, value: ImportProgress | null) {
     const store = loadProgressStore();
     if (value) store[key] = value;
     else delete store[key];
-    // Keep the newest few: old finished imports are only a reminder.
-    const keys = Object.keys(store).sort((a, b) =>
-      (store[b].updatedAt ?? "").localeCompare(store[a].updatedAt ?? "")
+    // Keep a few, unfinished ones first and then the newest. A finished
+    // import is only a reminder; losing the record of one that stopped
+    // part-way means its next run adds a second copy of everything.
+    const keys = Object.keys(store).sort(
+      (a, b) =>
+        Number(store[a].complete === true) - Number(store[b].complete === true) ||
+        (store[b].updatedAt ?? "").localeCompare(store[a].updatedAt ?? "")
     );
     for (const k of keys.slice(PROGRESS_KEEP)) delete store[k];
     window.localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(store));
@@ -364,9 +376,6 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 
 const isAbort = (e: unknown) =>
   e instanceof DOMException && e.name === "AbortError";
-
-/** `text` with exactly one full stop at the end, however it arrived. */
-const sentence = (text: string) => `${text.replace(/[.\s]+$/, "")}.`;
 
 
 interface AuditEntry {
@@ -500,15 +509,20 @@ export default function MailboxImport() {
   // Stop the insert loop if the user navigates away mid-import — otherwise it
   // keeps writing messages into the mailbox invisibly after the page is gone.
   const alive = useRef(true);
+  const stopForGood = () => {
+    alive.current = false;
+    cancelRef.current = true;
+    abortRef.current?.abort();
+    pickAbortRef.current?.abort();
+  };
   useEffect(() => {
     alive.current = true;
-    return () => {
-      alive.current = false;
-      cancelRef.current = true;
-      abortRef.current?.abort();
-      pickAbortRef.current?.abort();
-    };
+    return stopForGood;
   }, []);
+  useLeaveGuard(
+    running ? "The import is still running. Leave this page and it stops? You can resume it from here later." : null,
+    stopForGood
+  );
 
   const [progress, setProgress] = useState<{
     inserted: number;
@@ -645,7 +659,11 @@ export default function MailboxImport() {
         note,
       });
     };
-    const saveState = (inFlight: ImportProgress["inFlight"]) =>
+    // Until something of this run is on record, the record of an earlier one
+    // stands, with whatever it says is in doubt.
+    let recorded = false;
+    const saveState = (inFlight: ImportProgress["inFlight"]) => {
+      recorded = true;
       persist({
         nextLine: doneThrough + 1,
         skipLines,
@@ -656,6 +674,7 @@ export default function MailboxImport() {
         complete: false,
         updatedAt: new Date().toISOString(),
       });
+    };
     showProgress();
 
     // The audit trail lets a batch whose answer was lost be matched to what
@@ -672,23 +691,28 @@ export default function MailboxImport() {
     let inFlight: { batch: PendingMessage[]; lastLine: number } | null = null;
 
     /**
-     * Messages of `sent` that the audit log shows were stored: committed at
-     * once, so a resume never sends them again even if the run stops before
-     * the rest of their batch goes through.
+     * Messages of `sent` whose fate is known although the rest of their batch
+     * is still to go: stored, or given up on. Counted at once and never sent
+     * again, by this run or by one that resumes it. Returns their indexes.
      */
-    const commitStored = (
+    const settle = (
       sent: PendingMessage[],
-      indexes: unknown[],
-      withoutLabelsValue: unknown
+      result: { stored: unknown; failed?: unknown; withoutLabels: unknown }
     ): Set<number> => {
-      const stored = new Set(
-        indexes.filter((i): i is number => Number.isInteger(i))
-      );
-      const lines = sent.filter((_, i) => stored.has(i)).map((m) => m.line);
-      skipLines = [...skipLines, ...lines];
-      committedInserted += lines.length;
-      committedWithoutLabels += countWithoutLabels(withoutLabelsValue);
-      return stored;
+      const within = (value: unknown) =>
+        new Set(
+          (Array.isArray(value) ? value : []).filter(
+            (i): i is number => Number.isInteger(i) && i >= 0 && i < sent.length
+          )
+        );
+      const stored = within(result.stored);
+      const failed = within(result.failed);
+      const known = new Set([...stored, ...failed]);
+      skipLines = [...skipLines, ...sent.filter((_, i) => known.has(i)).map((m) => m.line)];
+      committedInserted += stored.size;
+      committedFailed += known.size - stored.size;
+      committedWithoutLabels += countWithoutLabels(result.withoutLabels);
+      return known;
     };
 
     /**
@@ -708,6 +732,8 @@ export default function MailboxImport() {
       let lostChecks = 0;
       let answeredSince = false;
       let attempts = 0;
+      // Google was out of reach a moment ago: feel the way with one message.
+      let probe = false;
       const range = `lines ${batch[0].line.toLocaleString()}–${lastLine.toLocaleString()}`;
 
       while (true) {
@@ -761,14 +787,17 @@ export default function MailboxImport() {
           if (typeof params.inserted !== "number") {
             // Logged on the route's error path: nothing was inserted, so the
             // batch is sent again below.
-          } else if (params.aborted === true && Array.isArray(params.insertedIndexes)) {
+          } else if (
+            (params.aborted === true || params.interrupted === true) &&
+            Array.isArray(params.insertedIndexes)
+          ) {
             // Cut short when the connection dropped: send only the rest.
-            const stored = commitStored(
-              toSend,
-              params.insertedIndexes,
-              params.insertedWithoutLabels
-            );
-            toSend = toSend.filter((_, i) => !stored.has(i));
+            const known = settle(toSend, {
+              stored: params.insertedIndexes,
+              failed: params.failedIndexes,
+              withoutLabels: params.insertedWithoutLabels,
+            });
+            toSend = toSend.filter((_, i) => !known.has(i));
             if (toSend.length === 0) {
               return { ok: true, inserted: 0, failed: 0, withoutLabels: 0 };
             }
@@ -806,6 +835,7 @@ export default function MailboxImport() {
                 user: p.target,
                 messages: toSend.map((m) => ({ raw: m.raw, labelIds: m.labelIds })),
                 confirm: p.target,
+                probe,
               }),
               signal,
             },
@@ -817,6 +847,11 @@ export default function MailboxImport() {
           } catch (e) {
             if (isAbort(e)) throw e;
             data = null;
+          }
+          if (res.status === 401) {
+            // Turned away at the gate: the batch never got as far as the route.
+            inFlight = null;
+            return { ok: false, reason: SIGNED_OUT };
           }
           if (data === null) {
             attempt = { kind: "lost", message: `unexpected answer (HTTP ${res.status})` };
@@ -849,12 +884,39 @@ export default function MailboxImport() {
             const line = toSend[e.index]?.line;
             noteError(line ? `Line ${line.toLocaleString()}: ${e.message}` : e.message);
           }
-          return {
-            ok: true,
-            inserted: out.inserted,
-            failed: out.failed,
-            withoutLabels: countWithoutLabels(out.insertedWithoutLabels),
-          };
+          if (!out.interrupted) {
+            return {
+              ok: true,
+              inserted: out.inserted,
+              failed: out.failed,
+              withoutLabels: countWithoutLabels(out.insertedWithoutLabels),
+            };
+          }
+          // Google could not be used for the rest of the batch. That says
+          // nothing about those messages: wait, and send them again.
+          const { reason, retry } = out.interrupted;
+          const known = settle(toSend, {
+            stored: out.insertedIndexes,
+            failed: (out.errors ?? []).map((e) => e.index),
+            withoutLabels: out.insertedWithoutLabels,
+          });
+          toSend = toSend.filter((_, i) => !known.has(i));
+          probe = true;
+          // Only a message that was stored is progress. One given up on is
+          // not: while Google keeps failing, each try gives up on another,
+          // and counting those would go on until none were left.
+          if ((out.insertedIndexes?.length ?? 0) > 0) attempts = 0;
+          if (!retry && toSend.length > 0) return { ok: false, reason };
+          if (retry) {
+            if (attempts >= RETRY_DELAYS_MS.length) {
+              return { ok: false, reason: `${reason} (gave up after ${attempts} retries)` };
+            }
+            const wait = RETRY_DELAYS_MS[attempts++];
+            showProgress(`${sentence(reason)} Trying again in ${Math.round(wait / 1000)} s…`);
+            await sleep(wait, signal);
+          }
+          if (toSend.length === 0) return { ok: true, inserted: 0, failed: 0, withoutLabels: 0 };
+          continue;
         }
         if (attempt.kind === "refused") {
           auditRecorded++;
@@ -963,7 +1025,10 @@ export default function MailboxImport() {
             }
             break;
           }
-          failure = labelData?.error || `Could not prepare the labels (HTTP ${labelRes.status})`;
+          failure =
+            labelRes.status === 401
+              ? SIGNED_OUT
+              : labelData?.error || `Could not prepare the labels (HTTP ${labelRes.status})`;
           retryable = labelData === null || labelRes.status === 429 || labelRes.status >= 500;
         } catch (e) {
           if (isAbort(e)) throw e;
@@ -1089,12 +1154,15 @@ export default function MailboxImport() {
           }
           if (typeof params.inserted !== "number") {
             // Refused before inserting anything.
-          } else if (params.aborted === true && Array.isArray(params.insertedIndexes)) {
-            commitStored(
-              interrupted.batch,
-              params.insertedIndexes,
-              params.insertedWithoutLabels
-            );
+          } else if (
+            (params.aborted === true || params.interrupted === true) &&
+            Array.isArray(params.insertedIndexes)
+          ) {
+            settle(interrupted.batch, {
+              stored: params.insertedIndexes,
+              failed: params.failedIndexes,
+              withoutLabels: params.insertedWithoutLabels,
+            });
           } else {
             // The server finished the whole batch before it noticed.
             committedInserted += params.inserted;
@@ -1133,7 +1201,7 @@ export default function MailboxImport() {
         complete: true,
         updatedAt: new Date().toISOString(),
       });
-    } else {
+    } else if (recorded) {
       saveState(uncertain);
     }
     if (!alive.current) return;
@@ -1219,6 +1287,8 @@ export default function MailboxImport() {
   }
 
   const canStart = !!file && !!header && validTarget;
+  // Picks up an earlier run: lines it is done with are not sent again.
+  const resuming = !!plan && (plan.startLine > 2 || plan.skipLines.length > 0);
   const targetIncomplete = targetUser.trim() !== "" && !validTarget;
   // This file has already gone into this mailbox in full: the warning below
   // says so in place of the general one.
@@ -1480,9 +1550,9 @@ export default function MailboxImport() {
             setPlan(null);
             setDialogError(null);
           }}
-          title={plan.startLine > 2 ? "Resume mailbox import" : "Import mailbox"}
+          title={resuming ? "Resume mailbox import" : "Import mailbox"}
           summary={
-            plan.startLine > 2
+            resuming
               ? `Add the rest of ${plan.header.sourceUser}'s export to ${plan.target}, starting at line ${plan.startLine.toLocaleString()}.`
               : `Add every message from ${plan.header.sourceUser}'s export to ${plan.target}.`
           }
@@ -1494,7 +1564,7 @@ export default function MailboxImport() {
           confirmLabel={
             dialogError
               ? "Try again"
-              : plan.startLine > 2
+              : resuming
                 ? "Resume import"
                 : "Import mailbox"
           }
@@ -1506,7 +1576,7 @@ export default function MailboxImport() {
               after: plan.target,
               emphasis: true,
             },
-            ...(plan.startLine > 2
+            ...(resuming
               ? [
                   {
                     label: "Starts at",
@@ -1530,7 +1600,7 @@ export default function MailboxImport() {
               This adds messages to {plan.target} and never deletes existing
               mail. Importing the same messages twice leaves two copies of
               each.
-              {plan.startLine <= 2 && saved
+              {!resuming && saved
                 ? " An earlier import of this file into this mailbox is on record: starting again sends every message again."
                 : ""}{" "}
               Nothing is delivered again and nobody is notified.

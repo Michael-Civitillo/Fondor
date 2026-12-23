@@ -3,7 +3,7 @@ import { sessionRefusal } from "@/lib/route-guard";
 import { listUsers } from "@/lib/admin-sdk";
 import { tenantFromRequest } from "@/lib/gws";
 import { ValidationError } from "@/lib/validate";
-import { errorStatusFor } from "@/lib/api-errors";
+import { errorResponse } from "@/lib/api-errors";
 
 /**
  * Page through tenant users.
@@ -33,8 +33,6 @@ export async function GET(request: NextRequest) {
     const result = await listUsers(tenant, { pageToken, pageSize });
     return NextResponse.json({ success: true, data: result });
   } catch (e) {
-    const message = e instanceof Error ? e.message : "Failed to list users";
-    const status = errorStatusFor(e);
-    return NextResponse.json({ success: false, error: message }, { status });
+    return errorResponse(e, "Failed to list users");
   }
 }

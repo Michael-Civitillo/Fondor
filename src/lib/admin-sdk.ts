@@ -11,14 +11,22 @@ import { calendar_v3 } from "googleapis/build/src/apis/calendar/v3";
 import { licensing_v1 } from "googleapis/build/src/apis/licensing/v1";
 import { JWT } from "google-auth-library";
 import {
+  googleErrorInfo,
   googleHttpStatus,
   GoogleTimeoutError,
   httpStatusOf,
   isAbortError,
+  isConnectionFault,
+  isQuotaRefusal,
+  judgeFailure,
   LicenseChangedError,
+  networkErrorCode,
+  NEVER_SENT_CODES,
   NoSuchAccountError,
+  quotaState,
   RequestAbortedError,
   SecurityFixStaleError,
+  TOKEN_ENDPOINT,
   UserAlreadyExistsError,
 } from "./google-errors";
 
@@ -34,6 +42,7 @@ export {
   UserAlreadyExistsError,
 } from "./google-errors";
 import { readFileSync, statSync, type Stats } from "fs";
+import { Readable } from "stream";
 import { scopeForSet } from "./required-scopes";
 import { tokenAnswerOf } from "./connection-diagnosis";
 import { withDeadline } from "./deadline";
@@ -281,7 +290,6 @@ function keyFingerprint(creds: ServiceAccountCreds): string {
  * that needed the same token, for as long as it stalled.
  */
 const TOKEN_TIMEOUT_MS = 15_000;
-const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 
 function withPromptTimeouts(auth: JWT): JWT {
   const transporter = auth.transporter;
@@ -2357,6 +2365,31 @@ export async function resetUserPassword(
   return { primaryEmail, temporaryPassword };
 }
 
+/**
+ * Give an account a password nobody knows, so that whoever had the old one
+ * can't sign in with it. Unlike suspension this leaves the mailbox working:
+ * mail keeps arriving, and with it forwarding and the vacation responder. An
+ * administrator lets somebody back in with resetUserPassword.
+ *
+ * Sessions that are open stay open (signOutAllSessions ends them).
+ */
+export async function lockPassword(tenant: Tenant | null, userEmail: string): Promise<void> {
+  if (!isValidEmail(userEmail)) {
+    throw new ValidationError("userEmail must be a valid email address");
+  }
+  const { client } = getAdminClient(tenant);
+  await assertNotImpersonatedAdmin(tenant, userEmail, "change the password of");
+  const password = generateTemporaryPassword() + generateTemporaryPassword();
+  await withGoogleRetry(
+    () =>
+      client.users.update(
+        { userKey: userEmail, requestBody: { password, changePasswordAtNextLogin: false } },
+        { timeout: ADMIN_API_TIMEOUT_MS }
+      ),
+    { retryServerErrors: true }
+  );
+}
+
 /** Suspend a user. Refuses to suspend the impersonated admin themselves. */
 // The account id of each tenant's impersonated admin, so the guard below can
 // compare accounts rather than addresses without looking the admin up on every
@@ -3176,9 +3209,12 @@ export interface ExternalSharedFile {
   /** Number of permissions on this file flagged as external. */
   externalCount: number;
   external: Array<{
-    type: "anyone" | "domain" | "user" | "group";
+    type: "anyone" | "domain" | "audience" | "user" | "group";
     role: string;
-    /** For type=user/group, the email address. For domain, the domain. For anyone, "*". */
+    /**
+     * For type=user/group, the email address. For domain, the domain. For a
+     * target audience, its id. For anyone, "*".
+     */
     target: string;
     /** Whether the link is discoverable by anyone with the link. */
     allowFileDiscovery?: boolean | null;
@@ -3265,6 +3301,9 @@ const SHARING_AUDIT_FILE_CAP = 1000;
  *   - permission.type === "anyone" (link-shared / public)
  *   - permission.type === "domain" with a domain not in tenant's verified set
  *   - permission.type === "user" or "group" with an email outside those domains
+ *
+ * and a share with one of the organisation's target audiences, which is
+ * neither: see TARGET_AUDIENCE_SUFFIX.
  *
  * Caps at SHARING_AUDIT_FILE_CAP files scanned per call. Callers walking a
  * Drive larger than the cap should chain calls using the returned
@@ -4001,6 +4040,17 @@ export async function resolveFilePaths(
   return out;
 }
 
+/**
+ * How Drive writes a share with a target audience, a named group of people an
+ * organisation offers its users when they share something: as a "domain" of
+ * Google's own. It is not everybody at some outside company, which is what it
+ * was reported as. Nor is it certain to be inside: an audience can have
+ * outside groups among its members. So it is shown as what it is, and a
+ * removal leaves it alone unless it is asked for by name. Cutting it off
+ * would take a file away from colleagues, and can't be undone from here.
+ */
+const TARGET_AUDIENCE_SUFFIX = ".audience.googledomains.com";
+
 function classifyPermission(
   p: drive_v3.Schema$Permission,
   verifiedDomains: Set<string>
@@ -4017,6 +4067,9 @@ function classifyPermission(
   if (p.type === "domain") {
     const domain = (p.domain || "").toLowerCase();
     if (!domain || verifiedDomains.has(domain)) return null;
+    if (domain.endsWith(TARGET_AUDIENCE_SUFFIX)) {
+      return { type: "audience", role, target: domain.slice(0, -TARGET_AUDIENCE_SUFFIX.length) };
+    }
     return {
       type: "domain",
       role,
@@ -4119,7 +4172,13 @@ export interface RevokeFileOutcome {
    */
   removedAsAdmin?: number;
   /** External permissions we tried to delete but couldn't, with the reason. */
-  errors: Array<{ permissionId: string; target: string; message: string }>;
+  errors: Array<{
+    permissionId: string;
+    target: string;
+    message: string;
+    /** The sharing comes from a folder or shared drive above, where it has to be removed. */
+    inherited?: true;
+  }>;
   /** True if the file was missing or no longer accessible. */
   notFound?: boolean;
   /** The user-facing display name we observed. */
@@ -4151,12 +4210,13 @@ export interface RevokeBatchResult {
   aborted?: true;
 }
 
-export type RevokeCategory = "anyone" | "domain" | "user" | "group";
+export type RevokeCategory = "anyone" | "domain" | "audience" | "user" | "group";
 
 export interface RevokeOptions {
   /**
-   * Restrict revocation to permissions of these categories. If omitted, every
-   * externally-classified permission is stripped (historical default).
+   * Restrict revocation to permissions of these categories. If omitted,
+   * everything that goes outside is stripped (historical default): all but
+   * the organisation's own target audiences, which have to be asked for.
    */
   categories?: RevokeCategory[];
   /** The route's `request.signal`: stop revoking once the caller is gone. */
@@ -4206,9 +4266,9 @@ export async function revokeExternalPermissions(
     throw new ValidationError("categories must be a non-empty array of permission types");
   }
 
-  const allowedCategories = options.categories
-    ? new Set<RevokeCategory>(options.categories)
-    : null;
+  const allowedCategories = new Set<RevokeCategory>(
+    options.categories ?? ["anyone", "domain", "user", "group"]
+  );
 
   const verifiedDomains = new Set(
     (await listDomains(tenant))
@@ -4284,6 +4344,44 @@ export async function revokeExternalPermissions(
     )
   );
 
+  // Drive passes a folder's sharing down to everything in it, and takes it off
+  // the folder only: asked to take it off a file inside, it refuses. When both
+  // were picked, the file may have had its turn first. It was then reported as
+  // still shared although the folder's own removal had just un-shared it. Look
+  // again at the files that failed for nothing but that.
+  const inheritedOnly = trimmed
+    .map((_, i) => i)
+    .filter((i) => results[i]?.errors.length > 0 && results[i].errors.every((e) => e.inherited));
+  if (!aborted && inheritedOnly.length > 0 && results.some((r) => r?.removed > 0)) {
+    let next = 0;
+    const lookAgain = async () => {
+      while (next < inheritedOnly.length && !options.signal?.aborted) {
+        const i = inheritedOnly[next++];
+        const first = results[i];
+        const second = await revokeForOneFile(
+          drive,
+          getAdminDrive,
+          trimmed[i],
+          verifiedDomains,
+          allowedCategories,
+          options.signal
+        );
+        results[i] = {
+          ...second,
+          removed: first.removed + second.removed,
+          ...(first.removedAsAdmin || second.removedAsAdmin
+            ? { removedAsAdmin: (first.removedAsAdmin ?? 0) + (second.removedAsAdmin ?? 0) }
+            : {}),
+          permissionsSeen: first.permissionsSeen,
+          permissionsTargeted: first.permissionsTargeted,
+        };
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(REVOKE_CONCURRENCY, inheritedOnly.length) }, lookAgain)
+    );
+  }
+
   const done = results.filter((r): r is RevokeFileOutcome => r !== undefined);
   // A cancellation that landed inside a file, after the last one was picked
   // up, still left work undone.
@@ -4302,7 +4400,7 @@ async function revokeForOneFile(
   getAdminDrive: () => drive_v3.Drive,
   fileId: string,
   verifiedDomains: Set<string>,
-  allowedCategories: Set<RevokeCategory> | null,
+  allowedCategories: ReadonlySet<RevokeCategory>,
   signal?: AbortSignal
 ): Promise<RevokeFileOutcome> {
   const outcome: RevokeFileOutcome = {
@@ -4365,9 +4463,7 @@ async function revokeForOneFile(
 
   const externalPerms = perms.filter((p) => {
     const flag = classifyPermission(p, verifiedDomains);
-    if (!flag) return false;
-    if (allowedCategories && !allowedCategories.has(flag.type)) return false;
-    return true;
+    return flag !== null && allowedCategories.has(flag.type);
   });
   outcome.permissionsTargeted = externalPerms.length;
 
@@ -4444,6 +4540,7 @@ async function revokeForOneFile(
           outcome.errors.push({
             permissionId: p.id,
             target,
+            inherited: true,
             message: isNotFoundError(e2)
               ? "Inherited permission: the admin account could not reach this file to remove it, so it is probably still shared. Remove the sharing from the folder or shared drive it comes from."
               : `Inherited permission — domain-admin retry also failed: ${
@@ -4485,7 +4582,7 @@ function assertDriveFolderId(id: string): void {
 export interface DriveFolderEntry {
   id: string;
   name: string;
-  /** Whether the source user can probably transfer it (owned + not shared-drive). */
+  /** Whether it belongs to this user, and so changes hands itself. */
   ownedByUser: boolean;
 }
 
@@ -4502,9 +4599,12 @@ const DRIVE_FOLDER_MIME = "application/vnd.google-apps.folder";
  * List a user's folders, optionally under `parentId`. When `parentId` is
  * omitted the listing returns My Drive root folders.
  *
- * Returns only folders the user owns — these are the ones we can actually
- * transfer ownership of. Shared-drive contents and "shared with me" items
- * are excluded by construction.
+ * Whoever owns them: a folder that belongs to somebody else can still hold
+ * files of this user's, and the transfer looks inside it for those. It may
+ * also be one a transfer that did not finish has already handed over. The
+ * page used to leave these out, and a Drive with a thousand files still to
+ * transfer looked empty. Shared-drive contents and "shared with me" items are
+ * excluded by construction.
  *
  * Impersonates the user via DWD so we see exactly what they see in Drive.
  */
@@ -4526,7 +4626,7 @@ export async function listDriveFolders(
   // escape any internal quotes. Drive ids are alphanumeric+_- by construction
   // (already validated above) so this is belt-and-braces.
   const escapedParent = effectiveParent.replace(/'/g, "\\'");
-  const q = `'${escapedParent}' in parents and mimeType = '${DRIVE_FOLDER_MIME}' and trashed = false and 'me' in owners`;
+  const q = `'${escapedParent}' in parents and mimeType = '${DRIVE_FOLDER_MIME}' and trashed = false`;
 
   // The children listing and the parent-name lookup are independent — run them
   // concurrently (and with the standard retry) so every folder-picker
@@ -4595,7 +4695,16 @@ export interface DriveTransferCursor {
     folderId: string;
     pageToken: string | null;
     selfTransferred: boolean;
+    /** Items of the page being worked on that are done with, when it was cut short. */
+    settled?: string[];
   } | null;
+  /**
+   * Selected folders that have not changed hands yet. They go last, once
+   * everything in them is done: a transfer that stops part-way then leaves
+   * the folder with the user it was to be taken from, where the next person
+   * to look finds it. Absent in a cursor from before this was so.
+   */
+  rootsLeft?: string[];
   /**
    * The folders the operator originally selected. A folder reached by walking
    * is listed by its single parent exactly once, so only a SELECTED folder can
@@ -4618,6 +4727,13 @@ export interface DriveTransferProgress {
   alreadyOwned: number;
   notOwned: number;
   errors: DriveTransferErrorEntry[];
+  /** Folders Drive would not open: nothing inside them has been looked at. */
+  unopened: DriveTransferErrorEntry[];
+  /**
+   * Google could not be used for the rest of the chunk: why, and whether to
+   * try again shortly. `nextCursor` carries on from there.
+   */
+  stalled?: { reason: string; retry: boolean };
   /** Cursor to pass into the next call. Null when the entire selection is done. */
   nextCursor: DriveTransferCursor | null;
   /**
@@ -4631,6 +4747,8 @@ export interface DriveTransferProgress {
 
 /** Per-request work budget. Bounded so each call stays well under request timeouts. */
 const TRANSFER_BATCH_BUDGET = 500;
+/** Items asked for in one listing. */
+const TRANSFER_LIST_PAGE = 100;
 // Transfer a page's children with bounded concurrency. Each item costs
 // permissions.list + an update/create; 6 in flight keeps a 500-item chunk to
 // tens of seconds (inside typical proxy timeouts) while staying well under
@@ -4668,7 +4786,7 @@ export function buildInitialTransferCursor(
     seen.add(id);
     queue.push(id);
   }
-  return { queue, current: null, selected: [...queue] };
+  return { queue, current: null, selected: [...queue], rootsLeft: [...queue] };
 }
 
 /**
@@ -4679,76 +4797,52 @@ function sanitizeCursor(cursor: unknown): DriveTransferCursor {
   if (typeof cursor !== "object" || cursor === null) {
     throw new ValidationError("cursor must be an object");
   }
-  const c = cursor as { queue?: unknown; current?: unknown; selected?: unknown };
-  if (!Array.isArray(c.queue)) {
-    throw new ValidationError("cursor.queue must be an array");
-  }
-  if (c.queue.length > TRANSFER_QUEUE_HARD_CAP) {
-    throw new ValidationError(
-      `cursor.queue exceeds hard cap of ${TRANSFER_QUEUE_HARD_CAP} entries`
-    );
-  }
-  const queue: string[] = [];
-  for (const q of c.queue) {
-    if (typeof q !== "string") throw new ValidationError("cursor.queue entries must be strings");
-    assertDriveFolderId(q);
+  /** One item or folder id. */
+  const id = (value: unknown, where: string): string => {
+    if (typeof value !== "string") throw new ValidationError(`${where} must be a string`);
+    assertDriveFolderId(value);
     // buildInitialTransferCursor refuses "root"; the continuation path must too,
     // or a crafted cursor could walk and transfer the entire My Drive.
-    if (q === "root") {
-      throw new ValidationError("cursor may not reference My Drive root");
+    if (value === "root") throw new ValidationError("cursor may not reference My Drive root");
+    return value;
+  };
+  /** A list of them, or undefined when there is none. */
+  const ids = (value: unknown, name: string, cap: number): string[] | undefined => {
+    if (value === undefined || value === null) return undefined;
+    if (!Array.isArray(value)) throw new ValidationError(`cursor.${name} must be an array`);
+    if (value.length > cap) {
+      throw new ValidationError(`cursor.${name} exceeds the cap of ${cap} entries`);
     }
-    queue.push(q);
-  }
+    return value.map((v) => id(v, `cursor.${name} entries`));
+  };
+
+  const c = cursor as Record<"queue" | "current" | "selected" | "rootsLeft", unknown>;
+  const queue = ids(c.queue, "queue", TRANSFER_QUEUE_HARD_CAP);
+  if (!queue) throw new ValidationError("cursor.queue must be an array");
+
   let current: DriveTransferCursor["current"] = null;
   if (c.current !== undefined && c.current !== null) {
-    const cur = c.current as {
-      folderId?: unknown;
-      pageToken?: unknown;
-      selfTransferred?: unknown;
-    };
-    if (typeof cur.folderId !== "string") {
-      throw new ValidationError("cursor.current.folderId must be a string");
+    const cur = c.current as Record<"folderId" | "pageToken" | "selfTransferred" | "settled", unknown>;
+    const pageToken = cur.pageToken ?? null;
+    if (pageToken !== null && (typeof pageToken !== "string" || pageToken.length > 4096)) {
+      throw new ValidationError("cursor.current.pageToken is malformed");
     }
-    assertDriveFolderId(cur.folderId);
-    if (cur.folderId === "root") {
-      throw new ValidationError("cursor may not reference My Drive root");
-    }
-    let pageToken: string | null = null;
-    if (cur.pageToken !== null && cur.pageToken !== undefined) {
-      if (typeof cur.pageToken !== "string" || cur.pageToken.length > 4096) {
-        throw new ValidationError("cursor.current.pageToken is malformed");
-      }
-      pageToken = cur.pageToken;
-    }
+    const settled = ids(cur.settled, "current.settled", TRANSFER_LIST_PAGE);
     current = {
-      folderId: cur.folderId,
+      folderId: id(cur.folderId, "cursor.current.folderId"),
       pageToken,
       selfTransferred: cur.selfTransferred === true,
+      ...(settled ? { settled } : {}),
     };
   }
-  let selected: string[] | undefined;
-  if (c.selected !== undefined && c.selected !== null) {
-    if (!Array.isArray(c.selected)) {
-      throw new ValidationError("cursor.selected must be an array");
-    }
-    if (c.selected.length > TRANSFER_FOLDER_SELECTION_CAP) {
-      throw new ValidationError(
-        `cursor.selected exceeds the selection cap of ${TRANSFER_FOLDER_SELECTION_CAP}`
-      );
-    }
-    selected = [];
-    for (const s of c.selected) {
-      if (typeof s !== "string") {
-        throw new ValidationError("cursor.selected entries must be strings");
-      }
-      assertDriveFolderId(s);
-      if (s === "root") {
-        throw new ValidationError("cursor may not reference My Drive root");
-      }
-      selected.push(s);
-    }
-  }
-  return selected ? { queue, current, selected } : { queue, current };
+  const selected = ids(c.selected, "selected", TRANSFER_FOLDER_SELECTION_CAP);
+  const rootsLeft = ids(c.rootsLeft, "rootsLeft", TRANSFER_FOLDER_SELECTION_CAP);
+  return {
+    queue,
+    current,
+    ...(selected ? { selected } : {}),
+    ...(rootsLeft ? { rootsLeft } : {}),
+  };
 }
 
 export function sanitizeTransferCursor(cursor: unknown): DriveTransferCursor {
@@ -4825,6 +4919,7 @@ export async function transferDriveFoldersOwnership(
     queue: [...cursor.queue],
     current: cursor.current ? { ...cursor.current } : null,
     ...(cursor.selected ? { selected: [...cursor.selected] } : {}),
+    ...(cursor.rootsLeft ? { rootsLeft: [...cursor.rootsLeft] } : {}),
   };
   // Every folder known to this call — queued, in progress, dequeued during
   // the loop below, or part of the original selection (which earlier chunks
@@ -4842,6 +4937,7 @@ export async function transferDriveFoldersOwnership(
     alreadyOwned: 0,
     notOwned: 0,
     errors: [],
+    unopened: [],
     nextCursor: null,
   };
 
@@ -4872,18 +4968,31 @@ export async function transferDriveFoldersOwnership(
     }
     if (!local.current) {
       const next = local.queue.shift();
-      if (!next) break;
+      if (!next) {
+        // Everything inside them is done: now the selected folders themselves.
+        // Drive treats a folder as just another file.
+        const root = local.rootsLeft?.[0];
+        if (!root) break;
+        const result = await transferOneItem(drive, root, toUserLower);
+        if (result.kind === "error" && result.stalled) {
+          out.stalled = result.stalled;
+          break;
+        }
+        applyTransferResult(out, root, null, result);
+        local.rootsLeft!.shift();
+        budget--;
+        continue;
+      }
       local.current = {
         folderId: next,
         pageToken: null,
-        // A folder found while walking was handled as a child of its parent.
-        selfTransferred: selectedSet ? !selectedSet.has(next) : false,
+        // A folder found while walking was handled as a child of its parent,
+        // and a selected one has its turn at the end.
+        selfTransferred: local.rootsLeft !== undefined || (selectedSet ? !selectedSet.has(next) : false),
       };
     }
 
-    // The folder itself needs ownership transferred too — Drive treats it as
-    // just another file. Do this once per folder before listing children so
-    // we don't double-count on a continuation.
+    // A cursor from before `rootsLeft`: the folder itself first, once.
     if (!local.current.selfTransferred) {
       const result = await transferOneItem(drive, local.current.folderId, toUserLower);
       applyTransferResult(out, local.current.folderId, null, result);
@@ -4902,7 +5011,7 @@ export async function transferDriveFoldersOwnership(
     // classifies each item — owned items transfer, others are counted under
     // notOwned — so the counters stay honest and match the documented contract.
     const q = `'${escapedParent}' in parents and trashed = false`;
-    const pageSize = Math.min(100, Math.max(1, budget));
+    const pageSize = Math.min(TRANSFER_LIST_PAGE, Math.max(1, budget));
 
     let listRes;
     try {
@@ -4935,14 +5044,20 @@ export async function transferDriveFoldersOwnership(
         out.aborted = true;
         break;
       }
-      // Record the listing failure against the folder itself and move on so
-      // the rest of the selection isn't held up by one bad branch.
-      out.errors.push({
+      // Google is out of reach: nothing is wrong with this folder. Leave
+      // `current` as it is, so that the next call asks for it again. Moving
+      // on would leave everything in it behind for the sake of a bad moment.
+      const stalled = driveStall(e);
+      if (stalled) {
+        out.stalled = stalled;
+        break;
+      }
+      // Drive won't open it. Say so and move on, so the rest of the selection
+      // isn't held up by one bad branch.
+      out.unopened.push({
         id: folderId,
         name: null,
-        message: `Failed to list children: ${
-          e instanceof Error ? e.message : String(e)
-        }`,
+        message: e instanceof Error ? e.message : String(e),
       });
       local.current = null;
       continue;
@@ -4959,8 +5074,11 @@ export async function transferDriveFoldersOwnership(
     const discoveredFolders: Array<{ id: string; name: string | null }> = [];
     let childCursor = 0;
     let childAborted = false;
+    // What an earlier call did with this page before it was cut short: not
+    // looked at again, or it would be counted twice.
+    const settled = new Set(local.current.settled ?? []);
     const childWorker = async () => {
-      while (childCursor < children.length) {
+      while (childCursor < children.length && !out.stalled) {
         // Between items only: the transfer already in flight finishes so its
         // outcome is counted honestly, but a cancelled operator's chunk stops
         // instead of moving up to 500 more files on their tenant's quota.
@@ -4970,7 +5088,7 @@ export async function transferDriveFoldersOwnership(
         }
         const child = children[childCursor++];
         const childId = child.id;
-        if (!childId) continue;
+        if (!childId || settled.has(childId)) continue;
         // A selected folder inside another selected folder gets its own walk,
         // which transfers it: handling it here as well would count it twice.
         if (selectedSet?.has(childId)) continue;
@@ -4989,7 +5107,12 @@ export async function transferDriveFoldersOwnership(
         } else {
           result = await transferOneItem(drive, childId, toUserLower, child.permissions);
         }
+        if (result.kind === "error" && result.stalled) {
+          out.stalled = result.stalled;
+          return;
+        }
         applyTransferResult(out, childId, child.name ?? null, result);
+        settled.add(childId);
         if (child.mimeType === DRIVE_FOLDER_MIME) {
           discoveredFolders.push({ id: childId, name: child.name ?? null });
         }
@@ -5018,14 +5141,14 @@ export async function transferDriveFoldersOwnership(
         local.queue.push(f.id);
       }
     }
-    if (childAborted) {
-      // Deliberately leave `current.pageToken` pointing at THIS page: a re-run
-      // re-checks the items we already moved (transferring an item that is
-      // already owned by the target is a no-op) rather than skipping the ones
-      // we never claimed.
-      out.aborted = true;
+    if (childAborted || out.stalled) {
+      // Deliberately leave `current.pageToken` pointing at THIS page, with
+      // the items that are done, so that the next call takes the others.
+      local.current.settled = [...settled];
+      if (childAborted) out.aborted = true;
       break;
     }
+    delete local.current.settled;
     budget -= children.length;
 
     // Save resume state; the `while (budget > 0)` guard breaks the loop when the
@@ -5037,7 +5160,7 @@ export async function transferDriveFoldersOwnership(
     }
   }
 
-  if (local.current || local.queue.length > 0) {
+  if (local.current || local.queue.length > 0 || (local.rootsLeft?.length ?? 0) > 0) {
     out.nextCursor = local;
   }
   return out;
@@ -5047,7 +5170,19 @@ type TransferOneOutcome =
   | { kind: "transferred" }
   | { kind: "alreadyOwned" }
   | { kind: "notOwned"; reason: string }
-  | { kind: "error"; message: string };
+  | { kind: "error"; message: string; stalled?: DriveTransferProgress["stalled"] };
+
+/**
+ * What a failed Drive call says about the rest of the transfer, or undefined
+ * when it was about the one item. Drive answers 403 for a file somebody may
+ * not touch, so here that is no refusal of everything else.
+ */
+function driveStall(e: unknown): DriveTransferProgress["stalled"] {
+  const { about } = judgeFailure(e);
+  if (about === "item") return undefined;
+  if (about === "access" && httpStatusOf(e) === 403 && !isQuotaRefusal(e)) return undefined;
+  return { reason: e instanceof Error ? e.message : String(e), retry: about === "moment" };
+}
 
 /**
  * Match the various error strings Drive returns when ownership cannot be
@@ -5119,6 +5254,7 @@ async function transferOneItem(
       return {
         kind: "error",
         message: e instanceof Error ? e.message : "Failed to list permissions",
+        stalled: driveStall(e),
       };
     }
   }
@@ -5215,7 +5351,7 @@ async function transferOneItem(
       }
       return { kind: "notOwned", reason: msg };
     }
-    return { kind: "error", message: msg };
+    return { kind: "error", message: msg, stalled: driveStall(e) };
   }
 }
 
@@ -5264,6 +5400,10 @@ const GMAIL_LABELS_SCOPES = ["https://www.googleapis.com/auth/gmail.labels"];
 // Raw messages (with attachments) can be large and slow to transfer, so the
 // per-call Gmail timeout is more generous than the Admin SDK default.
 const MAILBOX_API_TIMEOUT_MS = 60_000;
+/** Longer for one large message: up to 50 MB has to leave this server first. */
+const MAILBOX_UPLOAD_TIMEOUT_MS = 5 * 60_000;
+/** Above this much base64, a message is uploaded as a file and not as JSON. */
+const INSERT_AS_JSON_MAX_CHARS = 5 * 1024 * 1024;
 
 const MAILBOX_EXPORT_DEFAULT_PAGE = 25;
 const MAILBOX_EXPORT_MAX_PAGE = 50;
@@ -5395,125 +5535,6 @@ export interface MailboxExportPage {
 }
 
 /**
- * Collect the machine-readable `reason` codes (and any quota-limit names) a
- * Google API error carries, from every place the client libraries put them:
- * the legacy `errors[].reason` list (Drive, Gmail, Calendar) and the newer
- * ErrorInfo `details[]` entries (Admin SDK, Reports). Lower-cased.
- */
-function googleErrorInfo(e: unknown): { reasons: string[]; quotaLimits: string[] } {
-  const reasons: string[] = [];
-  const quotaLimits: string[] = [];
-  if (typeof e !== "object" || e === null) return { reasons, quotaLimits };
-  const err = e as {
-    errors?: unknown;
-    response?: { data?: { error?: { errors?: unknown; details?: unknown } } };
-  };
-  const collect = (list: unknown) => {
-    if (!Array.isArray(list)) return;
-    for (const item of list) {
-      const entry = item as
-        | { reason?: unknown; metadata?: { quota_limit?: unknown } }
-        | null;
-      if (typeof entry?.reason === "string" && entry.reason) {
-        reasons.push(entry.reason.toLowerCase());
-      }
-      const limit = entry?.metadata?.quota_limit;
-      if (typeof limit === "string" && limit) quotaLimits.push(limit.toLowerCase());
-    }
-  };
-  collect(err.errors);
-  collect(err.response?.data?.error?.errors);
-  collect(err.response?.data?.error?.details);
-  return { reasons, quotaLimits };
-}
-
-// Per-user / per-minute throttles: the request was rejected before any work,
-// so backing off and retrying is safe and usually succeeds.
-const RATE_LIMIT_REASONS = new Set([
-  "ratelimitexceeded",
-  "userratelimitexceeded",
-  "sharingratelimitexceeded",
-  "rate_limit_exceeded",
-  "resource_exhausted",
-]);
-// Budget exhaustion: a retry seconds later can never succeed and only burns
-// the whole backoff schedule (~10 s) before surfacing the same error.
-const EXHAUSTED_QUOTA_REASONS = new Set([
-  "dailylimitexceeded",
-  "storagequotaexceeded",
-]);
-
-/** Whether Google's refusal is about rate or quota, and which kind. */
-function quotaState(e: unknown): { rateLimited: boolean; exhausted: boolean; msg: string } {
-  const msg =
-    typeof e === "object" && e && "message" in e
-      ? String((e as { message?: unknown }).message ?? "").toLowerCase()
-      : "";
-  const { reasons, quotaLimits } = googleErrorInfo(e);
-  const exhausted =
-    reasons.some((r) => EXHAUSTED_QUOTA_REASONS.has(r)) ||
-    quotaLimits.some((q) => q.includes("perday")) ||
-    /per day|daily limit|daily quota|storage quota/.test(msg);
-  const rateLimited =
-    reasons.some((r) => RATE_LIMIT_REASONS.has(r)) ||
-    msg.includes("rate limit") ||
-    msg.includes("ratelimit") ||
-    msg.includes("user rate") ||
-    msg.includes("quota");
-  return { rateLimited, exhausted, msg };
-}
-
-/** Google said "slow down" or "out of quota", which says nothing about the request itself. */
-function isQuotaRefusal(e: unknown): boolean {
-  const status = httpStatusOf(e);
-  if (status === 429) return true;
-  if (status !== 403) return false;
-  const { rateLimited, exhausted } = quotaState(e);
-  return rateLimited || exhausted;
-}
-
-/**
- * The system error code of a call that got no answer at all, from wherever
- * the HTTP client left it: on the error itself, or down its chain of causes
- * (Node's "fetch failed" carries the real reason one or two levels down).
- */
-function networkErrorCode(e: unknown): string | null {
-  let cur: unknown = e;
-  for (let depth = 0; depth < 5 && typeof cur === "object" && cur !== null; depth++) {
-    const code = (cur as { code?: unknown }).code;
-    if (typeof code === "string" && /^[A-Z][A-Z0-9_]+$/.test(code)) return code;
-    cur = (cur as { cause?: unknown }).cause;
-  }
-  return null;
-}
-
-// Nothing left this machine: the name didn't resolve, or nothing accepted the
-// connection. Sending again can't repeat anything, so even a write may retry.
-const NEVER_SENT_CODES = new Set([
-  "ENOTFOUND",
-  "EAI_AGAIN",
-  "ECONNREFUSED",
-  "UND_ERR_CONNECT_TIMEOUT",
-]);
-// The connection failed somewhere along the way. The request may have
-// arrived, so only a call that is safe to repeat retries these.
-const DROPPED_CONNECTION_CODES = new Set([
-  "ECONNRESET",
-  "ETIMEDOUT",
-  "EPIPE",
-  "ECONNABORTED",
-  "EHOSTUNREACH",
-  "ENETUNREACH",
-  "EHOSTDOWN",
-  "ENETDOWN",
-  "UND_ERR_SOCKET",
-  "UND_ERR_HEADERS_TIMEOUT",
-  "UND_ERR_BODY_TIMEOUT",
-  // The answer stopped half-way.
-  "ERR_STREAM_PREMATURE_CLOSE",
-]);
-
-/**
  * How many times a call that got no answer is tried again. Few and soon, as
  * the Google client's own (now switched off) retry did: a blip in name
  * resolution or a reset connection clears at once or not at all, and a
@@ -5544,7 +5565,7 @@ type RetryKind = "no" | "backoff" | "no-response";
  */
 function retryKindOf(e: unknown, opts: { retryServerErrors: boolean }): RetryKind {
   const status = httpStatusOf(e);
-  const { rateLimited, exhausted, msg } = quotaState(e);
+  const { rateLimited, exhausted } = quotaState(e);
   if (exhausted) return "no";
   if (status === 429) return "backoff";
   if (status === 403 && rateLimited) return "backoff";
@@ -5554,22 +5575,7 @@ function retryKindOf(e: unknown, opts: { retryServerErrors: boolean }): RetryKin
   // No HTTP answer at all.
   const code = networkErrorCode(e);
   if (code && NEVER_SENT_CODES.has(code)) return "no-response";
-  if (!opts.retryServerErrors) return "no";
-  if (
-    (code && DROPPED_CONNECTION_CODES.has(code)) ||
-    msg.includes("econnreset") ||
-    msg.includes("etimedout") ||
-    msg.includes("socket hang up") ||
-    msg.includes("network") ||
-    msg.includes("timeout") ||
-    // What Node's fetch, and the older node-fetch, say for any failed
-    // connection whose reason they tuck away in the cause.
-    msg.includes("fetch failed") ||
-    /^request to .* failed/.test(msg)
-  ) {
-    return "no-response";
-  }
-  return "no";
+  return opts.retryServerErrors && isConnectionFault(e) ? "no-response" : "no";
 }
 
 /**
@@ -5722,8 +5728,9 @@ export async function exportMailboxPage(
   // message it claimed but never wrote.
   const settled = new Array<boolean>(ids.length).fill(false);
   let aborted = false;
+  let failure: unknown = null;
   const worker = async () => {
-    while (cursor < ids.length && !budgetReached) {
+    while (cursor < ids.length && !budgetReached && failure === null) {
       // A cancelled operator (or a proxy that gave up) must not keep pulling
       // raw messages for a socket nobody is reading — each one costs Gmail
       // quota and up to tens of MB of heap.
@@ -5773,6 +5780,14 @@ export async function exportMailboxPage(
           aborted = true;
           break;
         }
+        // Google is out of reach, or refuses this mailbox: that is no fault
+        // of the message. The page is asked for again as a whole, since a
+        // message left out of a backup for a passing fault is a gap nobody
+        // would find before they needed it.
+        if (judgeFailure(e).about !== "item") {
+          failure ??= e;
+          break;
+        }
         // Don't let one unfetchable message abort the whole mailbox export —
         // record it and move on.
         skipped.push({ id, error: e instanceof Error ? e.message : String(e) });
@@ -5786,6 +5801,12 @@ export async function exportMailboxPage(
       worker
     )
   );
+
+  if (failure !== null && !aborted && !opts.signal?.aborted) {
+    // With something to hand over, hand it over: the rest rolls over below,
+    // and the next call meets the same fault if it is still there.
+    if (!settled.some(Boolean)) throw failure;
+  }
 
   // Ids that never reached a final state roll over to the next call: the tail
   // the byte budget stopped us claiming plus, after a cancellation, the fetch
@@ -6034,8 +6055,8 @@ export interface ImportBatchResult {
   aborted?: true;
   /**
    * Indexes into the request's `messages` array that were actually inserted.
-   * Reported on a cancelled batch only: messages.insert has no dedup key, so a
-   * re-run that re-sends one of these stores a duplicate copy.
+   * Reported on a cancelled or interrupted batch only: messages.insert has no
+   * dedup key, so a re-run that re-sends one of these stores a duplicate copy.
    */
   insertedIndexes?: number[];
   /**
@@ -6044,6 +6065,12 @@ export interface ImportBatchResult {
    * their labels (not even Inbox or Unread), so the caller says so.
    */
   insertedWithoutLabels?: number[];
+  /**
+   * Set when Google could not be used for the rest of the batch: why, and
+   * whether it is worth trying again shortly. What is in neither
+   * `insertedIndexes` nor `errors` was not stored, and is to be sent again.
+   */
+  interrupted?: { reason: string; retry: boolean };
 }
 
 // A real message carries a handful of labels; cap the array so a crafted
@@ -6081,6 +6108,11 @@ export async function importMessageBatch(
   opts: {
     /** The route's `request.signal`: stop inserting once the caller is gone. */
     signal?: AbortSignal;
+    /**
+     * The last attempt was interrupted. Send one message by itself first: if
+     * Google is still out of reach, one is left in doubt and not a handful.
+     */
+    probe?: boolean;
   } = {}
 ): Promise<ImportBatchResult> {
   if (!isValidEmail(userEmail)) {
@@ -6102,40 +6134,75 @@ export async function importMessageBatch(
   const insertedIndexes: number[] = [];
   const withoutLabels: number[] = [];
 
+  // Google is out of reach, or won't have any of it: stop claiming messages.
+  let interrupted: ImportBatchResult["interrupted"];
+
+  const giveUpOn = (index: number, message: string) => {
+    out.failed++;
+    out.errors.push({ index, message });
+  };
+  const settleFailure = (index: number, e: unknown) => {
+    const { about, applied } = judgeFailure(e);
+    const message = e instanceof Error ? e.message : String(e);
+    if (about !== "item") {
+      // One lasting refusal outweighs any number of passing faults.
+      if (!interrupted || (interrupted.retry && about === "access")) {
+        interrupted = { reason: message, retry: about === "moment" };
+      }
+    } else if (applied === "no") {
+      return giveUpOn(index, message);
+    }
+    if (applied === "unknown") {
+      giveUpOn(
+        index,
+        `${message.replace(/[.\s]+$/, "")}. Google may have added it all the same: look for it in the mailbox before sending it again`
+      );
+    }
+    // Otherwise it was certainly not stored, and goes again with the rest.
+  };
+
+  /**
+   * One insert. A large message goes to Gmail's upload address as the mail
+   * itself; Google documents that for files, and is known to turn away a JSON
+   * request of more than a few megabytes.
+   */
+  const insert = (raw: string, labelIds: string[]) => {
+    const params = { userId: "me", internalDateSource: "dateHeader" } as const;
+    const labels = labelIds.length ? { labelIds } : {};
+    // 429-only retry: insert is NOT idempotent, so a 5xx (which might have
+    // committed the message) must surface as a failure rather than risk a
+    // duplicate on a blind retry. Rate-limit rejections never reach Gmail's
+    // store, so backing off and retrying those is safe.
+    return withGoogleRetry(
+      () =>
+        raw.length <= INSERT_AS_JSON_MAX_CHARS
+          ? gmail.users.messages.insert(
+              { ...params, requestBody: { raw, ...labels } },
+              { timeout: MAILBOX_API_TIMEOUT_MS }
+            )
+          : gmail.users.messages.insert(
+              {
+                ...params,
+                requestBody: labels,
+                media: {
+                  mimeType: "message/rfc822",
+                  body: Readable.from(Buffer.from(raw, "base64url")),
+                },
+              },
+              { timeout: MAILBOX_UPLOAD_TIMEOUT_MS }
+            ),
+      { retryServerErrors: false }
+    );
+  };
+
   const insertOne = async (i: number): Promise<void> => {
     const raw = typeof messages[i]?.raw === "string" ? messages[i].raw : "";
-    if (!raw) {
-      out.failed++;
-      out.errors.push({ index: i, message: "Message has no raw content" });
-      return;
-    }
-    if (raw.length > MAILBOX_MAX_RAW_CHARS) {
-      out.failed++;
-      out.errors.push({ index: i, message: "Message exceeds the size limit" });
-      return;
-    }
+    if (!raw) return giveUpOn(i, "Message has no raw content");
+    if (raw.length > MAILBOX_MAX_RAW_CHARS) return giveUpOn(i, "Message exceeds the size limit");
     const labelIds = sanitizeImportLabelIds(messages[i].labelIds);
 
     try {
-      // 429-only retry: insert is NOT idempotent, so a 5xx (which might have
-      // committed the message) must surface as a failure rather than risk a
-      // duplicate on a blind retry. Rate-limit rejections never reach Gmail's
-      // store, so backing off and retrying those is safe.
-      await withGoogleRetry(
-        () =>
-          gmail.users.messages.insert(
-            {
-              userId: "me",
-              internalDateSource: "dateHeader",
-              requestBody: {
-                raw,
-                labelIds: labelIds.length ? labelIds : undefined,
-              },
-            },
-            { timeout: MAILBOX_API_TIMEOUT_MS }
-          ),
-        { retryServerErrors: false }
-      );
+      await insert(raw, labelIds);
       out.inserted++;
       insertedIndexes.push(i);
     } catch (e) {
@@ -6146,48 +6213,17 @@ export async function importMessageBatch(
       // timeout, or network error is ambiguous — the message may have
       // committed before the response was lost — so we must NOT re-insert, or
       // we'd silently store a duplicate (messages.insert has no dedup key).
-      // A quota refusal (a 429, or Gmail's 403 "rate limit exceeded") is also
-      // a clean rejection, but not of the labels: retrying it without them
-      // would store the message stripped for no reason.
-      const status = httpStatusOf(e);
-      const cleanlyRejected =
-        labelIds.length > 0 &&
-        status !== null &&
-        status >= 400 &&
-        status < 500 &&
-        !isQuotaRefusal(e);
-      if (cleanlyRejected) {
-        try {
-          await withGoogleRetry(
-            () =>
-              gmail.users.messages.insert(
-                {
-                  userId: "me",
-                  internalDateSource: "dateHeader",
-                  requestBody: { raw },
-                },
-                { timeout: MAILBOX_API_TIMEOUT_MS }
-              ),
-            { retryServerErrors: false }
-          );
-          out.inserted++;
-          insertedIndexes.push(i);
-          withoutLabels.push(i);
-          return;
-        } catch (e2) {
-          out.failed++;
-          out.errors.push({
-            index: i,
-            message: e2 instanceof Error ? e2.message : String(e2),
-          });
-          return;
-        }
+      // A refusal of the account or of the pace is not about the labels:
+      // retrying without them would store the message stripped for no reason.
+      if (labelIds.length === 0 || judgeFailure(e).about !== "item") return settleFailure(i, e);
+      try {
+        await insert(raw, []);
+        out.inserted++;
+        insertedIndexes.push(i);
+        withoutLabels.push(i);
+      } catch (e2) {
+        settleFailure(i, e2);
       }
-      out.failed++;
-      out.errors.push({
-        index: i,
-        message: e instanceof Error ? e.message : String(e),
-      });
     }
   };
 
@@ -6209,9 +6245,11 @@ export async function importMessageBatch(
         aborted = true;
         break;
       }
+      if (interrupted) break;
       await insertOne(cursor++);
     }
   };
+  if (opts.probe && !opts.signal?.aborted) await insertOne(cursor++);
   await Promise.all(
     Array.from(
       { length: Math.min(MAILBOX_IMPORT_INSERT_CONCURRENCY, messages.length) },
@@ -6219,8 +6257,9 @@ export async function importMessageBatch(
     )
   );
 
-  if (aborted) {
-    out.aborted = true;
+  if (aborted) out.aborted = true;
+  if (interrupted) out.interrupted = interrupted;
+  if (aborted || interrupted) {
     // Sorted so the log and a resumed run read in message order (inserts
     // complete out of order under the worker pool).
     out.insertedIndexes = insertedIndexes.sort((a, b) => a - b);

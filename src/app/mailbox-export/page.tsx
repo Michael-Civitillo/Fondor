@@ -35,6 +35,8 @@ import {
   useCurrentTenant,
   tenantPinProblem,
 } from "@/lib/tenant-client";
+import { askForStep, sentence } from "@/lib/job-request";
+import { useLeaveGuard } from "@/lib/use-leave-guard";
 
 /** Export-file format version. Bump if the line schema changes. */
 const EXPORT_VERSION = 1;
@@ -237,12 +239,21 @@ const FORMAT_LABELS = {
   mbox: "mbox: for other mail clients",
 } as const;
 
+/** A message that is not in the file, and why. */
+interface LeftOut {
+  id: string;
+  error: string;
+}
+/** How many of them are listed; the rest are counted. */
+const LEFT_OUT_LISTED = 50;
+
 interface Summary {
   user: string;
   tenantName: string | null;
   exported: number;
   bytes: number;
   skipped: number;
+  leftOut: LeftOut[];
   cancelled: boolean;
   /** Stopped on an error: the file holds only part of the mailbox. */
   failed: boolean;
@@ -273,21 +284,39 @@ export default function MailboxExport() {
   // Aborts the page request in flight: cancelRef only stops the loop between
   // pages, and one page of large messages can take a while to fetch.
   const abortRef = useRef<AbortController | null>(null);
-  // Mirrors `running` for the tenant effect, which must leave a running
-  // export's panel alone.
+  // True from the first click, before the file picker opens: a second click
+  // would otherwise start a second export behind it. Also for the tenant
+  // effect, which must leave a running export's panel alone.
   const runningRef = useRef(false);
+  const [starting, setStarting] = useState(false);
+  // Why the running export is waiting before it asks again, if it is.
+  const [note, setNote] = useState<string | null>(null);
+  // It has stopped on something somebody has to look at. The file is still
+  // open and nothing is lost: it carries on from the same place, or ends here.
+  const [paused, setPaused] = useState<string | null>(null);
+  const decideRef = useRef<((carryOn: boolean) => void) | null>(null);
   // Tracks whether the component is still mounted. Navigating away mid-export
   // must stop the loop and skip the final download — otherwise the loop keeps
   // fetching invisibly and drops a surprise multi-GB file minutes later.
   const alive = useRef(true);
+  const stopForGood = () => {
+    alive.current = false;
+    cancelRef.current = true;
+    abortRef.current?.abort();
+    decideRef.current?.(false);
+  };
   useEffect(() => {
     alive.current = true;
-    return () => {
-      alive.current = false;
-      cancelRef.current = true;
-      abortRef.current?.abort();
-    };
+    return stopForGood;
   }, []);
+  // Reloading, or going to another address, doesn't unmount anything. The
+  // request in flight fails, and an export that took that for a lost
+  // connection closed the file: a tenth of a mailbox, under the full
+  // backup's name.
+  useLeaveGuard(
+    running ? "The export is still running. Leave this page and it stops, without keeping a file?" : null,
+    stopForGood
+  );
 
   const tenantIdRef = useRef(tenantId);
   tenantIdRef.current = tenantId;
@@ -311,9 +340,29 @@ export default function MailboxExport() {
     setRunInfo(null);
   }, [tenantId]);
 
+  const start = async () => {
+    if (!user.trim() || runningRef.current) return;
+    runningRef.current = true;
+    setStarting(true);
+    try {
+      await runExport();
+    } finally {
+      runningRef.current = false;
+      setStarting(false);
+    }
+  };
+
+  /** Hold the export until somebody decides. True to ask again. */
+  const askWhetherToCarryOn = async (reason: string): Promise<boolean> => {
+    setPaused(reason);
+    const carryOn = await new Promise<boolean>((resolve) => (decideRef.current = resolve));
+    decideRef.current = null;
+    if (alive.current) setPaused(null);
+    return carryOn && !cancelRef.current;
+  };
+
   const runExport = async () => {
     const target = user.trim();
-    if (!target || running || runningRef.current) return;
     setError(null);
     setSummary(null);
 
@@ -383,7 +432,6 @@ export default function MailboxExport() {
     }
     if (!sink) sink = memorySink(baseName, ext, mime);
 
-    runningRef.current = true;
     setRunning(true);
     setRunInfo({
       user: target,
@@ -402,6 +450,11 @@ export default function MailboxExport() {
     let exported = 0;
     let bytes = 0;
     let skipped = 0;
+    const leftOut: LeftOut[] = [];
+    const leaveOut = (list: LeftOut[]) => {
+      skipped += list.length;
+      leftOut.push(...list.slice(0, LEFT_OUT_LISTED - leftOut.length));
+    };
     let exportUser = target.toLowerCase();
 
     try {
@@ -416,21 +469,23 @@ export default function MailboxExport() {
           (pendingIds && pendingIds.length
             ? `&pendingIds=${encodeURIComponent(pendingIds.join(","))}`
             : "");
-        const res = await tfetch(url, { signal: ac.signal }, pinnedTenantId);
-        let data;
-        try {
-          data = await res.json();
-        } catch (e) {
-          if (ac.signal.aborted) throw e;
-          failure = `The server sent an unexpected response (HTTP ${res.status}).`;
+        const reply = await askForStep<ExportPage>(
+          () => tfetch(url, { signal: ac.signal }, pinnedTenantId),
+          {
+            signal: ac.signal,
+            onWait: (text) => {
+              if (alive.current) setNote(text);
+            },
+          }
+        );
+        if (!reply.ok) {
+          // With mail in the file already, hours of it perhaps, ending here
+          // is for the operator to decide.
+          if (exported > 0 && (await askWhetherToCarryOn(reply.error))) continue;
+          if (!cancelRef.current || exported === 0) failure = reply.error;
           break;
         }
-        if (!data?.success) {
-          // Includes the server's 429 when other exports hold its slots.
-          failure = data?.error || "The export failed.";
-          break;
-        }
-        const page: ExportPage = data.data;
+        const page = reply.data;
         exportUser = page.user;
 
         // This page's output, sealed into one Blob segment below so the raw
@@ -466,7 +521,7 @@ export default function MailboxExport() {
               bytes += entry.length;
               pageExported++;
             } catch {
-              skipped++;
+              leaveOut([{ id: m.id, error: "Its content could not be decoded" }]);
             }
           } else {
             const line = JSON.stringify({
@@ -493,7 +548,7 @@ export default function MailboxExport() {
           }
         }
         exported += pageExported;
-        skipped += page.skipped?.length ?? 0;
+        leaveOut(page.skipped ?? []);
         if (alive.current) {
           setProgress({ exported, bytes, estimate: page.resultSizeEstimate });
         }
@@ -510,7 +565,6 @@ export default function MailboxExport() {
       if (!ac.signal.aborted) failure = "Could not reach the server.";
     }
 
-    runningRef.current = false;
     // If the user navigated away, don't drop a surprise download or push state
     // into an unmounted component — just stop.
     if (!alive.current) {
@@ -537,6 +591,7 @@ export default function MailboxExport() {
     }
 
     setRunning(false);
+    setNote(null);
     setError(failure);
     // Summarise every run, including an empty mailbox or an early cancel —
     // except a hard error before anything was captured, which the error
@@ -548,6 +603,7 @@ export default function MailboxExport() {
         exported,
         bytes,
         skipped,
+        leftOut,
         cancelled,
         failed: failure !== null,
         file,
@@ -558,6 +614,7 @@ export default function MailboxExport() {
   const cancel = () => {
     cancelRef.current = true;
     abortRef.current?.abort();
+    decideRef.current?.(false);
   };
 
   const summaryWarn =
@@ -586,13 +643,15 @@ export default function MailboxExport() {
       if (partial && !summary.file.markedPartial) {
         summaryText += " Rename it so it isn't mistaken for a full backup.";
       }
-    } else if (summary.exported === 0) {
-      summaryText += " No file was saved.";
+    } else {
+      // Nothing to keep, or it could not be kept (the disk is full, say):
+      // what was read is gone either way.
+      summaryText += summary.exported === 0 ? " No file was saved." : " None of it was kept: no file was saved.";
     }
     if (summary.skipped > 0) {
       summaryText += ` ${messages(summary.skipped)} could not be exported and ${
         summary.skipped === 1 ? "was" : "were"
-      } left out: Gmail returned no content, or the message could not be fetched after several tries.`;
+      } left out. ${summary.skipped === 1 ? "It is" : "They are"} listed below.`;
     }
   }
 
@@ -612,6 +671,25 @@ export default function MailboxExport() {
               : null
           }
         />
+        {summary && summary.leftOut.length > 0 && (
+          <Alert variant="warning" data-testid="export-left-out">
+            <AlertTriangle />
+            <AlertDescription>
+              <p>
+                {summary.skipped > summary.leftOut.length
+                  ? `The first ${summary.leftOut.length} of the ${summary.skipped.toLocaleString()} messages that are not in the file, by their Gmail ID:`
+                  : "Not in the file, by Gmail ID:"}
+              </p>
+              <ul className="max-h-40 list-disc space-y-0.5 overflow-y-auto pl-4 text-xs">
+                {summary.leftOut.map((m) => (
+                  <li key={m.id} className="break-words">
+                    <code className="font-mono">{m.id}</code>: {m.error}
+                  </li>
+                ))}
+              </ul>
+            </AlertDescription>
+          </Alert>
+        )}
 
         <Card>
           <CardHeader>
@@ -630,7 +708,7 @@ export default function MailboxExport() {
                 value={user}
                 onChange={(e) => setUser(e.target.value)}
                 onKeyDown={(e) =>
-                  e.key === "Enter" && !running && runExport()
+                  e.key === "Enter" && void start()
                 }
                 disabled={running}
               />
@@ -709,7 +787,7 @@ export default function MailboxExport() {
             <div className="space-y-3">
               <div className="flex flex-wrap items-center gap-3">
                 {!running ? (
-                  <Button onClick={runExport} disabled={!user.trim()}>
+                  <Button onClick={() => void start()} disabled={!user.trim() || starting}>
                     <Download />
                     Start export
                   </Button>
@@ -723,7 +801,7 @@ export default function MailboxExport() {
                 )}
                 {running && progress && (
                   <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                    <Loader2 className="size-3.5 animate-spin" />
+                    {!paused && <Loader2 className="size-3.5 animate-spin" />}
                     Exported {progress.exported.toLocaleString()}
                     {progress.estimate
                       ? ` of ~${progress.estimate.toLocaleString()}`
@@ -733,6 +811,25 @@ export default function MailboxExport() {
                   </p>
                 )}
               </div>
+              {paused && (
+                <Alert variant="warning" data-testid="export-paused">
+                  <AlertTriangle />
+                  <AlertDescription>
+                    <p>
+                      The export is waiting: {sentence(paused)} Nothing is lost so far. Carry on from the same
+                      place, or press Cancel to end it here.
+                    </p>
+                    <Button size="sm" onClick={() => decideRef.current?.(true)}>
+                      Carry on
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              )}
+              {running && note && !paused && (
+                <p className="text-xs text-muted-foreground" role="status">
+                  {note}
+                </p>
+              )}
               {running && runInfo && (
                 <p className="text-xs text-muted-foreground">
                   Exporting {runInfo.user}

@@ -10,7 +10,7 @@ import { requireEmail, ValidationError } from "@/lib/validate";
 import { audit, boundedParams } from "@/lib/audit";
 import { readCappedJson, BODY_TOO_LARGE } from "@/lib/request-body";
 import { actorFromRequest } from "@/lib/session";
-import { errorStatusFor } from "@/lib/api-errors";
+import { errorResponse } from "@/lib/api-errors";
 
 // The largest legitimate body is a continuation cursor: a queue capped at
 // 20,000 ids (~90 chars each) ≈ 2 MB. 4 MB leaves headroom while still
@@ -140,19 +140,33 @@ export async function POST(request: NextRequest) {
         alreadyOwned: progress.alreadyOwned,
         notOwned: progress.notOwned,
         errorCount: progress.errors.length,
+        unopenedCount: progress.unopened.length,
         hasMore: progress.nextCursor !== null,
+        // Google could not be used for the rest of the chunk, which is to be
+        // taken up again from the same place.
+        ...(progress.stalled ? { stalled: progress.stalled.reason } : {}),
         // Distinguishes "stopped early because the caller went away" from a
         // completed chunk — the counters and cursor above are still accurate.
         ...(progress.aborted ? { aborted: true } : {}),
         ...(progress.errors.length > 0
           ? { errors: progress.errors.slice(0, FAILURE_DETAIL_CAP) }
           : {}),
+        ...(progress.unopened.length > 0
+          ? { unopened: progress.unopened.slice(0, FAILURE_DETAIL_CAP) }
+          : {}),
       },
-      outcome: progress.errors.length > 0 ? "error" : "success",
+      outcome:
+        progress.errors.length > 0 || progress.unopened.length > 0 || progress.stalled
+          ? "error"
+          : "success",
       error:
-        progress.errors.length > 0
-          ? `${progress.errors.length} items failed during this chunk`
-          : undefined,
+        [
+          progress.errors.length > 0 ? `${progress.errors.length} items failed during this chunk` : "",
+          progress.unopened.length > 0 ? `${progress.unopened.length} folders could not be opened` : "",
+          progress.stalled ? `Interrupted: ${progress.stalled.reason}` : "",
+        ]
+          .filter(Boolean)
+          .join("; ") || undefined,
       actor,
     });
 
@@ -171,7 +185,6 @@ export async function POST(request: NextRequest) {
       error: message,
       actor,
     });
-    const status = errorStatusFor(e);
-    return NextResponse.json({ success: false, error: message }, { status });
+    return errorResponse(e, "Transfer failed");
   }
 }

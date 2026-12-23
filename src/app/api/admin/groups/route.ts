@@ -3,7 +3,7 @@ import { sessionRefusal } from "@/lib/route-guard";
 import { tenantFromRequest } from "@/lib/gws";
 import { listGroups } from "@/lib/admin-sdk";
 import { requireEmail, ValidationError } from "@/lib/validate";
-import { errorStatusFor } from "@/lib/api-errors";
+import { errorResponse } from "@/lib/api-errors";
 
 /**
  * List groups in the tenant (optionally narrowed by a Directory query), or —
@@ -44,10 +44,4 @@ export async function GET(request: NextRequest) {
   } catch (e) {
     return errorResponse(e);
   }
-}
-
-function errorResponse(e: unknown) {
-  const message = e instanceof Error ? e.message : "Unexpected error";
-  const status = errorStatusFor(e);
-  return NextResponse.json({ success: false, error: message }, { status });
 }

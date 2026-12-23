@@ -3,7 +3,7 @@ import { sessionRefusal } from "@/lib/route-guard";
 import { listDriveFolders } from "@/lib/admin-sdk";
 import { tenantFromRequest } from "@/lib/gws";
 import { requireEmail, ValidationError } from "@/lib/validate";
-import { errorStatusFor } from "@/lib/api-errors";
+import { errorResponse } from "@/lib/api-errors";
 
 const DRIVE_ID_RE = /^[A-Za-z0-9_-]{8,256}$/;
 
@@ -43,8 +43,6 @@ export async function GET(request: NextRequest) {
     const result = await listDriveFolders(tenant, user, parent, pageToken);
     return NextResponse.json({ success: true, data: result });
   } catch (e) {
-    const message = e instanceof Error ? e.message : "Folder listing failed";
-    const status = errorStatusFor(e);
-    return NextResponse.json({ success: false, error: message }, { status });
+    return errorResponse(e, "Folder listing failed");
   }
 }

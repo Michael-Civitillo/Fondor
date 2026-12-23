@@ -43,7 +43,7 @@ import { SharedDrivesAudit } from "./shared-drives";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 
 interface ExternalPermission {
-  type: "anyone" | "domain" | "user" | "group";
+  type: "anyone" | "domain" | "audience" | "user" | "group";
   role: string;
   target: string;
   allowFileDiscovery?: boolean | null;
@@ -186,12 +186,13 @@ interface RevokeTarget {
   categories: PermissionType[];
 }
 
-type CategoryKey = "anyone" | "domain" | "users";
+type CategoryKey = "anyone" | "domain" | "users" | "audience";
 
 const CATEGORY_LABELS: Record<CategoryKey, string> = {
   anyone: "Link and public sharing",
   domain: "External domains",
   users: "External users and groups",
+  audience: "Your own target audiences",
 };
 
 /** Map UI checkbox state to the API category list (users covers user+group). */
@@ -202,6 +203,7 @@ function categoriesFromFilter(
   if (filter.anyone) out.push("anyone");
   if (filter.domain) out.push("domain");
   if (filter.users) out.push("user", "group");
+  if (filter.audience) out.push("audience");
   return out;
 }
 
@@ -221,6 +223,7 @@ function permissionIcon(type: ExternalPermission["type"]) {
     case "anyone":
     case "domain":
       return <Globe2 />;
+    case "audience":
     case "group":
       return <Users />;
     default:
@@ -232,6 +235,7 @@ function permissionIcon(type: ExternalPermission["type"]) {
 const PERMISSION_KIND: Record<ExternalPermission["type"], string> = {
   anyone: "Anyone",
   domain: "A whole domain",
+  audience: "A target audience of your organisation. Who is in it, and whether anybody outside is, shows in the Admin console",
   group: "A group",
   user: "One person",
 };
@@ -244,6 +248,7 @@ function permissionLabel(p: ExternalPermission): string {
       : "Anyone with the link";
   }
   if (p.type === "domain") return `Everyone at ${p.target}`;
+  if (p.type === "audience") return "One of your target audiences";
   return p.target;
 }
 
@@ -368,6 +373,11 @@ function csvCell(c: string): string {
   if (/^[=+\-@\t\r]/.test(v)) v = `'${v}`;
   return v.replace(/"/g, '""');
 }
+
+const isFolder = (f: { mimeType: string }) => f.mimeType === "application/vnd.google-apps.folder";
+
+const LOST_REVOKE =
+  "No answer came back from the server, so some of these files may already have been un-shared. Trying again is safe: files that are done are left as they are.";
 
 /** Server caps resolve-paths at 1,000 ids per request; chunk to match. */
 const PATH_RESOLVE_CHUNK = 1000;
@@ -578,10 +588,11 @@ export default function SharingAudit() {
   }, [tenantId, resetPerUser]);
 
   // Which permission categories to strip on the next revoke. All on by default
-  // because the most common workflow is a full lockdown.
+  // because the most common workflow is a full lockdown; all but the
+  // organisation's own target audiences, which are mostly colleagues.
   const [categoryFilter, setCategoryFilter] = useState<
     Record<CategoryKey, boolean>
-  >({ anyone: true, domain: true, users: true });
+  >({ anyone: true, domain: true, users: true, audience: false });
 
   const activeCategories = useMemo(
     () => new Set(categoriesFromFilter(categoryFilter)),
@@ -1038,13 +1049,17 @@ export default function SharingAudit() {
       // The server enforces a 200-file cap per request to bound Drive API
       // blast radius. Split larger targets into sequential chunks and merge
       // results before driving optimistic UI updates.
+      // Folders first: what is inside one loses the sharing it got from it.
+      const ordered = [...revokeTarget.files].sort(
+        (a, b) => Number(isFolder(b)) - Number(isFolder(a))
+      );
       const fileChunks: ExternalFile[][] = [];
-      for (let i = 0; i < revokeTarget.files.length; i += REVOKE_BATCH_SIZE) {
-        fileChunks.push(revokeTarget.files.slice(i, i + REVOKE_BATCH_SIZE));
+      for (let i = 0; i < ordered.length; i += REVOKE_BATCH_SIZE) {
+        fileChunks.push(ordered.slice(i, i + REVOKE_BATCH_SIZE));
       }
 
       const mergedResults: RevokeFileOutcome[] = [];
-      let abortedAt: { index: number; reason: string } | null = null;
+      let abortedAt: { index: number; reason: string; lost?: true } | null = null;
 
       for (let i = 0; i < fileChunks.length; i++) {
         try {
@@ -1075,15 +1090,19 @@ export default function SharingAudit() {
           const batch: RevokeBatchResult = data.data;
           mergedResults.push(...batch.results);
         } catch {
-          abortedAt = { index: i, reason: "Could not reach the server." };
+          // Sent, and no answer: a dropped connection, or something on the
+          // way that gave up waiting. The server may have done all of it.
+          abortedAt = { index: i, reason: LOST_REVOKE, lost: true };
           break;
         }
       }
 
-      // Stopped before anything was changed: the dialog stays open and says
-      // why, and its button tries the same thing again.
+      // Nothing was done, or nobody knows: the dialog stays open and says
+      // why, and its button tries the same thing again. What is not known is
+      // also said on the page, where it still stands after Cancel.
       if (abortedAt && mergedResults.length === 0) {
         setDialogError(abortedAt.reason);
+        if (abortedAt.lost) setRevokeNotice({ tone: "error", message: `${LOST_REVOKE} Scan again to see what is still shared.` });
         return;
       }
 
@@ -1175,6 +1194,8 @@ export default function SharingAudit() {
         });
       }
 
+      const folderIds = new Set(revokeTarget.files.filter(isFolder).map((f) => f.id));
+      const folderCleaned = mergedResults.some((r) => r.removed > 0 && folderIds.has(r.fileId));
       const totalRemovedAsAdmin = mergedResults.reduce(
         (sum, r) => sum + (r.removedAsAdmin ?? 0),
         0
@@ -1191,7 +1212,11 @@ export default function SharingAudit() {
           : "";
       const alreadyCleanSummary =
         filesAlreadyClean.length > 0
-          ? ` ${plural(filesAlreadyClean.length, "file")} had nothing to remove: the sharing was probably removed since the scan, or is of a kind you did not tick. Files with no external sharing left were taken off the list.`
+          ? ` ${plural(filesAlreadyClean.length, "file")} had nothing ${
+              folderCleaned
+                ? "left to remove: what is inside a folder loses the sharing it got from it"
+                : "to remove: the sharing was probably removed since the scan, or is of a kind you did not tick"
+            }. Files with no external sharing left were taken off the list.`
           : "";
 
       // If we removed nothing and only had no-ops (no errors), the operator
@@ -1323,6 +1348,7 @@ export default function SharingAudit() {
     if (targetCategories.has("user") || targetCategories.has("group")) {
       categoryLabels.push(CATEGORY_LABELS.users);
     }
+    if (targetCategories.has("audience")) categoryLabels.push(CATEGORY_LABELS.audience);
 
     return [
       {
@@ -2235,7 +2261,7 @@ function CategoryFilterRow({
   onChange: (next: Record<CategoryKey, boolean>) => void;
   disabled: boolean;
 }) {
-  const noneSelected = !value.anyone && !value.domain && !value.users;
+  const noneSelected = !Object.values(value).some(Boolean);
   return (
     <div className="rounded-md border bg-muted/30 p-3">
       <p className="mb-2 text-xs font-medium text-muted-foreground">
@@ -2255,6 +2281,11 @@ function CategoryFilterRow({
           </label>
         ))}
       </div>
+      {value.audience && (
+        <p className="mt-2 text-xs text-warning-fg">
+          Taking a file from a target audience takes it from the colleagues in it.
+        </p>
+      )}
       {noneSelected && (
         <p className="mt-2 text-xs text-danger-fg">
           Tick at least one: nothing can be revoked until you do.

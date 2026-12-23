@@ -32,6 +32,12 @@ export interface OperationDef {
   /** Returns what is wrong with the row, or null when it can run. */
   validateRow: (cells: string[]) => string | null;
   /**
+   * Why a request that went through did nothing, from the route's answer, or
+   * null when it did what the row asked. A row that changed nothing must not
+   * count as done: the address in it is probably mistyped.
+   */
+  nothingDone?: (data: Record<string, unknown>) => string | null;
+  /**
    * The word typed, with the row count, to start the run. "RUN" unless the
    * operation is one where the operator should have to name what it does.
    */
@@ -112,12 +118,12 @@ export const OPERATIONS: Record<OperationId, OperationDef> = {
     toBody: (c) => ({
       sourceUser: c[0],
       targetUser: c[1],
-      action: c[2] || "keep",
+      action: (c[2] && canonical(c[2], FORWARD_ACTIONS)) || "keep",
     }),
     validateRow: (c) => {
       const base = baselineEmails(c, "sourceUser", "targetUser");
       if (base) return base;
-      if (c[2] && !(FORWARD_ACTIONS as readonly string[]).includes(c[2])) {
+      if (c[2] && !canonical(c[2], FORWARD_ACTIONS)) {
         return `action must be one of: ${FORWARD_ACTIONS.join(", ")}`;
       }
       return null;
@@ -165,6 +171,10 @@ export const OPERATIONS: Record<OperationId, OperationDef> = {
     // the typed phrase for the whole run is that confirmation.
     toBody: (c) => ({ group: c[0], member: c[1], confirm: c[1] }),
     validateRow: (c) => baselineEmails(c, "group", "member"),
+    nothingDone: (data) =>
+      data.removed === false
+        ? String(data.message || "they were not a member of this group, so nobody was removed")
+        : null,
     confirmVerb: "REMOVE",
     warning:
       "Each person loses whatever the group gave them: its mail, and any files, calendars or sites shared with the group.",
@@ -199,7 +209,7 @@ export const OPERATIONS: Record<OperationId, OperationDef> = {
     endpoint: "/api/offboarding/step",
     method: "POST",
     columns: ["user"],
-    hint: "One account per row. Each is locked out until it is re-enabled; mail still arrives and nothing is deleted. For someone leaving for good, use Offboarding.",
+    hint: "One account per row. Each is locked out until it is re-enabled. Nothing is deleted, but Google refuses new mail and invitations while an account is suspended, so forwarding stops too. For someone leaving for good, use Offboarding.",
     example: "alice@yourdomain.com",
     toBody: (c) => ({ step: "suspend", user: c[0], confirm: c[0] }),
     validateRow: (c) => singleEmail(c, "user"),
@@ -212,7 +222,7 @@ export const OPERATIONS: Record<OperationId, OperationDef> = {
     endpoint: "/api/admin/user/unsuspend",
     method: "POST",
     columns: ["user"],
-    hint: "One suspended account per row. Each can sign in again and starts receiving what the suspension held back.",
+    hint: "One suspended account per row. Each can sign in and receive mail again. Mail sent while an account was suspended was refused, and does not arrive later.",
     example: "alice@yourdomain.com",
     toBody: (c) => ({ user: c[0], confirm: c[0] }),
     validateRow: (c) => singleEmail(c, "user"),
@@ -221,6 +231,81 @@ export const OPERATIONS: Record<OperationId, OperationDef> = {
       "Each person gets back in with the password they had. If an account was suspended because it was compromised, reset its password first.",
   },
 };
+
+/** A column's name as people write it, without case, spaces or "(optional)". */
+const plainName = (name: string) =>
+  name.replace(/\(.*?\)/g, "").toLowerCase().replace(/[^a-z0-9]/g, "");
+
+export interface BulkInput {
+  /** The rows, each with its cells in the operation's own column order. */
+  rows: string[][];
+  /** Why the input can't be used as it is. */
+  problem?: string;
+  /** Something about how it was read that the operator should know. */
+  note?: string;
+}
+
+/**
+ * Read pasted or uploaded CSV as rows for `def`.
+ *
+ * A first row that names columns decides which is which. It used only to be
+ * dropped when its first name was the expected one: with `delegate,user` the
+ * rows underneath ran the wrong way round, and every person got the mailbox
+ * they were meant to share. With no such row, the columns are in the order
+ * the page gives, and an extra address on a row is an error, not ignored.
+ */
+export function readBulkInput(text: string, def: OperationDef): BulkInput {
+  const parsed = parseCsv(text);
+  if (parsed.length === 0) return { rows: [] };
+
+  const names = def.columns.map(plainName);
+  const expected = def.columns.map((c) => c.split(" ")[0]).join(", ");
+  const required = def.columns.filter((c) => !/optional/.test(c)).length;
+
+  // Every data row has an address in it, and a header never does.
+  if (parsed[0].some((cell) => cell.includes("@"))) {
+    return { rows: parsed };
+  }
+  const header = parsed[0].map(plainName);
+  const body = parsed.slice(1);
+  // One column needs no name to be told from the others.
+  if (names.length === 1 && header.filter(Boolean).length === 1 && header[0]) return { rows: body };
+
+  const at = names.map((name) => header.indexOf(name));
+  const missing = def.columns.slice(0, required).filter((_, i) => at[i] === -1);
+  if (missing.length > 0) {
+    return {
+      rows: [],
+      problem:
+        `The first row has no address in it, so it is read as column names, but it does not name ` +
+        `${missing.map((c) => `"${c.split(" ")[0]}"`).join(" or ")}. Name the columns ${expected}, ` +
+        `in any order, or leave that row out.`,
+    };
+  }
+  const twice = names.find((name) => header.filter((h) => h === name).length > 1);
+  if (twice) {
+    return { rows: [], problem: `The first row names the column "${twice}" more than once.` };
+  }
+  const ignored = parsed[0].filter((cell, i) => cell && !at.includes(i));
+  return {
+    rows: body.map((cells) => at.map((i) => (i === -1 ? "" : cells[i] ?? ""))),
+    ...(ignored.length > 0
+      ? { note: `Columns not used by this operation: ${ignored.join(", ")}.` }
+      : {}),
+  };
+}
+
+/** What is wrong with a row, or null when it can run. */
+export function rowProblem(cells: string[], def: OperationDef): string | null {
+  const wrong = def.validateRow(cells);
+  if (wrong) return wrong;
+  if (cells.slice(def.columns.length).some((c) => c !== "")) {
+    return `has more than the ${def.columns.length} columns expected: ${def.columns
+      .map((c) => c.split(" ")[0])
+      .join(", ")}`;
+  }
+  return null;
+}
 
 /** The phrase typed to start a run of `count` rows. */
 export function confirmPhraseFor(def: OperationDef, count: number): string {
@@ -305,7 +390,7 @@ export function duplicateRows(rows: string[][], def: OperationDef): Set<number> 
   const seen = new Set<string>();
   const repeats = new Set<number>();
   rows.forEach((cells, index) => {
-    if (def.validateRow(cells)) return;
+    if (rowProblem(cells, def)) return;
     const key = JSON.stringify(def.toBody(cells)).toLowerCase();
     if (seen.has(key)) repeats.add(index);
     else seen.add(key);

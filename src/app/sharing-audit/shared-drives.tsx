@@ -37,7 +37,7 @@ import { googleLink } from "@/lib/google-links";
  */
 
 interface ExternalPermission {
-  type: "anyone" | "domain" | "user" | "group";
+  type: "anyone" | "domain" | "audience" | "user" | "group";
   role: string;
   target: string;
   allowFileDiscovery?: boolean | null;
@@ -106,6 +106,7 @@ function permissionLabel(p: ExternalPermission): string {
     return p.allowFileDiscovery ? "Anyone (public, indexable)" : "Anyone with the link";
   }
   if (p.type === "domain") return `Everyone at ${p.target}`;
+  if (p.type === "audience") return "One of your target audiences (check its members in the Admin console)";
   return p.target;
 }
 

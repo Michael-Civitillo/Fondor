@@ -25,7 +25,7 @@ const MAX_BODY_BYTES = 80 * 1024 * 1024;
  * Insert a batch of raw messages from an export into the target mailbox.
  *
  * POST /api/admin/mailbox-import
- * Body: { user, confirm, messages: [{ raw, labelIds }] }
+ * Body: { user, confirm, messages: [{ raw, labelIds }], probe? }
  *
  * Mutating. messages.insert adds each message directly (no re-delivery, no
  * spam reclassification). Per-message outcomes are returned so the client can
@@ -106,6 +106,7 @@ export const POST = ownGate(async (request: NextRequest) => {
     // landed after the cancel — insert has no dedup key.
     const result = await importMessageBatch(tenant, user, messages, {
       signal: request.signal,
+      probe: body.probe === true,
     });
 
     audit({
@@ -126,12 +127,22 @@ export const POST = ownGate(async (request: NextRequest) => {
               insertedIndexes: result.insertedIndexes ?? [],
             }
           : {}),
+        // Google could not be used for the rest: which messages were settled,
+        // for a page that never received this answer. The others go again.
+        ...(result.interrupted
+          ? {
+              interrupted: true,
+              insertedIndexes: result.insertedIndexes ?? [],
+              failedIndexes: result.errors.map((e) => e.index).sort((a, b) => a - b),
+            }
+          : {}),
         // In the mailbox, but stored without any of their labels.
         ...(result.insertedWithoutLabels
           ? { insertedWithoutLabels: result.insertedWithoutLabels.length }
           : {}),
       },
-      outcome: result.failed === 0 && !result.aborted ? "success" : "error",
+      outcome:
+        result.failed === 0 && !result.aborted && !result.interrupted ? "success" : "error",
       error:
         [
           result.failed > 0
@@ -139,6 +150,9 @@ export const POST = ownGate(async (request: NextRequest) => {
             : "",
           result.aborted
             ? "Stopped before finishing: the messages after the cancel were not imported"
+            : "",
+          result.interrupted
+            ? `Interrupted, the rest to be sent again: ${result.interrupted.reason}`
             : "",
         ]
           .filter(Boolean)

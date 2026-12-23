@@ -14,7 +14,7 @@ import { requireEmail, ValidationError } from "@/lib/validate";
 import { audit, boundedParams } from "@/lib/audit";
 import { readCappedJson, BODY_TOO_LARGE } from "@/lib/request-body";
 import { actorFromRequest } from "@/lib/session";
-import { errorStatusFor } from "@/lib/api-errors";
+import { errorResponse } from "@/lib/api-errors";
 
 const MAX_BODY_BYTES = 16 * 1024;
 
@@ -120,13 +120,7 @@ export async function POST(request: NextRequest) {
         error: e instanceof Error ? e.message : String(e),
         actor,
       });
-      return NextResponse.json(
-        {
-          success: false,
-          error: e instanceof Error ? e.message : "Failed to add group member",
-        },
-        { status: errorStatusFor(e) }
-      );
+      return errorResponse(e, "Failed to add group member");
     }
 
     audit({
@@ -208,14 +202,7 @@ export async function DELETE(request: NextRequest) {
         error: e instanceof Error ? e.message : String(e),
         actor,
       });
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            e instanceof Error ? e.message : "Failed to remove group member",
-        },
-        { status: errorStatusFor(e) }
-      );
+      return errorResponse(e, "Failed to remove group member");
     }
 
     audit({
@@ -249,10 +236,4 @@ export async function DELETE(request: NextRequest) {
     });
     return errorResponse(e);
   }
-}
-
-function errorResponse(e: unknown) {
-  const message = e instanceof Error ? e.message : "Unexpected error";
-  const status = errorStatusFor(e);
-  return NextResponse.json({ success: false, error: message }, { status });
 }

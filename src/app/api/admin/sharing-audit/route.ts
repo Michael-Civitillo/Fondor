@@ -3,7 +3,7 @@ import { sessionRefusal } from "@/lib/route-guard";
 import { listExternallySharedFiles } from "@/lib/admin-sdk";
 import { tenantFromRequest } from "@/lib/gws";
 import { requireEmail, ValidationError } from "@/lib/validate";
-import { errorStatusFor } from "@/lib/api-errors";
+import { errorResponse } from "@/lib/api-errors";
 
 /**
  * Per-user external-sharing audit.
@@ -44,8 +44,6 @@ export async function GET(request: NextRequest) {
     });
     return NextResponse.json({ success: true, data: result });
   } catch (e) {
-    const message = e instanceof Error ? e.message : "Sharing audit failed";
-    const status = errorStatusFor(e);
-    return NextResponse.json({ success: false, error: message }, { status });
+    return errorResponse(e, "Sharing audit failed");
   }
 }
