@@ -1,11 +1,21 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { PageHeader } from "@/components/page-header";
 import { AICommandPanel } from "@/components/ai-command-panel";
 import { cn } from "@/lib/utils";
-import { useTenantList } from "@/lib/tenant-client";
+import { useCurrentTenant, useTenantList } from "@/lib/tenant-client";
+import {
+  checkedAgo,
+  HEALTH_STALE_MS,
+  loadConnection,
+  runConnectionCheck,
+  useConnection,
+  type ConnectionSnapshot,
+} from "@/lib/connection-client";
+import { describeDiagnosis } from "@/lib/connection-diagnosis";
+import { pageVerdict, unmetLabels } from "@/lib/page-permissions";
 import {
   Mail,
   CalendarDays,
@@ -29,15 +39,10 @@ import {
   UserPlus,
   Ticket,
   Signature,
+  Loader2,
+  Lock,
+  X,
 } from "lucide-react";
-
-interface GwsStatus {
-  installed: boolean;
-  version?: string;
-  authenticated: boolean;
-  /** True in the packaged desktop build, where the gws CLI is optional. */
-  packaged?: boolean;
-}
 
 interface Task {
   title: string;
@@ -194,61 +199,196 @@ const taskGroups: TaskGroup[] = [
   },
 ];
 
-/** Where the gws CLI stands, in a build that uses it. Links to Setup. */
-function CliStatusPill({ status }: { status: GwsStatus }) {
-  const ok = status.installed && status.authenticated;
-  const label = status.installed
-    ? `gws ${status.version ?? ""}`.trim() +
-      (status.authenticated ? " · signed in" : " · not signed in")
-    : "gws not installed";
+/**
+ * Where the connection to Google stands for the tenant the page is on, from
+ * the last check that ran. Links to the Tenants page, where it can be fixed
+ * or checked again.
+ */
+function ConnectionPill({ connection }: { connection: ConnectionSnapshot }) {
+  if (connection.status !== "loaded") return null;
+  if (connection.source === "none") return null;
+
+  let tone: "ok" | "warn" | "bad" | "idle" = "idle";
+  let label: string;
+  let title: string | undefined;
+  const health = connection.health;
+  if (connection.source === "environment") {
+    label = "Using the server's own credentials";
+    title = "No tenant is configured: Open Admin runs on the key and admin address in the server's environment.";
+  } else if (connection.checking && !health) {
+    label = "Checking the connection…";
+  } else if (!health) {
+    label = "Connection not checked yet";
+  } else {
+    const total = health.granted.length + health.missing.length;
+    const blocked =
+      !!health.error ||
+      health.adminRole === "none" ||
+      !["ok", "missing"].includes(health.diagnosis);
+    const apiOff = health.apis.some((a) => a.state === "disabled");
+    title = `Checked ${checkedAgo(health.checkedAt)}`;
+    if (blocked) {
+      tone = "bad";
+      label =
+        health.adminRole === "none" && health.diagnosis === "ok"
+          ? `${health.adminEmail} is not an administrator`
+          : describeDiagnosis(health.diagnosis, {
+              total,
+              missing: health.missing.length,
+              adminEmail: health.adminEmail,
+            }).title;
+    } else {
+      tone = health.diagnosis === "ok" && !apiOff ? "ok" : "warn";
+      label =
+        `Connected as ${health.adminEmail} · ${health.granted.length} of ${total} permissions` +
+        (health.permissionSet === "audit" ? " (audits only)" : "") +
+        (apiOff ? " · an API is switched off" : "");
+    }
+  }
 
   return (
     <Link
-      href="/setup"
-      className="group inline-flex h-8 items-center gap-2 rounded-full border border-border bg-card pr-2.5 pl-3 text-xs font-medium text-foreground/80 shadow-xs outline-none transition-colors hover:border-foreground/20 hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/40"
+      href="/tenants"
+      title={title}
+      data-testid="connection-pill"
+      data-tone={tone}
+      className="group inline-flex min-h-8 max-w-full items-center gap-2 rounded-full border border-border bg-card py-1 pr-2.5 pl-3 text-xs font-medium text-foreground/80 shadow-xs outline-none transition-colors hover:border-foreground/20 hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/40"
     >
-      <span
-        aria-hidden
-        className={cn("size-2 rounded-full", ok ? "bg-success" : "bg-danger")}
-      />
-      <span className="font-mono text-[11px]">{label}</span>
-      <ChevronRight className="size-3.5 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
+      {connection.checking ? (
+        <Loader2 aria-hidden className="size-3 shrink-0 animate-spin text-muted-foreground" />
+      ) : (
+        <span
+          aria-hidden
+          className={cn(
+            "size-2 shrink-0 rounded-full",
+            tone === "ok"
+              ? "bg-success"
+              : tone === "warn"
+                ? "bg-warning"
+                : tone === "bad"
+                  ? "bg-danger"
+                  : "bg-muted-foreground/50"
+          )}
+        />
+      )}
+      <span className="min-w-0 truncate">{label}</span>
+      <ChevronRight className="size-3.5 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
     </Link>
   );
 }
 
+const FIRST_ACTION_DISMISSED = "open-admin.first-action-dismissed";
+const dismissalListeners = new Set<() => void>();
+
+function readDismissed(): boolean {
+  try {
+    return localStorage.getItem(FIRST_ACTION_DISMISSED) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether this browser has dismissed the "start here" suggestion. Read from
+ * storage as an external store, so the server render and the first paint
+ * agree (dismissed) and it never flashes for someone who has closed it.
+ */
+function useFirstActionDismissed(): [boolean, () => void] {
+  const dismissed = useSyncExternalStore(
+    (fn) => {
+      dismissalListeners.add(fn);
+      return () => {
+        dismissalListeners.delete(fn);
+      };
+    },
+    readDismissed,
+    () => true
+  );
+  const dismiss = () => {
+    try {
+      localStorage.setItem(FIRST_ACTION_DISMISSED, "1");
+    } catch {
+      // Private mode: nothing to remember it in.
+    }
+    for (const fn of dismissalListeners) fn();
+  };
+  return [dismissed, dismiss];
+}
+
 export default function Dashboard() {
-  const [status, setStatus] = useState<GwsStatus | null>(null);
-  const [loading, setLoading] = useState(true);
   // The page-wide tenant list (the sidebar's), not a request of our own.
   // Until it has loaded the count is unknown, which must NOT trigger the
   // first-run banner — telling an established operator to start onboarding
   // because one fetch failed is worse than showing no banner.
   const tenantList = useTenantList();
   const tenantCount = tenantList.status === "loaded" ? tenantList.tenants.length : null;
+  const { id: tenantId } = useCurrentTenant();
+  const connection = useConnection();
+  const [firstActionDismissed, dismissFirstAction] = useFirstActionDismissed();
 
+  // The stored status is shared by every page and kept while the app is
+  // open. Coming back to the dashboard is when it is read again: a Security
+  // Check may have finished since, which retires the suggestion below.
+  const knownOnArrival = useRef(connection.status === "loaded");
   useEffect(() => {
-    fetch("/api/gws/status")
-      .then((res) => res.json())
-      .catch(() => ({ installed: false, authenticated: false } as GwsStatus))
-      .then((s) => setStatus(s))
-      .finally(() => setLoading(false));
-  }, []);
+    if (!knownOnArrival.current) return;
+    knownOnArrival.current = false;
+    void loadConnection(tenantId, { force: true });
+  }, [tenantId]);
 
-  const showFirstRunBanner = !loading && tenantCount === 0;
-  // The packaged desktop build talks to Google through the googleapis SDK and
-  // never needs the gws CLI, so report its absence as a neutral fact.
-  const cliOptional = !!status?.packaged;
+  // Opening the dashboard is when a tenant's status is refreshed: a check
+  // runs if none ever has, or the last one is a day old. Once per tenant per
+  // visit, and never while another is running.
+  const checkedFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (connection.status !== "loaded" || connection.source !== "tenant") return;
+    const id = connection.tenantId;
+    if (!id || id !== tenantId || connection.checking || checkedFor.current === id) return;
+    const health = connection.health;
+    const stale =
+      !health || Date.now() - Date.parse(health.checkedAt) > HEALTH_STALE_MS;
+    if (!stale) return;
+    checkedFor.current = id;
+    void runConnectionCheck(id);
+  }, [connection, tenantId]);
+
+  const known = connection.status === "loaded";
+  // Environment credentials are a complete setup with no tenants at all.
+  const showFirstRunBanner =
+    tenantCount === 0 && !(known && connection.source === "environment");
+  const showFirstAction =
+    known &&
+    connection.source === "tenant" &&
+    !connection.firstScanDone &&
+    !firstActionDismissed;
+  // The AI box needs a Gemini key. Without one it can only answer with an
+  // error, so it gives way to one line saying how to turn it on. If the
+  // status could not be read, show the box as before.
+  const aiOff = known && !connection.ai;
+
+  /**
+   * Why a page is out of reach for this tenant, or null. Only what is known:
+   * the tenant's permission set, and what its last connection check found
+   * refused. A card stays a link either way; the page itself explains.
+   */
+  function outOfReach(href: string): string | null {
+    if (!known || connection.source !== "tenant") return null;
+    const health = connection.health;
+    const verdict = pageVerdict(
+      href,
+      connection.permissionSet,
+      health && !health.error ? { granted: health.granted, missing: health.missing } : null
+    );
+    if (!verdict || verdict.page.length === 0) return null;
+    const names = unmetLabels(verdict.page).join(", ");
+    return verdict.page.some((need) => need.why === "set")
+      ? `Not part of the audits-only permissions (needs ${names})`
+      : `Google has not authorised: ${names}`;
+  }
 
   return (
     <>
-      <PageHeader
-        title="Dashboard"
-        // In the desktop build the CLI is optional, so its state is not news.
-        actions={
-          status && !cliOptional ? <CliStatusPill status={status} /> : undefined
-        }
-      />
+      <PageHeader title="Dashboard" actions={<ConnectionPill connection={connection} />} />
 
       {/* First-run banner */}
       {showFirstRunBanner && (
@@ -261,11 +401,11 @@ export default function Dashboard() {
           </span>
           <span className="min-w-0 flex-1">
             <span className="block text-sm font-semibold tracking-tight">
-              No tenants yet
+              Not connected to Google Workspace yet
             </span>
             <span className="mt-0.5 block text-[13px] leading-relaxed text-muted-foreground">
-              The setup guide takes about ten minutes: a service account, then
-              your first Google Workspace tenant.
+              The setup guide takes about ten minutes: a service account key,
+              two approvals in Google, and your admin address.
             </span>
           </span>
           <span className="inline-flex shrink-0 items-center gap-1 text-sm font-medium text-primary">
@@ -275,10 +415,65 @@ export default function Dashboard() {
         </Link>
       )}
 
-      {/* AI Command */}
-      <section className="mb-8">
-        <AICommandPanel />
-      </section>
+      {/* A first thing to do, until a Security Check has run once. */}
+      {showFirstAction && (
+        <div
+          data-testid="first-action"
+          className="mb-6 flex items-center gap-4 rounded-xl border border-primary/25 bg-primary/5 p-4"
+        >
+          <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+            <ShieldCheck className="size-4" />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-sm font-semibold tracking-tight">
+              A good place to start: run a Security Check
+            </span>
+            <span className="mt-0.5 block text-[13px] leading-relaxed text-muted-foreground">
+              One scan for six common risks, from accounts without 2-Step
+              Verification to mail forwarded outside. It only reads.
+            </span>
+          </span>
+          <Link
+            href="/security-check"
+            className="inline-flex shrink-0 items-center gap-1 rounded-sm text-sm font-medium text-primary outline-none focus-visible:ring-3 focus-visible:ring-ring/40"
+          >
+            Open
+            <ArrowRight className="size-4" />
+          </Link>
+          <button
+            type="button"
+            onClick={dismissFirstAction}
+            aria-label="Dismiss this suggestion"
+            className="shrink-0 rounded-md p-1 text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/40"
+          >
+            <X className="size-4" />
+          </button>
+        </div>
+      )}
+
+      {/* AI Command, when there is a key for it. */}
+      {aiOff ? (
+        <p
+          data-testid="ai-off"
+          className="mb-8 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-dashed px-3.5 py-2.5 text-[13px] text-muted-foreground"
+        >
+          <Sparkles className="size-3.5 shrink-0" aria-hidden />
+          <span>
+            AI Command (type a request in plain English) is off: it needs a
+            Gemini API key.
+          </span>
+          <Link
+            href="/tenants"
+            className="rounded-sm font-medium text-foreground underline underline-offset-2 outline-none focus-visible:ring-3 focus-visible:ring-ring/40"
+          >
+            Add one on the Tenants page
+          </Link>
+        </p>
+      ) : (
+        <section className="mb-8">
+          <AICommandPanel />
+        </section>
+      )}
 
       {/* Every page, as a map: the same groups as the sidebar. */}
       <div className="space-y-6">
@@ -288,28 +483,49 @@ export default function Dashboard() {
               {group.label}
             </h2>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-              {group.tasks.map((task) => (
-                <Link
-                  key={task.href}
-                  href={task.href}
-                  className="group flex items-center gap-3 rounded-lg border border-border bg-card p-2.5 outline-none transition-colors hover:border-foreground/20 hover:bg-muted/40 focus-visible:ring-3 focus-visible:ring-ring/40"
-                >
-                  <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted text-foreground/70 transition-colors group-hover:bg-primary/10 group-hover:text-primary">
-                    <task.icon className="size-4" />
-                  </span>
-                  <span className="min-w-0">
-                    <span className="block truncate text-[13px] font-semibold tracking-tight">
-                      {task.title}
-                    </span>
+              {group.tasks.map((task) => {
+                const blocked = outOfReach(task.href);
+                return (
+                  <Link
+                    key={task.href}
+                    href={task.href}
+                    title={blocked ?? undefined}
+                    data-out-of-reach={blocked ? "true" : undefined}
+                    className={cn(
+                      "group flex items-center gap-3 rounded-lg border border-border bg-card p-2.5 outline-none transition-colors hover:border-foreground/20 hover:bg-muted/40 focus-visible:ring-3 focus-visible:ring-ring/40",
+                      blocked && "border-dashed bg-transparent"
+                    )}
+                  >
                     <span
-                      className="block truncate text-xs text-muted-foreground"
-                      title={task.description}
+                      className={cn(
+                        "flex size-8 shrink-0 items-center justify-center rounded-md bg-muted text-foreground/70 transition-colors group-hover:bg-primary/10 group-hover:text-primary",
+                        blocked && "text-muted-foreground"
+                      )}
                     >
-                      {task.description}
+                      <task.icon className="size-4" />
                     </span>
-                  </span>
-                </Link>
-              ))}
+                    <span className="min-w-0 flex-1">
+                      <span
+                        className={cn(
+                          "block truncate text-[13px] font-semibold tracking-tight",
+                          blocked && "text-muted-foreground"
+                        )}
+                      >
+                        {task.title}
+                      </span>
+                      <span
+                        className="block truncate text-xs text-muted-foreground"
+                        title={blocked ? undefined : task.description}
+                      >
+                        {blocked ? "Needs more permissions" : task.description}
+                      </span>
+                    </span>
+                    {blocked && (
+                      <Lock aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+                    )}
+                  </Link>
+                );
+              })}
             </div>
           </section>
         ))}

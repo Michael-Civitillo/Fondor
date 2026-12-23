@@ -95,6 +95,7 @@ const nextConfig: NextConfig = {
       "app-config.json*",
       "delegation-sightings.json*",
       "security-check-history.json*",
+      "connection-health.json*",
       "session-secret",
       "audit.log",
       "credentials/**",

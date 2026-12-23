@@ -99,7 +99,7 @@ function findServerJs(dir, depth) {
  * a crashed write can leave behind.
  */
 export const LOCAL_STATE_RE =
-  /^(tenants\.json|sso\.json|app-config\.json|delegation-sightings\.json|security-check-history\.json|session-secret|audit\.log)(\..*)?$/;
+  /^(tenants\.json|sso\.json|app-config\.json|delegation-sightings\.json|security-check-history\.json|connection-health\.json|session-secret|audit\.log)(\..*)?$/;
 
 /** Environment files, which carry the password and the session secret. */
 export const ENV_FILE_RE = /^\.env(\..*)?$/;

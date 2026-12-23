@@ -1,0 +1,251 @@
+/**
+ * Saving a tenant, called the way the server calls the routes: a tenant is
+ * only ever stored against a real key, and a mistake is named at the form.
+ */
+import { TEST_DATA_DIR } from "./test-support/isolated-env";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { before, describe, it } from "node:test";
+import { NextRequest } from "next/server";
+import { createSessionToken, SESSION_COOKIE_NAME } from "./auth";
+import { POST as createTenant } from "@/app/api/tenants/route";
+import { PUT as updateTenantRoute } from "@/app/api/tenants/[id]/route";
+import { POST as keyInfo } from "@/app/api/tenants/key-info/route";
+import { GET as connectionHealth } from "@/app/api/admin/connection-health/route";
+import { getTenantById, getTenants } from "./tenants-server";
+
+const BASE = "http://localhost:3000";
+const PEM = "-----BEGIN PRIVATE KEY-----\nMIIEvQ\n-----END PRIVATE KEY-----\n";
+const keyText = (over: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    type: "service_account",
+    project_id: "acme-admin-1234",
+    private_key: PEM,
+    client_email: "open-admin@acme-admin-1234.iam.gserviceaccount.com",
+    client_id: "100200300400500600700",
+    ...over,
+  });
+
+let cookie: string;
+before(async () => {
+  cookie = `${SESSION_COOKIE_NAME}=${await createSessionToken()}`;
+  // A developer's own key must not change what "is AI configured" answers.
+  delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+});
+
+const request = (pathname: string, method: string, body?: unknown, signedIn = true) =>
+  new NextRequest(`${BASE}${pathname}`, {
+    method,
+    headers: {
+      origin: BASE,
+      "content-type": "application/json",
+      ...(signedIn ? { cookie } : {}),
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+
+const post = (body: unknown) => createTenant(request("/api/tenants", "POST", body));
+const put = (id: string, body: unknown) =>
+  updateTenantRoute(request(`/api/tenants/${id}`, "PUT", body), {
+    params: Promise.resolve({ id }),
+  });
+const storedKeys = () => {
+  const dir = path.join(TEST_DATA_DIR, "credentials");
+  return fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [];
+};
+const valid = { name: "Production", color: "blue", adminEmail: "admin@example.com" };
+
+describe("POST /api/tenants", () => {
+  it("needs a session", async () => {
+    const res = await createTenant(request("/api/tenants", "POST", valid, false));
+    assert.equal(res.status, 401);
+  });
+
+  it("refuses a tenant with no key, in words", async () => {
+    const res = await post(valid);
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /key file is required/);
+  });
+
+  it("refuses a path that has no key at it, which it used to save", async () => {
+    const res = await post({ ...valid, credentialsFile: path.join(TEST_DATA_DIR, "nope.json") });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /no file at that path/);
+    assert.equal(getTenants().length, 0);
+  });
+
+  it("refuses a file that is not a service account key, and keeps nothing", async () => {
+    const res = await post({
+      ...valid,
+      keyFile: { name: "client_secret.json", content: JSON.stringify({ web: { client_id: "x" } }) },
+    });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /OAuth client file/);
+    assert.deepEqual(storedKeys(), []);
+    assert.equal(getTenants().length, 0);
+  });
+
+  it("checks the other fields before it writes the key, so a refusal leaves no file", async () => {
+    const res = await post({
+      ...valid,
+      adminEmail: "not-an-address",
+      keyFile: { name: "k.json", content: keyText() },
+    });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /full address/);
+    assert.deepEqual(storedKeys(), []);
+  });
+
+  it("stores an uploaded key and says which service account it is", async () => {
+    const res = await post({ ...valid, keyFile: { name: "k.json", content: keyText() } });
+    assert.equal(res.status, 201);
+    const data = await res.json();
+    assert.deepEqual(data.key, {
+      clientEmail: "open-admin@acme-admin-1234.iam.gserviceaccount.com",
+      clientId: "100200300400500600700",
+      projectId: "acme-admin-1234",
+    });
+    assert.equal(path.dirname(data.tenant.credentialsFile), path.join(TEST_DATA_DIR, "credentials"));
+    assert.equal(fs.readFileSync(data.tenant.credentialsFile, "utf-8"), keyText());
+    assert.equal(data.tenant.permissionSet, undefined, "the full set is the default and is not stored");
+    assert.ok(!JSON.stringify(data).includes("PRIVATE KEY"), "the key is never sent back");
+  });
+
+  it("accepts a key already on the server, and leaves it where it is", async () => {
+    const file = path.join(TEST_DATA_DIR, "on-server.json");
+    fs.writeFileSync(file, keyText({ client_id: "7654321" }));
+    const before = storedKeys();
+    const res = await post({ ...valid, name: "Sandbox", credentialsFile: file, permissionSet: "audit" });
+    assert.equal(res.status, 201);
+    const data = await res.json();
+    assert.equal(data.tenant.credentialsFile, file);
+    assert.equal(data.tenant.permissionSet, "audit");
+    assert.equal(data.key.clientId, "7654321");
+    assert.deepEqual(storedKeys(), before);
+  });
+
+  it("refuses a permission set that isn't one", async () => {
+    const res = await post({ ...valid, permissionSet: "everything", keyFile: { content: keyText() } });
+    assert.equal(res.status, 400);
+  });
+});
+
+describe("PUT /api/tenants/[id]", () => {
+  const sandbox = () => {
+    const tenant = getTenants().find((t) => t.name === "Sandbox");
+    assert.ok(tenant);
+    return tenant;
+  };
+
+  it("changes the permission set alone, leaving the key as it is", async () => {
+    const { id, credentialsFile } = sandbox();
+    const res = await put(id, { permissionSet: "full" });
+    assert.equal(res.status, 200);
+    assert.equal(getTenantById(id)?.permissionSet, undefined);
+    assert.equal(getTenantById(id)?.credentialsFile, credentialsFile);
+    await put(id, { permissionSet: "audit" });
+    assert.equal(getTenantById(id)?.permissionSet, "audit");
+  });
+
+  it("does not re-check a key path that was sent back unchanged", async () => {
+    const { id, credentialsFile } = sandbox();
+    // The file could have been removed since; a rename must still save.
+    fs.renameSync(credentialsFile, `${credentialsFile}.moved`);
+    try {
+      const res = await put(id, { name: "Sandbox", credentialsFile });
+      assert.equal(res.status, 200);
+    } finally {
+      fs.renameSync(`${credentialsFile}.moved`, credentialsFile);
+    }
+  });
+
+  it("refuses to point a tenant at a path with no key at it", async () => {
+    const { id, credentialsFile } = sandbox();
+    const res = await put(id, { credentialsFile: path.join(TEST_DATA_DIR, "typo.json") });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /no file at that path/);
+    assert.equal(getTenantById(id)?.credentialsFile, credentialsFile);
+  });
+
+  it("replaces the key with an uploaded one", async () => {
+    const { id } = sandbox();
+    const res = await put(id, { keyFile: { name: "new.json", content: keyText({ private_key_id: "rotated" }) } });
+    assert.equal(res.status, 200);
+    const stored = getTenantById(id)?.credentialsFile ?? "";
+    assert.equal(path.dirname(stored), path.join(TEST_DATA_DIR, "credentials"));
+    assert.match(fs.readFileSync(stored, "utf-8"), /rotated/);
+  });
+
+  it("writes no key for a tenant that does not exist", async () => {
+    const before = storedKeys();
+    const res = await put("no-such-tenant", { keyFile: { content: keyText({ private_key_id: "orphan" }) } });
+    assert.equal(res.status, 404);
+    assert.deepEqual(storedKeys(), before);
+  });
+});
+
+describe("POST /api/tenants/key-info", () => {
+  const ask = (credentialsFile: unknown, signedIn = true) =>
+    keyInfo(request("/api/tenants/key-info", "POST", { credentialsFile }, signedIn));
+
+  it("needs a session", async () => {
+    assert.equal((await ask(path.join(TEST_DATA_DIR, "on-server.json"), false)).status, 401);
+  });
+
+  it("says which service account a key on the server belongs to", async () => {
+    const res = await ask(path.join(TEST_DATA_DIR, "on-server.json"));
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.key.clientId, "7654321");
+    assert.ok(!JSON.stringify(data).includes("PRIVATE KEY"));
+  });
+
+  it("says nothing about what another file holds", async () => {
+    const secret = path.join(TEST_DATA_DIR, "other.json");
+    fs.writeFileSync(secret, JSON.stringify({ password: "hunter2-do-not-echo" }));
+    const res = await ask(secret);
+    assert.equal(res.status, 400);
+    const text = JSON.stringify(await res.json());
+    assert.ok(!text.includes("hunter2"), text);
+    assert.match(text, /not a service account key/);
+  });
+
+  it("refuses a path that isn't one", async () => {
+    for (const bad of ["", "key.json", "/etc/passwd", "//server/share/key.json", 42, null]) {
+      assert.equal((await ask(bad)).status, 400, String(bad));
+    }
+  });
+});
+
+describe("GET /api/admin/connection-health", () => {
+  const get = (tenantId?: string, signedIn = true) =>
+    connectionHealth(
+      new NextRequest(`${BASE}/api/admin/connection-health`, {
+        headers: {
+          origin: BASE,
+          ...(signedIn ? { cookie } : {}),
+          ...(tenantId ? { "x-tenant-id": tenantId } : {}),
+        },
+      })
+    );
+
+  it("needs a session", async () => {
+    assert.equal((await get(undefined, false)).status, 401);
+  });
+
+  it("describes the tenant without asking Google anything", async () => {
+    const tenant = getTenants().find((t) => t.name === "Sandbox");
+    assert.ok(tenant);
+    const res = await get(tenant.id);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      source: "tenant",
+      tenantId: tenant.id,
+      permissionSet: "audit",
+      health: null,
+      ai: false,
+      firstScanDone: false,
+    });
+  });
+});

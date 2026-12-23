@@ -24,7 +24,7 @@ Everything marked **verified** was executed in a Linux sandbox against this repo
 | Runtime | Node.js 22 LTS, embedded. No Node, npm, or `gws` install required on the target machine |
 | First run | Console window opens, asks the operator to choose the admin password, extracts the app to `%LOCALAPPDATA%\GoogleWorkspaceOpenAdmin\app\<version>-<hash>\` (about 2,300 files), starts the server, opens the default browser at `http://localhost:3000` |
 | Later runs | Skips extraction (marker file), ready in about a second, opens the browser |
-| State | `%LOCALAPPDATA%\GoogleWorkspaceOpenAdmin\data\` holds `tenants.json`, `sso.json`, `app-config.json`, `delegation-sightings.json`, `audit.log`, `credentials\`, `launcher.json`, `logs\` |
+| State | `%LOCALAPPDATA%\GoogleWorkspaceOpenAdmin\data\` holds `tenants.json`, `sso.json`, `app-config.json`, `connection-health.json`, `delegation-sightings.json`, `audit.log`, `credentials\`, `launcher.json`, `logs\` |
 | Upgrade | Download the new exe, run it. New version extracts to its own folder, data folder is untouched, old app folders are pruned |
 | Uninstall | Delete the exe and `%LOCALAPPDATA%\GoogleWorkspaceOpenAdmin` |
 | Stop | Ctrl+C in the console, or close the console window |
@@ -81,6 +81,8 @@ Consequences: the launcher must set `HOSTNAME=127.0.0.1` **and** open the browse
 
 **C3. The `gws` CLI is not needed at runtime.**
 `src/lib/gws.ts` exports `gws()` with zero callers; the only live use is `checkGwsStatus()` behind `GET /api/gws/status`, consumed by the dashboard, Setup and Onboarding pages for a status card. All Workspace operations go through `googleapis` in `src/lib/admin-sdk.ts`. The exe therefore does **not** bundle `gws`. The UI copy that tells users to install it must be softened in packaged mode (section 6.3).
+
+> **Since superseded.** The CLI step, its status card and `GET /api/gws/status` were later removed from every build, not only softened in the packaged one: nothing used the tool, and asking people to install it was the first thing a new install got wrong. Section 6.3's notes on that route describe the code as it was. `src/lib/gws.ts` now holds only `tenantFromRequest`.
 
 **C4. `next/image` is used once (the sidebar logo, an SVG).** Next 16 traces `sharp` into the standalone output for the image optimizer. Setting `images.unoptimized: true` keeps behaviour identical for an SVG and lets the payload drop the 34 MB of platform-specific native libraries (section 6.2). Verified: with `unoptimized: true` the logo served 200 from the prototype.
 

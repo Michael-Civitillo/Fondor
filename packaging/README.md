@@ -1,7 +1,7 @@
 # Packaging: the single-file build
 
 This folder turns Fondor Open Admin into one executable a Workspace admin can
-download and double-click. No Node.js, no `npm install`, no `gws` CLI on the
+download and double-click. No Node.js, no `npm install`, no command-line tools on the
 target machine — the runtime and the whole application are inside the file.
 
 Users don't need anything here. Point them at the release: **[Single file:

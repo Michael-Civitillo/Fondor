@@ -88,6 +88,9 @@ try {
   await page.fill("input[type='password']", PASSWORD);
   await page.click("button[type='submit']");
   await page.waitForURL(`${BASE}/`);
+  // The dashboard checks a tenant's connection the first time it opens. Wait
+  // for that to finish, so its few reads are never counted among a scan's.
+  await page.getByTestId("connection-pill").filter({ hasText: /Connected as/ }).waitFor({ timeout: 30_000 });
 
   const tile = (label) => page.locator("button[aria-pressed]", { hasText: label });
   const tileValue = async (label) => (await tile(label).locator("span.text-3xl").innerText()).trim();
@@ -716,6 +719,8 @@ try {
   };
   const [b1, b2, b3, b4, b5, b6] = activePeople.slice(2);
   await page.getByRole("combobox", { name: "Bulk operation" }).click();
+  // The list opens a moment after the click; reading it at once found it empty now and then.
+  await page.getByRole("option").first().waitFor();
   const operations = (await page.getByRole("option").allInnerTexts()).map((t) => t.trim());
   await page.keyboard.press("Escape");
   eq("offers the eight operations", operations, ["Add email delegate", "Remove email delegate", "Set up email forwarding", "Add group member", "Remove group member", "Share a calendar", "Suspend accounts", "Re-enable accounts"]);
@@ -1084,6 +1089,140 @@ try {
   const ur = await post("/api/config/update", { check: true });
   eq("'check now' can't override the switch being off", [(await ur.json()).data.enabled, (await control("/__releasehits")).length], [false, hitsWhenOff]);
   eq("turning it on and off is in the audit log", readAudit().filter((a) => a.action === "config.update_check").map((a) => a.params.enabled), [true, false]);
+
+  // ------------------------------------------------ Setting up a Workspace
+  console.log("\nSetup: connecting a Workspace from its key");
+  const dataDir = path.join(workDir, "root", "data");
+  const tenantsOnDisk = () => JSON.parse(fs.readFileSync(path.join(dataDir, "tenants.json"), "utf-8")).tenants;
+  const firstTenant = tenantsOnDisk()[0];
+  const USER_RW = "https://www.googleapis.com/auth/admin.directory.user";
+  const USER_RO = "https://www.googleapis.com/auth/admin.directory.user.readonly";
+  const scopesIn = (href) => href.split("clientScopeToAdd=")[1].split("&")[0].split(",");
+  // What a new admin has in their downloads folder: the key, and the file
+  // people pick by mistake.
+  const downloads = path.join(workDir, "downloads");
+  const newKey = path.join(downloads, "second-project-0f3a9c1d2b4e.json");
+  writeServiceAccountKey(newKey, { clientId: "104857600000000000042", clientEmail: "open-admin@second-project.iam.gserviceaccount.com" });
+  const oauthClient = path.join(downloads, "client_secret.json");
+  fs.writeFileSync(oauthClient, JSON.stringify({ web: { client_id: "1.apps.googleusercontent.com", client_secret: "not-a-key" } }));
+
+  const anon = await browser.newContext();
+  const signInPage = await anon.newPage();
+  await signInPage.goto(`${BASE}/login`);
+  await signInPage.waitForLoadState("networkidle");
+  check("the sign-in page doesn't ask for a password to be set when one is", !/APP_PASSWORD/.test(await signInPage.locator("body").innerText()));
+  await anon.close();
+
+  await page.goto(`${BASE}/`);
+  const pill = page.getByTestId("connection-pill");
+  await pill.filter({ hasText: /Connected as/ }).waitFor({ timeout: 30_000 });
+  check("the dashboard says who it is connected as, from a check it ran itself", /Connected as admin@example\.com · 15 of 15 permissions/.test(await pill.innerText()), await pill.innerText());
+  check("the dashboard never mentions a command-line tool", !/\bgws\b|\bCLI\b/.test(await page.locator("main").innerText()));
+
+  await page.goto(`${BASE}/setup`);
+  await page.getByTestId("setup-step-key").click();
+  const keysBefore = fs.existsSync(path.join(dataDir, "credentials")) ? fs.readdirSync(path.join(dataDir, "credentials")) : [];
+  const keyInput = page.getByTestId("key-file-input");
+  await keyInput.setInputFiles(oauthClient);
+  await page.getByTestId("key-problem").waitFor();
+  check("names an OAuth client file for what it is", /OAuth client file, not a service account key/.test(await page.getByTestId("key-problem").innerText()) && (await page.getByTestId("key-summary").count()) === 0, await page.getByTestId("key-problem").innerText());
+  await keyInput.setInputFiles(newKey);
+  await page.getByTestId("key-summary").waitFor();
+  check("reads the service account and its project from the key", /open-admin@second-project\.iam\.gserviceaccount\.com[\s\S]*second-project/.test(await page.getByTestId("key-summary").innerText()), await page.getByTestId("key-summary").innerText());
+  eq("choosing the key sends nothing to the server yet", fs.existsSync(path.join(dataDir, "credentials")) ? fs.readdirSync(path.join(dataDir, "credentials")) : [], keysBefore);
+  check("the key itself is never put on the page", !/PRIVATE KEY/.test(await page.content()));
+
+  await page.getByTestId("setup-continue").click();
+  const fullLink = await page.getByTestId("delegation-link").getAttribute("href");
+  const fullList = scopesIn(fullLink);
+  eq("the Admin console link arrives with the client ID and all 15 scopes", [fullList.length, /&clientIdToAdd=104857600000000000042&overwriteClientId=true$/.test(fullLink)], [15, true]);
+  const enableLink = await page.getByTestId("enable-apis-link").getAttribute("href");
+  check("one link enables the five APIs in the key's own project", /apiid=admin\.googleapis\.com,gmail\.googleapis\.com,drive\.googleapis\.com,calendar-json\.googleapis\.com,licensing\.googleapis\.com&project=second-project$/.test(enableLink), enableLink);
+  await page.getByTestId("permission-set-audit").click();
+  const auditList = scopesIn(await page.getByTestId("delegation-link").getAttribute("href"));
+  check("audits only asks for six scopes, the directory one read-only", auditList.length === 6 && auditList.includes(USER_RO) && !auditList.includes(USER_RW), auditList.join(" "));
+  check("audits only is not described as read-only", /Cannot read mail or file contents/.test(await page.locator("main").innerText()) && !/read-only access/i.test(await page.locator("main").innerText()));
+
+  // The admin's first try: a typo in their own address, nothing authorised yet.
+  await control("/__delegation?strictSubject=true&authorised=none");
+  await page.getByTestId("setup-continue").click();
+  await page.fill("#ob-name", "Second Corp");
+  await page.fill("#ob-admin", "admn@example.com");
+  await page.getByTestId("setup-save-tenant").click();
+  const connection = page.getByTestId("connection-check");
+  const diagnosed = (kind) => page.locator(`[data-testid='connection-check'][data-diagnosis='${kind}']:not([data-state='loading'])`).waitFor({ timeout: 30_000 });
+  await diagnosed("admin-email");
+  check("a mistyped admin address is named as the one thing wrong", /does not recognise admn@example\.com/.test(await connection.innerText()), await connection.innerText());
+  let second = tenantsOnDisk().find((t) => t.name === "Second Corp");
+  check(
+    "the uploaded key is kept in the data folder, private to its owner",
+    path.dirname(second.credentialsFile) === path.join(dataDir, "credentials") &&
+      fs.readFileSync(second.credentialsFile, "utf-8") === fs.readFileSync(newKey, "utf-8") &&
+      (process.platform === "win32" || (fs.statSync(second.credentialsFile).mode & 0o777) === 0o600),
+    second.credentialsFile
+  );
+  await page.fill("#ob-admin", ADMIN);
+  await page.getByTestId("setup-save-tenant").click();
+  await diagnosed("not-delegated");
+  check("with nothing authorised it says so once, with the filled-in link", /has not authorised this service account/.test(await connection.innerText()) && (await connection.getByTestId("delegation-link").getAttribute("href")).includes("clientIdToAdd=104857600000000000042"), await connection.innerText());
+  eq("correcting the address changed that tenant and made no second one", tenantsOnDisk().filter((t) => t.name === "Second Corp").map((t) => t.adminEmail), [ADMIN]);
+
+  // Then the admin authorises a list in Google, but the full one.
+  await control(`/__delegation?authorised=${fullList.join(",")}`);
+  await page.getByTestId("connection-recheck").click();
+  await connection.getByTestId("switch-permission-set").waitFor({ timeout: 30_000 });
+  check("notices that Google was given the other list and offers to switch", /authorised the Everything list/.test(await connection.innerText()), await connection.innerText());
+
+  // And then the list the tenant was set up for.
+  await control(`/__delegation?authorised=${auditList.join(",")}`);
+  await control("/__tokens?clear=true");
+  await control("/__log?clear=true");
+  await page.getByTestId("connection-recheck").click();
+  await page.locator("[data-testid='connection-check'][data-state='ok']").waitFor({ timeout: 30_000 });
+  check("with the six authorised, it is connected", /All 6 permissions are authorised/.test(await connection.innerText()), await connection.innerText());
+  const reads = await control("/__log?clear=true");
+  check("the check read once through each API as the admin, and changed nothing", reads.length >= 3 && reads.every((x) => x.method === "GET" && x.subject === ADMIN), JSON.stringify(reads));
+  const asked = await control("/__tokens?clear=true");
+  check("it asked for the read-only directory permission and never the other", asked.grants.some((g) => g.scopes.includes(USER_RO)) && asked.grants.every((g) => !g.scopes.includes(USER_RW)) && asked.refusals.length === 0, JSON.stringify(asked));
+  second = tenantsOnDisk().find((t) => t.name === "Second Corp");
+  eq("the tenant is stored as audits only", second.permissionSet, "audit");
+
+  await page.getByTestId("setup-continue").click();
+  check("the last step points at a Security Check, and nothing is left to verify", /Start with a Security Check/.test(await page.locator("main").innerText()) && !/Continue to verify/.test(await page.locator("main").innerText()));
+  await page.getByTestId("setup-dashboard").click();
+  await page.waitForURL(`${BASE}/`);
+  await pill.filter({ hasText: /6 of 6 permissions \(audits only\)/ }).waitFor({ timeout: 30_000 });
+  check("the dashboard marks the pages this tenant's permissions don't reach", (await page.locator("a[href='/new-user'][data-out-of-reach]").count()) === 1 && (await page.locator("a[href='/activity-reports'][data-out-of-reach]").count()) === 0);
+
+  const pageNotice = page.getByTestId("connection-notice");
+  await page.goto(`${BASE}/new-user`);
+  await pageNotice.waitFor();
+  check("a page the tenant can't use says so before the form is filled in", /audits-only permissions/.test(await pageNotice.innerText()), await pageNotice.innerText());
+  await page.goto(`${BASE}/security-check`);
+  await pageNotice.waitFor();
+  check("a page that mostly works names the one part that won't", /Turning off forwarding/.test(await pageNotice.innerText()), await pageNotice.innerText());
+  await page.goto(`${BASE}/activity-reports`);
+  await page.waitForLoadState("networkidle");
+  eq("a page that works says nothing", await pageNotice.count(), 0);
+
+  // An API left switched off in the key's project.
+  await control("/__delegation?apiOff=gmail");
+  const offCheck = await api("GET", `/api/admin/preflight-scopes?tenantId=${second.id}&fresh=1`);
+  eq("the check finds the Gmail API switched off, and the others on", (offCheck.body?.data?.apis ?? []).map((a) => `${a.id}:${a.state}`).sort(), ["admin.googleapis.com:ok", "drive.googleapis.com:ok", "gmail.googleapis.com:disabled"]);
+  await page.goto(`${BASE}/signatures`);
+  await pageNotice.waitFor();
+  check("a page that goes through that API says so, with a link to enable it in the project", /Gmail API is switched off/.test(await pageNotice.innerText()) && (await pageNotice.locator("a[href*='apis/library/gmail.googleapis.com?project=second-project']").count()) === 1, await pageNotice.innerText());
+
+  const setupAudit = readAudit();
+  const tenantCreated = setupAudit.filter((a) => a.action === "tenant.create").at(-1);
+  check("the audit log names the service account and holds no key", tenantCreated?.params?.serviceAccount === "open-admin@second-project.iam.gserviceaccount.com" && tenantCreated?.params?.keyUploaded === true && !/PRIVATE KEY/.test(JSON.stringify(setupAudit)), JSON.stringify(tenantCreated));
+
+  // Back to how the run found things.
+  await control("/__delegation?authorised=all&strictSubject=false&apiOff=none");
+  await api("DELETE", `/api/tenants/${second.id}`);
+  await api("POST", `/api/tenants/${firstTenant.id}/activate`);
+  await page.goto(`${BASE}/`);
+  await pill.filter({ hasText: /15 of 15 permissions/ }).waitFor({ timeout: 30_000 });
 
   console.log("\nBrowser console");
   eq("no errors logged by the page", consoleErrors.filter((e) => !/502|499|Failed to load resource/.test(e)), []);

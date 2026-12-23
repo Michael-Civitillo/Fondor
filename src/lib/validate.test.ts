@@ -12,6 +12,51 @@ after(() => {
 });
 
 describe("validateCredentialsFilePath", () => {
+  it("says what is wrong in words, not in field names", () => {
+    const message = (value: unknown) => {
+      try {
+        validateCredentialsFilePath(value);
+        return "";
+      } catch (e) {
+        return e instanceof Error ? e.message : String(e);
+      }
+    };
+    delete process.env.GWS_CREDENTIALS_DIR;
+    assert.match(message(""), /key file is required/);
+    assert.match(message(undefined), /key file is required/);
+    assert.match(message("keys/key.json"), /full path on the server/);
+    assert.match(message("/srv/keys/../key.json"), /must not contain/);
+    assert.match(message("/srv/keys/key.pem"), /\.json/);
+    for (const text of [message(""), message("keys/key.json"), message("/srv/keys/key.pem")]) {
+      assert.doesNotMatch(text, /credentialsFile/);
+    }
+  });
+
+  it("reads a leading ~ as the home folder of the account the server runs as", () => {
+    delete process.env.GWS_CREDENTIALS_DIR;
+    assert.equal(
+      validateCredentialsFilePath("~/keys/open-admin.json"),
+      path.join(os.homedir(), "keys", "open-admin.json")
+    );
+    // Only a leading "~/" means home: "~other" and a tilde elsewhere do not.
+    assert.throws(() => validateCredentialsFilePath("~other/key.json"), ValidationError);
+    assert.equal(validateCredentialsFilePath("/srv/~keys/key.json"), "/srv/~keys/key.json");
+  });
+
+  it("names the allowed folder when a key is outside it", () => {
+    const allowed = path.join(dir, "only-here");
+    fs.mkdirSync(allowed);
+    process.env.GWS_CREDENTIALS_DIR = allowed;
+    try {
+      assert.throws(
+        () => validateCredentialsFilePath(path.join(dir, "outside.json")),
+        (e: unknown) => e instanceof ValidationError && e.message.includes(allowed)
+      );
+    } finally {
+      delete process.env.GWS_CREDENTIALS_DIR;
+    }
+  });
+
   it("refuses a network path", () => {
     for (const p of ["//server/share/key.json", "\\\\server\\share\\key.json", "\\\\?\\C:\\keys\\key.json"]) {
       assert.throws(() => validateCredentialsFilePath(p), ValidationError, p);

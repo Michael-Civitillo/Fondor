@@ -33,6 +33,7 @@ export {
   UserAlreadyExistsError,
 } from "./google-errors";
 import { readFileSync, statSync, type Stats } from "fs";
+import { scopeForSet } from "./required-scopes";
 import { createHash } from "crypto";
 import type { Tenant } from "./tenant-types";
 import {
@@ -302,15 +303,24 @@ function withPromptTimeouts(auth: JWT): JWT {
   return auth;
 }
 
-function buildAuth(tenant: Tenant | null, subject: string, scopes: string[]) {
+function buildAuth(tenant: Tenant | null, subject: string, named: string[]) {
+  // What the code names and what a tenant is asked for differ in one case: a
+  // tenant on the audits-only set has authorised the read-only directory
+  // permission, not the read-and-write one. Everything below (the cache key
+  // included) works with the scopes really requested.
+  const scopes =
+    tenant?.permissionSet === "audit"
+      ? named.map((scope) => scopeForSet(scope, "audit"))
+      : named;
   const credFile =
     tenant?.credentialsFile ||
     process.env.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE;
 
   if (!credFile) {
     throw new Error(
-      "No credentials configured. Add a tenant on the Tenants page or set " +
-        "GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE."
+      "Open Admin is not connected to Google Workspace yet. Open Setup in the " +
+        "sidebar to connect it. (No tenant, and no " +
+        "GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE on the server.)"
     );
   }
 
@@ -352,7 +362,9 @@ function impersonatedAdminFor(tenant: Tenant | null, override?: string): string 
     override || tenant?.adminEmail || process.env.GOOGLE_WORKSPACE_ADMIN_EMAIL;
   if (!subject) {
     throw new Error(
-      "No admin email configured for impersonation. Set one on the tenant or as GOOGLE_WORKSPACE_ADMIN_EMAIL."
+      "Open Admin is not connected to Google Workspace yet. Open Setup in the " +
+        "sidebar to connect it. (No tenant, and no GOOGLE_WORKSPACE_ADMIN_EMAIL " +
+        "on the server.)"
     );
   }
   return subject;
@@ -1753,6 +1765,128 @@ export function serviceAccountClientId(tenant: Tenant | null): string | null {
   } catch {
     return null;
   }
+}
+
+// ------------------------------------------------- Connection check reads
+
+/** One Google API, and whether a read through it worked. */
+export interface ApiProbe {
+  /** The API's service name, as in REQUIRED_APIS. */
+  id: string;
+  /**
+   * "ok": the read worked. "disabled": Google said the API is switched off
+   * in the key's project. "unknown": the read failed some other way, which
+   * says nothing about the API.
+   */
+  state: "ok" | "disabled" | "unknown";
+}
+
+/** What Google says the address Open Admin acts as is. */
+export type AdminRole = "super" | "delegated" | "none";
+
+const PROBE_TIMEOUT_MS = 10_000;
+
+function apiIsDisabled(e: unknown): boolean {
+  const message = e instanceof Error ? e.message : String(e ?? "");
+  const { reasons } = googleErrorInfo(e);
+  return (
+    reasons.includes("accessnotconfigured") ||
+    reasons.includes("service_disabled") ||
+    /has not been used in project|it is disabled/i.test(message)
+  );
+}
+
+/**
+ * One small read through each Google API the granted permissions reach, as
+ * the tenant's admin, to find an API that is switched off in the key's
+ * project and to learn whether the admin address is an administrator.
+ *
+ * `granted` is the set of scopes the token check found authorised, as
+ * requested (so the read-only directory scope for an audits-only tenant). An
+ * API whose scopes were not all granted is not read at all: its token would
+ * be refused, and the token check has already said so.
+ *
+ * Each read uses a scope set a real page already uses, so the tokens are
+ * shared with them and nothing new is asked of Google. Nothing is changed.
+ */
+export async function probeEnabledApis(
+  tenant: Tenant,
+  granted: ReadonlySet<string>
+): Promise<{ apis: ApiProbe[]; adminRole: AdminRole | null }> {
+  const set = tenant.permissionSet;
+  const has = (...scopes: string[]) => scopes.every((s) => granted.has(scopeForSet(s, set)));
+  const call = { timeout: PROBE_TIMEOUT_MS };
+  let adminRole: AdminRole | null = null;
+
+  const probes: Array<{ id: string; run: () => Promise<unknown> }> = [];
+  if (has(SCOPES.USER, SCOPES.USER_SECURITY, SCOPES.DOMAIN_READONLY)) {
+    probes.push({
+      id: "admin.googleapis.com",
+      run: async () => {
+        const { client, impersonatedAdmin } = getAdminClient(tenant);
+        try {
+          const res = await client.users.get(
+            { userKey: impersonatedAdmin, fields: "isAdmin,isDelegatedAdmin" },
+            call
+          );
+          adminRole = res.data.isAdmin
+            ? "super"
+            : res.data.isDelegatedAdmin
+              ? "delegated"
+              : "none";
+        } catch (e) {
+          // Reading your own account through the admin view is refused to
+          // anyone who is not an administrator, and that is the answer.
+          if (!apiIsDisabled(e) && googleHttpStatus(e) === 403) {
+            adminRole = "none";
+            return;
+          }
+          throw e;
+        }
+      },
+    });
+  }
+  if (has("https://www.googleapis.com/auth/gmail.settings.basic")) {
+    probes.push({
+      id: "gmail.googleapis.com",
+      run: () =>
+        buildGmailClient(tenant, tenant.adminEmail, [
+          ...GMAIL_SETTINGS_READ_SCOPES,
+        ]).users.settings.getAutoForwarding({ userId: "me" }, call),
+    });
+  }
+  if (has(SCOPES.DRIVE_METADATA_READONLY)) {
+    probes.push({
+      id: "drive.googleapis.com",
+      run: () =>
+        getDriveClient(tenant, tenant.adminEmail).about.get(
+          { fields: "user(emailAddress)" },
+          call
+        ),
+    });
+  }
+  if (has("https://www.googleapis.com/auth/calendar")) {
+    probes.push({
+      id: "calendar-json.googleapis.com",
+      run: () =>
+        buildCalendarClient(tenant, tenant.adminEmail).calendarList.list(
+          { maxResults: 1, fields: "items(id)" },
+          call
+        ),
+    });
+  }
+
+  const apis = await Promise.all(
+    probes.map(async ({ id, run }): Promise<ApiProbe> => {
+      try {
+        await run();
+        return { id, state: "ok" };
+      } catch (e) {
+        return { id, state: apiIsDisabled(e) ? "disabled" : "unknown" };
+      }
+    })
+  );
+  return { apis, adminRole };
 }
 
 /**

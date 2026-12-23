@@ -6,12 +6,14 @@
 
 <p align="left">
   <strong>If you grew up on <a href="https://github.com/GAM-team/GAM">GAM</a>, this is what comes next.</strong><br/>
-  A modern web UI for Google Workspace admin tasks — powered by Google's official <a href="https://github.com/googleworkspace/cli">Workspace CLI</a> and Gemini AI.
+  A modern web UI for Google Workspace admin tasks — talking straight to Google's own Workspace APIs, with Gemini AI on top.
 </p>
 
-For years, [GAM](https://github.com/GAM-team/GAM) was *the* tool every Workspace admin had in their back pocket. It's a legend. But now Google has released their own [Workspace CLI](https://github.com/googleworkspace/cli) (`gws`) — built in Rust, schema-driven, officially maintained — and suddenly we've got a proper foundation to build on.
+For years, [GAM](https://github.com/GAM-team/GAM) was *the* tool every Workspace admin had in their back pocket. It's a legend. But it lives in a terminal, and a lot of admin work is better with a form, a preview of what will change, and a confirm button.
 
-This project takes `gws` and wraps it in a clean web UI with AI superpowers. Instead of memorizing command flags or digging through the Admin Console, just type what you need in plain English, paste a bulk list, or click through the forms. It's GAM for the AI era.
+This project puts those jobs in a clean web UI with AI superpowers. Instead of memorizing command flags or digging through the Admin Console, just type what you need in plain English, paste a bulk list, or click through the forms. It's GAM for the AI era.
+
+It began as a wrapper around Google's [Workspace CLI](https://github.com/googleworkspace/cli) (`gws`). Today it calls Google's Workspace APIs directly, so there is no command-line tool to install: a service account key is all it needs.
 
 > **Just want to use it on Windows?** [Download `OpenAdmin-win-x64.exe`](https://github.com/Michael-Civitillo/Fondor/releases/latest/download/OpenAdmin-win-x64.exe) and double-click it. Nothing to install, no command line. [Step by step ↓](#single-file-download-and-run)
 
@@ -53,7 +55,9 @@ This project takes `gws` and wraps it in a clean web UI with AI superpowers. Ins
 
 - 🔐 **Password gate + signed sessions** — App refuses to serve any route without `APP_PASSWORD` set. HMAC-signed session cookies, 12h TTL, rate-limited login, and signing out revokes the token server-side rather than only clearing the cookie.
 - 🔑 **Single sign-on (OIDC)** — Sign in with Google, Microsoft Entra ID, Okta, or any OpenID Connect provider instead of (or alongside) the shared password. A pop-up wizard registers the app, checks the issuer, runs a real test sign-in, and only then enables it. Allowlist by domain or email; sessions and audit entries record who signed in.
-- 🧭 **First-launch onboarding** — A fresh install takes you straight to the guided setup on first login: CLI install, service account, first tenant, single sign-on. Skip it or come back to it any time from **Setup** in the sidebar.
+- 🧭 **First-launch onboarding** — A fresh install takes you straight to the guided setup on first login. Hand it your service account key and it fills in the Google side for you: one link switches on the APIs in the right project, another opens the Admin console with the client ID and scopes already entered. Saving the tenant checks the connection with Google there and then, and names the one thing that is wrong (a typo in the admin address, a missing approval, an API that is off) instead of failing later. Skip it or come back to it any time from **Setup** in the sidebar.
+- 🚦 **Connection status, everywhere** — The dashboard shows who Open Admin is connected as and how many permissions Google has authorised. A page that needs a permission the tenant doesn't have says so at the top, before you fill in the form.
+- 🔎 **Audits-only mode** — Not ready to grant everything? Start a tenant on six permissions (four of them read-only by Google's own definition) and run Security Check, Sharing Audit and Activity Reports. Move to the full set when you want the rest.
 - 💼 **Portable configuration** — Export everything — single sign-on settings, tenants, and the service-account key files themselves — to one JSON bundle from **App Settings**, and restore it on another server in one click. Keys are written back to disk automatically (relocated if the original path doesn't exist there), with a preview first and a typed confirmation only when overwriting an already-configured server.
 - 🔔 **Update notice (opt-in)** — Off by default. Tick one box in **App Settings** and Open Admin asks GitHub about twice a day which release is the newest, then shows a one-line note in the menu when yours is older. It downloads and installs nothing, and the request says nothing about your organisation. Until you tick the box it contacts nobody.
 - 🛡️ **CSRF protection** — Same-origin Origin/Referer check on every mutating API route, validated against the canonical request host.
@@ -65,7 +69,7 @@ This project takes `gws` and wraps it in a clean web UI with AI superpowers. Ins
 
 - 🌗 **Dark mode** — Auto-detects your system preference, persists across reloads, one-click toggle in the sidebar.
 - 🌈 **RGB accents** — A hint of spectrum lighting where it earns its place: a soft aura behind the logo, a light bar on the active nav item, a ring around the AI command bar while you type, and a glow on hovered cards. Everything freezes under `prefers-reduced-motion`.
-- 🪟 **Cross-platform** — Tested on macOS, Linux, and Windows 11 (handles `gws.cmd` shim, CRLF line endings, AV-related file lock retries).
+- 🪟 **Cross-platform** — Tested on macOS, Linux, and Windows 11 (handles CRLF line endings and AV-related file lock retries).
 
 <details>
 <summary>🌗 Dashboard in dark mode</summary>
@@ -200,7 +204,7 @@ chmod +x ~/Downloads/open-admin-linux-x64
 
 Then, on every OS: your browser opens at `http://localhost:3000`, already signed in. 🎉
 
-Everything is inside that one file — the runtime, the app, the lot. No Node.js, no `npm install`, no `gws` CLI. It serves **this machine only**: the server listens on loopback, so nothing is exposed to your network and no firewall prompts. You still need a **service account with domain-wide delegation** before you can run operations — the app walks you through it on first launch ([Auth setup](#-auth-setup-the-important-part)).
+Everything is inside that one file — the runtime, the app, the lot. No Node.js, no `npm install`, no command-line tools. It serves **this machine only**: the server listens on loopback, so nothing is exposed to your network and no firewall prompts. You still need a **service account with domain-wide delegation** before you can run operations — the app walks you through it on first launch ([Auth setup](#-auth-setup-the-important-part)).
 
 **Where things live**
 
@@ -269,20 +273,10 @@ For development, or when you'd rather have the code in front of you.
 
 You'll need:
 - Node.js 20+
-- The [gws CLI](https://github.com/googleworkspace/cli)
-- A Google Workspace admin account
+- A Google Workspace super admin account
+- A Google Cloud project you can create a service account in (a new, empty one is fine)
 
 ```bash
-# Grab the gws CLI
-npm install -g @googleworkspace/cli
-
-# Auth up (easiest way, needs gcloud)
-gws auth setup
-
-# Or do it manually
-gws auth login -s gmail,calendar
-
-# Then run this thing
 git clone https://github.com/Michael-Civitillo/Fondor.git
 cd Fondor
 npm install
@@ -293,22 +287,13 @@ export APP_PASSWORD='something-long-and-random'
 npm run dev
 ```
 
-Hit [http://localhost:3000](http://localhost:3000), log in with your `APP_PASSWORD`, and you're in. 🎉
+Hit [http://localhost:3000](http://localhost:3000), log in with your `APP_PASSWORD`, and the setup guide takes it from there. 🎉
 
 ### 🪟 Windows 11 (PowerShell)
 
-Same flow, just different env-var syntax. Open **PowerShell** (or Windows Terminal):
+Same flow, just different env-var syntax. Install Node.js 20+ from https://nodejs.org, then open **PowerShell** (or Windows Terminal):
 
 ```powershell
-# Install Node.js 20+ from https://nodejs.org and the gws CLI:
-npm install -g @googleworkspace/cli
-
-# Auth up
-gws auth setup    # needs gcloud (winget install Google.CloudSDK)
-# or:
-gws auth login -s gmail,calendar
-
-# Clone and install
 git clone https://github.com/Michael-Civitillo/Fondor.git
 cd Fondor
 npm install
@@ -316,9 +301,7 @@ npm install
 # Required: password gate (current PowerShell session only)
 $env:APP_PASSWORD = "something-long-and-random"
 
-# Optional: service-account / Gemini setup
-$env:GOOGLE_WORKSPACE_ADMIN_EMAIL = "admin@yourdomain.com"
-$env:GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE = "C:\path\to\service-account.json"
+# Optional: a Gemini key for the AI features (or add it per tenant in the UI)
 $env:GOOGLE_GENERATIVE_AI_API_KEY = "your-key-here"
 
 # Fire it up
@@ -331,11 +314,14 @@ If you'd rather use **Command Prompt** (`cmd.exe`), swap `$env:NAME = "value"` f
 
 ## 🔐 Auth setup (the important part)
 
-The app runs `gws` commands and `googleapis` SDK calls on the server side. For real admin work, you'll want a **service account with domain-wide delegation** so you can act on behalf of any user in your org:
+Open Admin signs in to Google as a **service account with domain-wide delegation**, which lets it act on behalf of any user in your org. **The Setup guide in the app does all of this with you**, and is the easy way; this section is the same thing written down.
 
-1. Create a service account in your GCP project, and in that project's **APIs & Services → Library** enable: Gmail API, Google Calendar API, Admin SDK API, Admin Data Transfer API, Google Drive API and Enterprise License Manager API (that last one only for the Licences page)
-2. Turn on domain-wide delegation in the Admin Console
-3. Add these OAuth scopes:
+1. **Create a service account and download a JSON key.** In the Google Cloud console: IAM & Admin → Service accounts → Create service account (it needs no roles), then its **Keys** tab → Add key → Create new key → JSON.
+
+   If Google says key creation is disabled, your organisation has the *Disable service account key creation* policy on; someone with the Organisation Policy Administrator role has to turn it off for that project first.
+2. **Give the key to Open Admin.** In **Setup** (or **Tenants → Add tenant**), drop the file onto the page. Open Admin checks it really is a service account key, stores it on the server readable only by the account the server runs as, and reads the client ID and project from it. If the key is already on the server, give its path instead.
+3. **Switch on the APIs** in the key's project. Setup gives you one link that enables them all: Admin SDK API, Gmail API, Google Drive API, Google Calendar API and Enterprise License Manager API (that last one only for the Licences page).
+4. **Authorise the service account for your domain.** In the Admin console: Security → Access and data control → API controls → Manage domain-wide delegation → Add new. Setup's link opens that form with the client ID and scopes already filled in; press **Authorise**. The full list is:
    - `https://www.googleapis.com/auth/gmail.settings.sharing`
    - `https://www.googleapis.com/auth/gmail.settings.basic` (also Security Check — forwarding and filters; Email Signatures)
    - `https://www.googleapis.com/auth/gmail.readonly` (Mailbox Export)
@@ -351,25 +337,49 @@ The app runs `gws` commands and `googleapis` SDK calls on the server side. For r
    - `https://www.googleapis.com/auth/admin.datatransfer` (Offboarding — Drive ownership transfer)
    - `https://www.googleapis.com/auth/drive.metadata.readonly` (Sharing Audit)
    - `https://www.googleapis.com/auth/drive` (Sharing Audit — revoke external sharing)
+5. **Enter a super admin's address and save.** Open Admin acts as that account. Saving runs the connection check: a token for every permission, plus one small read through each API. It tells you if the address has a typo, if the service account isn't authorised yet, which permissions are missing, whether an API is switched off, and whether the address is really an administrator. Run it again any time from **Tenants → Check connection**.
 
-   Not sure you got them all? Once the tenant is added, **Tenants → Test scopes** asks Google about each one and tells you which are missing. The **Setup** page shows this same list, ready to paste.
+**Upgrading from 0.2?** `apps.licensing` is the one new scope, and only the Licences page needs it. Everything else keeps working without it, and the Licences page tells you the exact step if it is missing.
 
-   **Upgrading from 0.2?** `apps.licensing` is the one new scope, and only the Licences page needs it. Everything else keeps working without it, and the Licences page tells you the exact step if it is missing.
-4. Set an admin email for impersonation (Domain Change and Admin SDK calls need this):
-   ```bash
-   export GOOGLE_WORKSPACE_ADMIN_EMAIL=admin@yourdomain.com
-   ```
-5. Tell the CLI where to find your service account JSON:
-   ```bash
-   export GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE=/path/to/service-account.json
-   ```
+### Starting with audits only
 
-For the AI features, you'll also need a [Gemini API key](https://aistudio.google.com/apikey):
+Fifteen permissions, including full Drive and inserting mail, is a lot to grant on day one. A tenant can start on the **Audits only** set instead, which is enough for Security Check, Sharing Audit (My Drive files) and Activity Reports:
+
+- `https://www.googleapis.com/auth/admin.directory.user.readonly` (list accounts)
+- `https://www.googleapis.com/auth/admin.directory.user.security` (Security Check — connected apps)
+- `https://www.googleapis.com/auth/admin.directory.domain.readonly` (which domains are yours)
+- `https://www.googleapis.com/auth/admin.reports.audit.readonly` (Activity Reports; Security Check — domain-wide delegation)
+- `https://www.googleapis.com/auth/drive.metadata.readonly` (Sharing Audit)
+- `https://www.googleapis.com/auth/gmail.settings.basic` (Security Check — forwarding and filters)
+
+With this set Open Admin cannot read mail or the contents of files, and cannot edit users, groups, files or calendars. Every page that needs more says so at the top, before you fill anything in.
+
+It is not strictly read-only, and you should know where the edges are. Four of the six are read-only by Google's own definition. The other two have no read-only form, so each allows a little more than reading:
+
+- `admin.directory.user.security` is the only way to list the apps connected to an account. It also allows revoking an app's access and signing a user out, which the Security Check offers as a fix.
+- `gmail.settings.basic` is the narrowest way to read a mailbox's forwarding settings and filters. It also allows changing mail settings such as filters and signatures (never reading mail), so the Security Check can delete a forwarding filter and the Email Signatures page still works.
+
+Open Admin does those only when you ask, after a confirmation.
+
+Pick the set in Setup or on the Tenants page. It has to match what you authorised in Google; if the two disagree, the connection check notices and offers to switch the tenant. To move up later, change the tenant to **Everything** and authorise the full list.
+
+### Without the UI
+
+For a single Workspace you can skip tenants and give the server its credentials in the environment:
+
+```bash
+export GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE=/path/to/service-account.json
+export GOOGLE_WORKSPACE_ADMIN_EMAIL=admin@yourdomain.com
+```
+
+(The variable names date from when the app wrapped Google's CLI; they are kept so existing installs keep working.)
+
+For the AI features, you'll also need a [Gemini API key](https://aistudio.google.com/apikey), per tenant in the UI or as:
 ```bash
 export GOOGLE_GENERATIVE_AI_API_KEY=your-key-here
 ```
 
-> **Tip:** If you're using multi-tenant support, set credentials per tenant directly in the UI instead of relying on env vars.
+Without one, everything but AI Command and User Audit works, and the dashboard says where to add it.
 
 ## 🔒 Production deployment
 
@@ -384,9 +394,9 @@ Open Admin is designed to be safe to run against a real tenant, but a few env va
 | `GOOGLE_GENERATIVE_AI_API_KEY` | ⚠️ for AI features | Gemini API key. |
 | `APP_ALLOWED_ORIGINS` | ✅ behind a proxy | Comma-separated public origin(s) browsers use, e.g. `https://admin.example.com`. Behind Cloudflare Tunnel, nginx or Docker with a hostname the browser's `Origin` is the public URL while the server only knows the address it bound — without this every mutating request is refused (403). |
 | `TRUSTED_PROXY` | optional | Set to `true` when nothing but a trusted proxy can reach the app; per-address login rate limiting then reads `X-Forwarded-For`. |
-| `OPEN_ADMIN_DATA_DIR` | optional | Where `tenants.json`, `app-config.json`, `sso.json`, `delegation-sightings.json`, `audit.log` and imported keys are kept (defaults to the working directory). The packaged Windows build sets this to your user profile. |
+| `OPEN_ADMIN_DATA_DIR` | optional | Where `tenants.json`, `app-config.json`, `sso.json`, `delegation-sightings.json`, `connection-health.json`, `audit.log` and uploaded or imported keys (`credentials/`) are kept (defaults to the working directory). The packaged Windows build sets this to your user profile. |
 | `AUDIT_LOG_PATH` | optional | Override location of the append-only audit log (defaults to `./audit.log`). At 8 MB it rotates to `audit.log.1`, shifting older files up to `.3` and dropping the rest — about 32 MB of history, all mode 0600. The in-app viewer reads the current file; the rotated ones are there for your own archive or log shipper. |
-| `GWS_CREDENTIALS_DIR` | optional | Allowlist a directory; tenant credential paths must live underneath it. |
+| `GWS_CREDENTIALS_DIR` | optional | Allowlist a directory; tenant credential paths must live underneath it, and uploaded keys are stored there. |
 | `SSO_CONFIG_PATH` | optional | Override location of the single sign-on config (defaults to `./sso.json`). |
 | `APP_SSO_DISABLED` | optional | Set to `true` to switch single sign-on off and restore password login without editing `sso.json`. |
 | `APP_SSO_ALLOW_PRIVATE_ISSUER` | optional | Set to `true` to use an identity provider on your own network: an OIDC issuer at a private, loopback or link-local address, at a name that only exists internally (`keycloak`, `sso.lan`, `idp.corp`), or at a name that resolves to a private address. Refused by default when an issuer is set up or changed: the server performs the discovery fetch, so an unrestricted issuer check would tell any signed-in user which ports answer on the server's own network. An issuer that was already saved keeps working without it, under the rule earlier versions applied (literal private addresses, `localhost`, `.local` and `.internal` names need the setting). |
@@ -468,8 +478,7 @@ Tenant config is saved to `tenants.json` locally (gitignored — your credential
 - [Tailwind CSS](https://tailwindcss.com/) v4
 - [shadcn/ui](https://ui.shadcn.com/) + [@base-ui/react](https://base-ui.com/)
 - [Vercel AI SDK](https://sdk.vercel.ai/) + [Gemini](https://ai.google.dev/)
-- [googleapis](https://www.npmjs.com/package/googleapis) — direct Gmail, Calendar, Admin SDK, Drive, and Data Transfer calls (no CLI hop, fewer args quirks)
-- [gws CLI](https://github.com/googleworkspace/cli) — used for everything outside the Google APIs we wrap directly
+- [googleapis](https://www.npmjs.com/package/googleapis) — every Gmail, Calendar, Admin SDK, Drive, Licensing and Data Transfer call, made directly
 - Web Crypto API (Edge-runtime safe HMAC sessions)
 - [openid-client](https://github.com/panva/openid-client) — OpenID Connect relying party (discovery, PKCE, ID token validation) for single sign-on
 

@@ -6,17 +6,16 @@ import {
   toPublicTenant,
 } from "@/lib/tenants-server";
 import { TENANT_COLORS, type TenantColor } from "@/lib/tenant-types";
-import {
-  isValidEmail,
-  validateCredentialsFilePath,
-} from "@/lib/validate";
+import { isValidEmail } from "@/lib/validate";
 import { readCappedJson, BODY_TOO_LARGE } from "@/lib/request-body";
 import { audit, boundedParams } from "@/lib/audit";
 import { actorFromRequest } from "@/lib/session";
 import { errorStatusFor } from "@/lib/api-errors";
+import { resolveKeyInput, namesAKey, TENANT_BODY_MAX_BYTES } from "@/lib/tenant-key-input";
+import { normalisePermissionSet } from "@/lib/required-scopes";
 
-// Tenant config bodies are tiny — cap aggressively.
-const MAX_BODY_BYTES = 16 * 1024;
+// Small, apart from a key file sent along with the form.
+const MAX_BODY_BYTES = TENANT_BODY_MAX_BYTES;
 
 export async function GET(request: NextRequest) {
   const noSession = await sessionRefusal(request);
@@ -48,28 +47,39 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Body too large" }, { status: 413 });
   }
   try {
-    const { name, color, credentialsFile, adminEmail, geminiApiKey } = body;
+    const { name, color, adminEmail, geminiApiKey, permissionSet } = body;
 
     if (!name || typeof name !== "string" || !name.trim()) {
-      return NextResponse.json({ error: "name is required" }, { status: 400 });
+      return NextResponse.json({ error: "A display name is required" }, { status: 400 });
     }
     // The name is copied into every audit entry made for this tenant, and the
     // config import already caps it at the same length.
     if (name.trim().length > 100) {
       return NextResponse.json(
-        { error: "name must be at most 100 characters" },
+        { error: "The display name must be at most 100 characters" },
         { status: 400 }
       );
     }
-    const credPath = validateCredentialsFilePath(credentialsFile);
+    if (!namesAKey(body)) {
+      return NextResponse.json(
+        { error: "A service account key file is required" },
+        { status: 400 }
+      );
+    }
     if (!isValidEmail(adminEmail)) {
       return NextResponse.json(
-        { error: "adminEmail must be a valid email address" },
+        { error: "The admin email must be a full address, such as admin@yourdomain.com" },
         { status: 400 }
       );
     }
     if (color && !TENANT_COLORS.includes(color as TenantColor)) {
-      return NextResponse.json({ error: "invalid color" }, { status: 400 });
+      return NextResponse.json({ error: "That colour is not one of the choices" }, { status: 400 });
+    }
+    if (permissionSet !== undefined && permissionSet !== "full" && permissionSet !== "audit") {
+      return NextResponse.json(
+        { error: "The permission set must be \"full\" or \"audit\"" },
+        { status: 400 }
+      );
     }
     if (
       geminiApiKey !== undefined &&
@@ -77,17 +87,26 @@ export async function POST(req: NextRequest) {
       (typeof geminiApiKey !== "string" || geminiApiKey.length > 200)
     ) {
       return NextResponse.json(
-        { error: "geminiApiKey must be a string under 200 chars" },
+        { error: "The Gemini API key must be under 200 characters" },
         { status: 400 }
       );
     }
 
+    // Last, once nothing else can refuse the request: an uploaded key is
+    // written to disk here.
+    const key = await resolveKeyInput(body);
+
     const tenant = await addTenant({
       name: name.trim(),
       color: (color as TenantColor) || "blue",
-      credentialsFile: credPath,
+      credentialsFile: key.path,
       adminEmail: (adminEmail as string).toLowerCase(),
       geminiApiKey: geminiApiKey || undefined,
+      // Stored only when it isn't the default, so tenants.json stays as it
+      // was for everyone on the full set.
+      ...(normalisePermissionSet(permissionSet) === "audit"
+        ? { permissionSet: "audit" as const }
+        : {}),
     });
 
     // A new tenant points every later Workspace operation at another domain
@@ -101,12 +120,18 @@ export async function POST(req: NextRequest) {
         name: tenant.name,
         adminEmail: tenant.adminEmail,
         credentialsFile: tenant.credentialsFile,
+        keyUploaded: key.uploaded,
+        serviceAccount: key.facts.clientEmail,
+        permissionSet: tenant.permissionSet ?? "full",
       },
       outcome: "success",
       actor,
     });
 
-    return NextResponse.json({ tenant: toPublicTenant(tenant) }, { status: 201 });
+    return NextResponse.json(
+      { tenant: toPublicTenant(tenant), key: key.facts },
+      { status: 201 }
+    );
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
     audit({

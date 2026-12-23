@@ -22,8 +22,9 @@ export function getModel(tenant: Tenant | null) {
 
   if (!apiKey) {
     throw new Error(
-      "No Gemini API key configured. Set one on the Tenants page or set " +
-        "GOOGLE_GENERATIVE_AI_API_KEY."
+      "The AI features need a Gemini API key, and this tenant has none. Add " +
+        "one on the Tenants page (edit the tenant), or set " +
+        "GOOGLE_GENERATIVE_AI_API_KEY on the server."
     );
   }
 

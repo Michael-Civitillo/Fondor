@@ -84,6 +84,11 @@ Windows.
 - **New User**: creating an account and joining groups; resetting a password.
 - **Bulk Operations**: group members, calendar sharing, suspend and re-enable.
 - **Licences**, **Email Signatures**, and the **update notice**.
+- **Setup**: connecting a Workspace from its key file. A wrong file, the
+  filled-in Google links for both permission lists, a mistyped admin address,
+  nothing authorised yet, the other list authorised, an audits-only tenant and
+  the notices its pages show, an API switched off, and what the dashboard says
+  about the connection.
 - That the browser console stayed free of errors throughout.
 
 Pages older than this harness have no checks here yet: delegation, transfers,
@@ -134,6 +139,7 @@ The control channel is plain HTTP on the stand-in's port:
 | `/__log` | Every request the app has made: method, host, path, who it was made as, with which permissions. `?clear=true` empties it. |
 | `/__changes` | Every write the app has made, plus group memberships and who is suspended. `?clear=true` empties the list of writes. |
 | `/__tokens` | Access tokens asked for, granted and refused. |
+| `/__delegation?authorised=&strictSubject=&apiOff=` | What the Workspace has set up: `authorised` is `all`, `none` or a comma-separated list of the scopes the admin authorised (a token for any other is refused); `strictSubject=true` refuses an admin address that isn't an account; `apiOff` is `gmail`, `drive`, `calendar` or `admin` to answer as if that API were switched off in the key's project, `none` to switch it back on. |
 | `/__dns` | DNS questions asked. |
 | `/__new` | Make a few things change, as if time had passed between two scans. |
 | `/__licenses`, `/__unlicense?user=` | Read the licences held; take one account's away behind the app's back. |

@@ -2,6 +2,7 @@
 
 import { usePathname } from "next/navigation";
 import { ThemeToggle } from "./theme-toggle";
+import { ConnectionNotice } from "./connection-notice";
 
 /**
  * Wraps page content with the sidebar offset and page gutter. The login page
@@ -26,7 +27,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   return (
     <main className="min-h-screen min-w-0 flex-1 bg-background pt-14 lg:ml-64 lg:pt-0">
       <div className="px-4 py-6 sm:px-8 sm:py-8 lg:px-10 lg:py-9">
-        <div className="mx-auto w-full max-w-6xl">{children}</div>
+        <div className="mx-auto w-full max-w-6xl">
+          <ConnectionNotice />
+          {children}
+        </div>
       </div>
     </main>
   );

@@ -49,6 +49,9 @@ delegation-sightings.json*
 # What the last Security Check found, per tenant (for "new since last scan") — local to this install
 security-check-history.json*
 
+# What the last connection check found, per tenant (dashboard status, page notices) — local to this install
+connection-health.json*
+
 # Auto-generated key that signs session cookies when APP_SESSION_SECRET is unset
 session-secret
 

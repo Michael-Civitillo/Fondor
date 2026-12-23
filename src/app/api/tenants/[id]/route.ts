@@ -16,9 +16,11 @@ import {
 import { readCappedJson, BODY_TOO_LARGE } from "@/lib/request-body";
 import { audit, boundedParams } from "@/lib/audit";
 import { actorFromRequest } from "@/lib/session";
+import { resolveKeyInput, TENANT_BODY_MAX_BYTES } from "@/lib/tenant-key-input";
+import { normalisePermissionSet } from "@/lib/required-scopes";
 
-// Tenant config bodies are tiny — cap aggressively.
-const MAX_BODY_BYTES = 16 * 1024;
+// Small, apart from a key file sent along with the form.
+const MAX_BODY_BYTES = TENANT_BODY_MAX_BYTES;
 
 export async function PUT(
   req: NextRequest,
@@ -38,7 +40,7 @@ export async function PUT(
   try {
     const { id } = await params;
     tenantId = id;
-    const { name, color, credentialsFile, adminEmail, geminiApiKey } = body;
+    const { name, color, credentialsFile, adminEmail, geminiApiKey, permissionSet } = body;
 
     // Validate on "present" (!== undefined), not on truthiness — otherwise a
     // null/""/false slips past the check yet is still written below, corrupting
@@ -49,16 +51,22 @@ export async function PUT(
       (typeof name !== "string" || !name.trim() || name.trim().length > 100)
     ) {
       return NextResponse.json(
-        { error: "name must be a non-empty string of at most 100 characters" },
+        { error: "The display name must be 1 to 100 characters" },
         { status: 400 }
       );
     }
     if (color !== undefined && !TENANT_COLORS.includes(color as TenantColor)) {
-      return NextResponse.json({ error: "invalid color" }, { status: 400 });
+      return NextResponse.json({ error: "That colour is not one of the choices" }, { status: 400 });
     }
     if (adminEmail !== undefined && !isValidEmail(adminEmail)) {
       return NextResponse.json(
-        { error: "adminEmail must be a valid email address" },
+        { error: "The admin email must be a full address, such as admin@yourdomain.com" },
+        { status: 400 }
+      );
+    }
+    if (permissionSet !== undefined && permissionSet !== "full" && permissionSet !== "audit") {
+      return NextResponse.json(
+        { error: "The permission set must be \"full\" or \"audit\"" },
         { status: 400 }
       );
     }
@@ -68,26 +76,46 @@ export async function PUT(
       (typeof geminiApiKey !== "string" || geminiApiKey.length > 200)
     ) {
       return NextResponse.json(
-        { error: "geminiApiKey must be a string under 200 chars" },
+        { error: "The Gemini API key must be under 200 characters" },
         { status: 400 }
       );
     }
-
-    const updates: Record<string, unknown> = {};
-    if (name !== undefined) updates.name = String(name).trim();
-    if (color !== undefined) updates.color = color;
-    if (credentialsFile !== undefined) {
-      updates.credentialsFile = validateCredentialsFilePath(credentialsFile);
-    }
-    if (adminEmail !== undefined)
-      updates.adminEmail = (adminEmail as string).toLowerCase();
-    if (geminiApiKey !== undefined)
-      updates.geminiApiKey = geminiApiKey || undefined;
 
     // Read the stored tenant before the write: an edit that repoints adminEmail
     // or the key file is only reconstructable from the log if it also records
     // the values the tenant moved away from.
     previous = getTenantById(id);
+    // Before anything is written: a key uploaded for a tenant that no longer
+    // exists would otherwise be stored and then belong to nothing.
+    if (!previous) throw new TenantNotFoundError(id);
+
+    const updates: Record<string, unknown> = {};
+    if (name !== undefined) updates.name = String(name).trim();
+    if (color !== undefined) updates.color = color;
+    if (adminEmail !== undefined)
+      updates.adminEmail = (adminEmail as string).toLowerCase();
+    if (geminiApiKey !== undefined)
+      updates.geminiApiKey = geminiApiKey || undefined;
+    if (permissionSet !== undefined) {
+      // undefined drops the field when the object is written as JSON, which
+      // is how a tenant goes back to the default.
+      updates.permissionSet =
+        normalisePermissionSet(permissionSet) === "audit" ? "audit" : undefined;
+    }
+    if (body.keyFile !== undefined && body.keyFile !== null) {
+      // A new key chosen in the browser: checked, then written to disk. Last,
+      // once nothing else can refuse the request.
+      updates.credentialsFile = (await resolveKeyInput(body)).path;
+    } else if (credentialsFile !== undefined) {
+      const path = validateCredentialsFilePath(credentialsFile);
+      // The forms send the path back with every edit. Only a path that is
+      // being changed has to hold a key: a rename must not be refused because
+      // the tenant's key file has gone missing since.
+      updates.credentialsFile =
+        previous && previous.credentialsFile === path
+          ? path
+          : (await resolveKeyInput({ credentialsFile: path })).path;
+    }
 
     const tenant = await updateTenant(id, updates as Parameters<typeof updateTenant>[1]);
     audit({
@@ -101,6 +129,7 @@ export async function PUT(
         adminEmail: tenant.adminEmail,
         previousCredentialsFile: previous?.credentialsFile ?? null,
         credentialsFile: tenant.credentialsFile,
+        permissionSet: tenant.permissionSet ?? "full",
       },
       outcome: "success",
       actor,

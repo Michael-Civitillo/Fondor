@@ -37,6 +37,9 @@ function LoginInner() {
   const [error, setError] = useState<string | null>(null);
   // null while the sign-in options are still loading.
   const [sso, setSso] = useState<SsoLoginStatus | null>(null);
+  // False only when the server said APP_PASSWORD is not set: the one case in
+  // which the form below cannot work and the operator has something to do.
+  const [passwordConfigured, setPasswordConfigured] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
@@ -44,6 +47,7 @@ function LoginInner() {
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d) => {
         if (cancelled) return;
+        setPasswordConfigured(d?.passwordConfigured !== false);
         setSso({
           ssoEnabled: d?.ssoEnabled === true,
           ssoDisplayName:
@@ -187,9 +191,14 @@ function LoginInner() {
                       >
                         {submitting ? <Loader2 className="animate-spin" /> : "Sign in"}
                       </Button>
-                      {!showSso && (
-                        <p className="text-xs text-muted-foreground text-center">
-                          Set <code className="rounded bg-muted px-1 font-mono">APP_PASSWORD</code> on the server to enable login.
+                      {!passwordConfigured && (
+                        <p
+                          className="text-xs text-muted-foreground text-center"
+                          data-testid="password-not-set"
+                        >
+                          No password is set yet. Set{" "}
+                          <code className="rounded bg-muted px-1 font-mono">APP_PASSWORD</code>{" "}
+                          on the server and restart it to sign in.
                         </p>
                       )}
                     </form>

@@ -30,6 +30,13 @@ const secureContext = tls.createSecureContext({ key: fs.readFileSync(leaf.key), 
 let tenant = buildTenant();
 let settings = { latencyMs: 0, failAllTokens: false, failDirectoryAfterPages: 0, failReports: false, noDelegation: false, groupDelayMs: 0, failSignOut: false, refuseLicensing: false, licensingApiOff: false, failVoice: false, licensePageSize: 500 };
 const LICENSING_SCOPE = "https://www.googleapis.com/auth/apps.licensing";
+// What a new install gets wrong, for the setup checks:
+//   authorised     the scopes the Admin console lists for the key; null means
+//                  everything but NOT_AUTHORISED, which every other check assumes
+//   strictSubject  refuse a token for an address that is not a user, as Google does
+//   apiOff         one API switched off in the key's project: its path prefix
+let delegation = { authorised: null, strictSubject: false, apiOff: null };
+const API_NAMES = { gmail: "Gmail API", drive: "Google Drive API", calendar: "Google Calendar API", admin: "Admin SDK API" };
 let licenses = buildLicenses(tenant);
 let release = { tag: "v0.0.1", html: "", status: 200 };
 const releaseHits = [];
@@ -68,7 +75,12 @@ async function handle(req, res) {
     const assertion = new URLSearchParams(body).get("assertion") ?? "";
     const claims = JSON.parse(Buffer.from(assertion.split(".")[1], "base64url").toString("utf-8"));
     const requested = claims.scope.split(" ");
-    if (requested.some((scope) => NOT_AUTHORISED.includes(scope) || (settings.refuseLicensing && scope === LICENSING_SCOPE))) {
+    if (delegation.strictSubject && !findUser(claims.sub)) {
+      tokenRefusals.push(requested);
+      return send(res, 400, { error: "invalid_grant", error_description: "Invalid email or User ID" });
+    }
+    const notListed = delegation.authorised && requested.some((scope) => !delegation.authorised.includes(scope));
+    if (notListed || requested.some((scope) => NOT_AUTHORISED.includes(scope) || (settings.refuseLicensing && scope === LICENSING_SCOPE))) {
       tokenRefusals.push(requested);
       return send(res, 401, {
         error: "unauthorized_client",
@@ -87,6 +99,12 @@ async function handle(req, res) {
   if (settings.latencyMs) await new Promise((r) => setTimeout(r, settings.latencyMs));
 
   const p = url.pathname;
+  if (delegation.apiOff && p.startsWith(`/${delegation.apiOff}/`)) {
+    return googleError(res, 403, `${API_NAMES[delegation.apiOff]} has not been used in project 1234567890 before or it is disabled. Enable it by visiting the console then retry.`, "accessNotConfigured");
+  }
+  // --- the two small reads the connection check makes ---
+  if (p === "/drive/v3/about") return send(res, 200, { user: { emailAddress: grant.subject } });
+  if (p === "/calendar/v3/users/me/calendarList") return send(res, 200, { items: [] });
   if (p === "/admin/directory/v1/customer/my_customer/domains") {
     return send(res, 200, { domains: DOMAINS.map((d, i) => ({
       domainName: d, isPrimary: i === 0, verified: true,
@@ -362,6 +380,17 @@ const proxy = http.createServer((req, res) => {
     settings = { ...settings, ...Object.fromEntries([...url.searchParams].map(([k, v]) => [k, v === "true" ? true : v === "false" ? false : Number(v)])) };
     directoryPages = 0;
     return send(res, 200, settings);
+  }
+  if (url.pathname === "/__delegation") {
+    // authorised=all | none | a comma-separated list of scopes
+    const q = url.searchParams;
+    if (q.has("authorised")) {
+      const v = q.get("authorised");
+      delegation.authorised = v === "all" ? null : v === "none" ? [] : v.split(",");
+    }
+    if (q.has("strictSubject")) delegation.strictSubject = q.get("strictSubject") === "true";
+    if (q.has("apiOff")) delegation.apiOff = q.get("apiOff") in API_NAMES ? q.get("apiOff") : null;
+    return send(res, 200, delegation);
   }
   if (url.pathname === "/__changes") {
     const out = { changes, groups: Object.fromEntries([...groups].map(([g, m]) => [g, Object.fromEntries(m)])), suspended: tenant.filter((e) => e.user.suspended).map((e) => e.user.primaryEmail) };

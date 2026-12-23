@@ -1,8 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { notifyTenantsChanged } from "@/lib/tenant-client";
 import Link from "next/link";
 import {
   Card,
@@ -11,12 +10,11 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CopyButton } from "@/components/copy-button";
 import { PageBody, PageHeader } from "@/components/page-header";
 import { MoreInfo } from "@/components/more-info";
@@ -27,17 +25,16 @@ import {
   Building2,
   Check,
   CheckCircle2,
-  Cloud,
   Download,
   ExternalLink,
+  FileKey2,
   KeyRound,
   Loader2,
   PartyPopper,
   Rocket,
-  Terminal,
-  XCircle,
+  ShieldCheck,
+  Waypoints,
 } from "lucide-react";
-import { buttonVariants } from "@/components/ui/button";
 import { SsoSetupWizard } from "@/components/sso-setup-wizard";
 import { loadSsoConfig } from "@/lib/sso-client";
 import { SSO_PROVIDER_PRESETS, type PublicSsoConfig } from "@/lib/sso-types";
@@ -47,56 +44,64 @@ import {
   TENANT_COLOR_CLASSES,
   type TenantColor,
 } from "@/lib/tenants";
+import { notifyTenantsChanged } from "@/lib/tenant-client";
 import {
+  connectionWorks,
   ScopePreflightPanel,
   type PreflightState,
 } from "@/components/scope-preflight-panel";
-import type { PreflightResult } from "@/lib/preflight";
-import { REQUIRED_APIS, REQUIRED_SCOPES } from "@/lib/required-scopes";
+import {
+  KeyFileField,
+  KeySummary,
+  keyFactsOf,
+  keyRequestFields,
+  type KeyChoice,
+} from "@/components/key-file-field";
+import { checkedAgo, runConnectionCheck, useConnection } from "@/lib/connection-client";
+import {
+  apiLibraryLink,
+  delegationLink,
+  enableApisLink,
+  serviceAccountsLink,
+} from "@/lib/google-links";
+import {
+  apisForSet,
+  PERMISSION_SETS,
+  scopesForSet,
+  type PermissionSet,
+} from "@/lib/required-scopes";
+import type { KeyFacts } from "@/lib/service-account-key";
 
-type StepId =
-  | "welcome"
-  | "install"
-  | "service-account"
-  | "tenant"
-  | "sso"
-  | "verify";
+/**
+ * The setup guide: from nothing to a tenant that is known to work.
+ *
+ * The order follows what each step needs from the one before. The key comes
+ * first because it names the service account's client ID and its project, and
+ * with those the two Google steps can be links that arrive filled in, where
+ * they used to be a list of things to copy between tabs. Saving the tenant
+ * runs the connection check straight away, so a mistyped address or a
+ * missing approval is found on the screen where it can be fixed.
+ */
+
+type StepId = "welcome" | "key" | "google" | "tenant" | "finish";
 
 interface StepDef {
   id: StepId;
-  title: string;
   short: string;
   icon: React.ComponentType<{ className?: string }>;
 }
 
 const STEPS: StepDef[] = [
-  { id: "welcome", title: "Welcome", short: "Start", icon: Rocket },
-  { id: "install", title: "Install the CLI", short: "Install", icon: Terminal },
-  {
-    id: "service-account",
-    title: "Set up a service account",
-    short: "Account",
-    icon: Cloud,
-  },
-  { id: "tenant", title: "Add your first tenant", short: "Tenant", icon: Building2 },
-  { id: "sso", title: "Single sign-on", short: "Sign-in", icon: KeyRound },
-  { id: "verify", title: "Verify and finish", short: "Verify", icon: PartyPopper },
+  { id: "welcome", short: "Start", icon: Rocket },
+  { id: "key", short: "Key", icon: FileKey2 },
+  { id: "google", short: "Google", icon: Waypoints },
+  { id: "tenant", short: "Connect", icon: Building2 },
+  { id: "finish", short: "Finish", icon: PartyPopper },
 ];
-
-interface GwsStatus {
-  installed: boolean;
-  version?: string;
-  authenticated: boolean;
-  bin?: string;
-  error?: string;
-  /** True in the packaged desktop build, where the gws CLI is optional. */
-  packaged?: boolean;
-}
 
 interface TenantForm {
   name: string;
   color: TenantColor;
-  credentialsFile: string;
   adminEmail: string;
   geminiApiKey: string;
 }
@@ -104,94 +109,69 @@ interface TenantForm {
 const defaultTenantForm = (): TenantForm => ({
   name: "Production",
   color: "blue",
-  credentialsFile: "",
   adminEmail: "",
   geminiApiKey: "",
 });
 
-const SCOPE_LIST = REQUIRED_SCOPES.map((s) => s.scope);
-
 export default function SetupPage() {
   const router = useRouter();
   const [activeStep, setActiveStep] = useState<StepId>("welcome");
-  // Which step to open on is not known until the first status answer: someone
+  // Which step to open on is not known until the tenant list answers: someone
   // with a tenant already is here to check on things, not to be welcomed.
   const [opened, setOpened] = useState(false);
   const openedRef = useRef(false);
-  const [status, setStatus] = useState<GwsStatus | null>(null);
-  const [statusLoading, setStatusLoading] = useState(true);
+  const [keyChoice, setKeyChoice] = useState<KeyChoice>({ kind: "none" });
+  const [permissionSet, setPermissionSet] = useState<PermissionSet>("full");
   const [tenantForm, setTenantForm] = useState<TenantForm>(defaultTenantForm());
-  const [createdTenantId, setCreatedTenantId] = useState<string | null>(null);
-  const [createdTenantName, setCreatedTenantName] = useState<string | null>(null);
+  // The tenant this visit made, once it has been saved.
+  const [created, setCreated] = useState<{ id: string; name: string } | null>(null);
   // A Gemini key went in with the tenant; the field itself is blanked once
   // saved, so this is what says so.
   const [geminiSaved, setGeminiSaved] = useState(false);
   const [savingTenant, setSavingTenant] = useState(false);
   const [tenantError, setTenantError] = useState<string | null>(null);
-  const [verifying, setVerifying] = useState(false);
   const [tenantCount, setTenantCount] = useState<number>(0);
-  // The server's active tenant, for an operator re-visiting the wizard with
-  // tenants already configured: the Verify step checks that one.
-  const [activeTenant, setActiveTenant] = useState<{
-    id: string;
-    name: string;
-  } | null>(null);
-  const [scopePreflight, setScopePreflight] = useState<PreflightState | null>(
-    null
-  );
-  // Single sign-on state for the optional SSO step: the stored (public)
-  // configuration, and whether its setup wizard is open.
+  // The server's active tenant, for an operator re-visiting the guide with
+  // tenants already configured: the last step checks that one.
+  const [activeTenant, setActiveTenant] = useState<{ id: string; name: string } | null>(null);
+  const [check, setCheck] = useState<PreflightState | null>(null);
   const [ssoConfig, setSsoConfig] = useState<PublicSsoConfig | null>(null);
   const [ssoWizardOpen, setSsoWizardOpen] = useState(false);
   const [finishing, setFinishing] = useState(false);
+  const connection = useConnection();
 
-  const refreshStatus = useCallback(async () => {
-    setStatusLoading(true);
-    try {
-      const [s, t] = await Promise.all([
-        // The operator just installed or signed in and clicked Re-check:
-        // bypass the server's short status cache.
-        fetch("/api/gws/status?fresh=1")
-          .then((r) => r.json())
-          .catch(() => ({ installed: false, authenticated: false } as GwsStatus)),
-        fetch("/api/tenants")
-          .then((r) => r.json())
-          .then((d) => {
-            const tenants: Array<{ id?: unknown; name?: unknown }> = Array.isArray(
-              d?.tenants
-            )
-              ? d.tenants
-              : [];
-            const active = tenants.find((x) => x.id === d?.activeTenantId);
-            return {
-              count: tenants.length,
-              active:
-                active && typeof active.id === "string"
-                  ? {
-                      id: active.id,
-                      name: typeof active.name === "string" ? active.name : active.id,
-                    }
-                  : null,
-            };
-          })
-          .catch(() => ({ count: 0, active: null })),
-      ]);
-      setStatus(s);
-      setTenantCount(t.count);
-      setActiveTenant(t.active);
-      if (!openedRef.current) {
-        openedRef.current = true;
-        if (t.count > 0) setActiveStep("verify");
-        setOpened(true);
-      }
-    } finally {
-      setStatusLoading(false);
+  const refreshTenants = useCallback(async () => {
+    const t = await fetch("/api/tenants")
+      .then((r) => r.json())
+      .then((d) => {
+        const tenants: Array<{ id?: unknown; name?: unknown }> = Array.isArray(d?.tenants)
+          ? d.tenants
+          : [];
+        const active = tenants.find((x) => x.id === d?.activeTenantId);
+        return {
+          count: tenants.length,
+          active:
+            active && typeof active.id === "string"
+              ? {
+                  id: active.id,
+                  name: typeof active.name === "string" ? active.name : active.id,
+                }
+              : null,
+        };
+      })
+      .catch(() => ({ count: 0, active: null }));
+    setTenantCount(t.count);
+    setActiveTenant(t.active);
+    if (!openedRef.current) {
+      openedRef.current = true;
+      if (t.count > 0) setActiveStep("finish");
+      setOpened(true);
     }
   }, []);
 
   useEffect(() => {
-    void refreshStatus();
-    // Seed the SSO step for operators re-visiting the wizard.
+    void refreshTenants();
+    // Seed the single sign-on card for operators re-visiting the guide.
     let cancelled = false;
     loadSsoConfig()
       .then((d) => {
@@ -201,27 +181,30 @@ export default function SetupPage() {
     return () => {
       cancelled = true;
     };
-  }, [refreshStatus]);
+  }, [refreshTenants]);
 
   /**
-   * Leaving the wizard through any "done" affordance records completion, so
+   * Leaving the guide through any "done" affordance records completion, so
    * the first-launch prompt stops offering itself. Best-effort: a failed
-   * write just means the wizard is offered again next launch.
+   * write just means the guide is offered again next launch.
    */
-  const finishOnboarding = useCallback(async () => {
-    setFinishing(true);
-    try {
-      await fetch("/api/config/onboarding", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ completed: true }),
-      });
-    } catch {
-      // Best-effort — see above.
-    } finally {
-      router.push("/");
-    }
-  }, [router]);
+  const finishOnboarding = useCallback(
+    async (to: string = "/") => {
+      setFinishing(true);
+      try {
+        await fetch("/api/config/onboarding", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ completed: true }),
+        });
+      } catch {
+        // Best-effort — see above.
+      } finally {
+        router.push(to);
+      }
+    },
+    [router]
+  );
 
   const stepIndex = STEPS.findIndex((s) => s.id === activeStep);
   const isFirst = stepIndex === 0;
@@ -234,145 +217,123 @@ export default function SetupPage() {
     }
   }
 
-  function next() {
-    if (!isLast) go(STEPS[stepIndex + 1].id);
-  }
-
-  function back() {
-    if (!isFirst) go(STEPS[stepIndex - 1].id);
-  }
-
-  // A tenant exists, made here or before: the steps after "tenant" need one.
-  const hasTenant = !!createdTenantId || tenantCount > 0;
-  // The tenant the Verify step checks: the one just added, else the active one.
-  const verifyTenant = createdTenantId
-    ? { id: createdTenantId, name: createdTenantName ?? tenantForm.name }
-    : activeTenant;
-  const connectionOk =
-    scopePreflight?.kind === "ok" &&
-    scopePreflight.data.results.every((r) => r.authorized);
+  const keyFacts = keyFactsOf(keyChoice);
+  // A tenant exists, made here or before: the last step needs one.
+  const hasTenant = !!created || tenantCount > 0;
+  // Back on this page with a Workspace already connected, and not part-way
+  // through adding another: the earlier steps were done, so they show as done.
+  const settled = !created && !keyFacts && tenantCount > 0;
+  // The tenant the last step is about: the one just added, else the active one.
+  const finishTenant = created ?? activeTenant;
+  const connectionOk = check?.kind === "ok" && connectionWorks(check.data);
 
   // Step-level "can the user move on?" gate.
-  const canContinue = useMemo(() => {
-    // A tenant added in this session OR one that already exists both satisfy
-    // the step — operators re-visiting onboarding with tenants configured
-    // shouldn't be forced to create a duplicate just to proceed.
-    if (activeStep === "tenant") {
-      return !!createdTenantId || (tenantCount ?? 0) > 0;
-    }
-    return true;
-  }, [activeStep, createdTenantId, tenantCount]);
+  const canContinue =
+    activeStep === "key"
+      ? // Someone re-visiting with a tenant may look around without a key.
+        !!keyFacts || hasTenant
+      : activeStep === "tenant"
+        ? hasTenant
+        : true;
 
-  async function handleAddTenant() {
+  async function runCheck(tenantId: string) {
+    setCheck({ kind: "loading" });
+    const outcome = await runConnectionCheck(tenantId);
+    setCheck(
+      outcome.ok
+        ? { kind: "ok", data: outcome.result }
+        : { kind: "error", message: outcome.error }
+    );
+  }
+
+  /** Create the tenant, or save changes to the one this visit made; then check it. */
+  async function handleSaveTenant() {
     setTenantError(null);
-    if (!tenantForm.name.trim()) return setTenantError("Display name is required");
-    if (!tenantForm.adminEmail.trim())
-      return setTenantError("Admin email is required");
-    if (!tenantForm.credentialsFile.trim())
-      return setTenantError("Service account JSON path is required");
+    if (!tenantForm.name.trim()) return setTenantError("Give the tenant a name.");
+    if (!tenantForm.adminEmail.trim()) {
+      return setTenantError("Enter the address of a super admin in your Workspace.");
+    }
+    if (!created && !keyFacts) {
+      return setTenantError("Choose the service account key first, on the Key step.");
+    }
 
     setSavingTenant(true);
     try {
-      const res = await fetch("/api/tenants", {
-        method: "POST",
+      // The key travels with the request only while the browser still holds
+      // it: on the first save, or when another was chosen since.
+      const sendsKey = !created || keyChoice.kind === "upload";
+      const res = await fetch(created ? `/api/tenants/${created.id}` : "/api/tenants", {
+        method: created ? "PUT" : "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name: tenantForm.name.trim(),
           color: tenantForm.color,
-          credentialsFile: tenantForm.credentialsFile.trim(),
           adminEmail: tenantForm.adminEmail.trim(),
-          geminiApiKey: tenantForm.geminiApiKey.trim() || undefined,
+          permissionSet,
+          ...(tenantForm.geminiApiKey.trim()
+            ? { geminiApiKey: tenantForm.geminiApiKey.trim() }
+            : {}),
+          ...(sendsKey ? keyRequestFields(keyChoice) : {}),
         }),
       });
       const data = await res.json();
       if (!res.ok) {
-        setTenantError(data?.error ?? "Failed to add tenant");
+        setTenantError(data?.error ?? "The tenant could not be saved.");
         return;
       }
-      const newId: string | undefined = data?.tenant?.id;
-      if (newId) {
-        // If this is the first tenant the server already activated it on add.
-        // For safety, explicitly activate so subsequent verify uses the right one.
-        await fetch(`/api/tenants/${newId}/activate`, { method: "POST" }).catch(
-          () => null
-        );
-        setCreatedTenantId(newId);
-        setCreatedTenantName(
-          typeof data?.tenant?.name === "string"
-            ? data.tenant.name
-            : tenantForm.name.trim()
-        );
-        // The key is saved with the tenant: don't keep it in page state.
-        setGeminiSaved(!!tenantForm.geminiApiKey.trim());
-        setTenantForm((f) => ({ ...f, geminiApiKey: "" }));
-        // A check of another tenant says nothing about this one.
-        setScopePreflight(null);
-        // Tell the persistent sidebar switcher to refetch so it shows the new
-        // tenant instead of the "Add a tenant" placeholder until a full reload.
-        notifyTenantsChanged();
+      const id: string | undefined = data?.tenant?.id;
+      if (!id) {
+        setTenantError("The server saved the tenant but did not say which one it is.");
+        return;
       }
-      await refreshStatus();
+      const name =
+        typeof data?.tenant?.name === "string" ? data.tenant.name : tenantForm.name.trim();
+      if (!created) {
+        // The first tenant is activated by the server on add. Activate
+        // explicitly anyway, so the check and what follows use this one.
+        await fetch(`/api/tenants/${id}/activate`, { method: "POST" }).catch(() => null);
+      }
+      setCreated({ id, name });
+      // Saved with the tenant: neither secret stays in page state. The key
+      // becomes "the file the server now has".
+      if (tenantForm.geminiApiKey.trim()) setGeminiSaved(true);
+      setTenantForm((f) => ({ ...f, geminiApiKey: "" }));
+      const facts: KeyFacts | null = (data?.key as KeyFacts | undefined) ?? keyFacts;
+      if (typeof data?.tenant?.credentialsFile === "string") {
+        setKeyChoice({ kind: "path", path: data.tenant.credentialsFile, facts });
+      }
+      // Tell the persistent sidebar switcher to refetch so it shows the new
+      // tenant instead of the "Add a tenant" placeholder until a full reload.
+      notifyTenantsChanged();
+      void refreshTenants();
+      await runCheck(id);
     } catch {
-      setTenantError("Network error — tenant not saved");
+      setTenantError("Could not reach the server. The tenant was not saved.");
     } finally {
       setSavingTenant(false);
     }
   }
 
-  // `fresh` skips the server's short per-tenant cache: a re-check means the
-  // operator just fixed something in Admin Console and needs the real answer.
-  async function handleScopeCheck(fresh = false) {
-    const target = verifyTenant;
+  /** Google has authorised the other list: make the tenant match, check again. */
+  async function switchSet(set: PermissionSet) {
+    const target = finishTenant;
     if (!target) return;
-    setScopePreflight({ kind: "loading" });
+    setPermissionSet(set);
     try {
-      const res = await fetch(
-        `/api/admin/preflight-scopes?tenantId=${encodeURIComponent(
-          target.id
-        )}${fresh ? "&fresh=1" : ""}`,
-        { headers: { "x-tenant-id": target.id } }
-      );
-      const json = await res.json();
-      if (!res.ok || !json.success) {
-        setScopePreflight({
-          kind: "error",
-          message: json.error ?? "Preflight failed",
-        });
+      const res = await fetch(`/api/tenants/${target.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ permissionSet: set }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        setCheck({ kind: "error", message: data?.error ?? "The tenant could not be changed." });
         return;
       }
-      setScopePreflight({
-        kind: "ok",
-        data: json.data as PreflightResult,
-      });
-    } catch (e) {
-      setScopePreflight({
-        kind: "error",
-        message: e instanceof Error ? e.message : "Network error",
-      });
-    }
-  }
-
-  /**
-   * "Can Open Admin talk to the tenant?" is answered by asking Google for a
-   * token for every scope the tenant's service account is meant to have —
-   * the same check as the Tenants page. Whether the gws CLI answers is a
-   * separate, optional fact, refreshed alongside.
-   */
-  async function handleConnectionCheck() {
-    if (!verifyTenant) return;
-    setVerifying(true);
-    try {
-      await Promise.all([
-        handleScopeCheck(true),
-        status?.packaged
-          ? Promise.resolve()
-          : fetch("/api/gws/status?fresh=1")
-              .then((r) => r.json())
-              .then((d: GwsStatus) => setStatus(d))
-              .catch(() => {}),
-      ]);
-    } finally {
-      setVerifying(false);
+      notifyTenantsChanged();
+      await runCheck(target.id);
+    } catch {
+      setCheck({ kind: "error", message: "Could not reach the server." });
     }
   }
 
@@ -390,22 +351,17 @@ export default function SetupPage() {
           onSelect={(id) => go(id)}
           completed={{
             welcome: true,
-            install: !!status?.installed,
-            "service-account": hasTenant,
-            tenant: hasTenant,
-            sso: !!ssoConfig?.enabled,
-            verify: connectionOk,
+            key: !!keyFacts || !!created || settled,
+            google: !!created || settled,
+            tenant: !!created || settled,
+            finish: connectionOk,
           }}
-          // Like Continue, the stepper doesn't go past "tenant" without one:
-          // there is nothing to sign in to or verify yet.
-          locked={
-            hasTenant
+          locked={{
+            ...(keyFacts || hasTenant
               ? {}
-              : {
-                  sso: "Add a tenant first",
-                  verify: "Add a tenant first",
-                }
-          }
+              : { google: "Choose the key first", tenant: "Choose the key first" }),
+            ...(hasTenant ? {} : { finish: "Connect a tenant first" }),
+          }}
         />
 
         {!opened && (
@@ -418,45 +374,59 @@ export default function SetupPage() {
         )}
 
         {opened && activeStep === "welcome" && (
-          <WelcomeStep onSkip={finishOnboarding} packaged={!!status?.packaged} />
+          <WelcomeStep onSkip={() => void finishOnboarding()} tenantCount={tenantCount} />
         )}
 
-        {opened && activeStep === "install" && (
-          <InstallStep
-            status={status}
-            loading={statusLoading}
-            onRefresh={refreshStatus}
+        {opened && activeStep === "key" && (
+          <KeyStep
+            value={keyChoice}
+            onChange={setKeyChoice}
+            // Once saved, the key is the tenant's; changing it is a new upload.
+            saved={!!created}
+            tenantCount={created ? 0 : tenantCount}
           />
         )}
 
-        {opened && activeStep === "service-account" && <ServiceAccountStep />}
+        {opened && activeStep === "google" && (
+          <GoogleStep facts={keyFacts} set={permissionSet} onSetChange={setPermissionSet} />
+        )}
 
         {opened && activeStep === "tenant" && (
           <TenantStep
             form={tenantForm}
             onChange={setTenantForm}
-            onSave={handleAddTenant}
+            onSave={() => void handleSaveTenant()}
             saving={savingTenant}
             error={tenantError}
-            createdTenantId={createdTenantId}
+            created={created}
             geminiSaved={geminiSaved}
+            facts={keyFacts}
+            set={permissionSet}
+            check={check}
+            onRecheck={() => created && void runCheck(created.id)}
+            onSwitchSet={(s) => void switchSet(s)}
+            onChooseKey={() => go("key")}
           />
         )}
 
-        {opened && activeStep === "sso" && (
-          <SsoStep config={ssoConfig} onOpen={() => setSsoWizardOpen(true)} />
-        )}
-
-        {opened && activeStep === "verify" && (
-          <VerifyStep
-            status={status}
-            loading={statusLoading}
-            tenant={verifyTenant}
-            checking={verifying}
-            onCheck={handleConnectionCheck}
-            onAddTenant={() => go("tenant")}
-            scopePreflight={scopePreflight}
-            onScopeRetry={() => void handleScopeCheck(true)}
+        {opened && activeStep === "finish" && (
+          <FinishStep
+            tenant={finishTenant}
+            check={check}
+            stored={
+              connection.status === "loaded" && connection.tenantId === finishTenant?.id
+                ? connection.health
+                : null
+            }
+            onCheck={() => finishTenant && void runCheck(finishTenant.id)}
+            onSwitchSet={(s) => void switchSet(s)}
+            // A second tenant in the same visit would reuse this one's form
+            // state; the Tenants page adds further ones cleanly.
+            onAddTenant={created ? null : () => go("key")}
+            onFinish={(to) => void finishOnboarding(to)}
+            finishing={finishing}
+            ssoConfig={ssoConfig}
+            onOpenSso={() => setSsoWizardOpen(true)}
           />
         )}
 
@@ -464,20 +434,31 @@ export default function SetupPage() {
           <Button
             variant="ghost"
             size="sm"
-            onClick={back}
+            onClick={() => !isFirst && go(STEPS[stepIndex - 1].id)}
             disabled={isFirst}
           >
             <ArrowLeft />
             Back
           </Button>
           {isLast ? (
-            <Button size="sm" onClick={finishOnboarding} disabled={finishing}>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void finishOnboarding()}
+              disabled={finishing}
+              data-testid="setup-dashboard"
+            >
               {finishing ? <Loader2 className="animate-spin" /> : null}
               Go to dashboard
               <ArrowRight />
             </Button>
           ) : (
-            <Button size="sm" onClick={next} disabled={!canContinue}>
+            <Button
+              size="sm"
+              onClick={() => go(STEPS[stepIndex + 1].id)}
+              disabled={!canContinue}
+              data-testid="setup-continue"
+            >
               Continue
               <ArrowRight />
             </Button>
@@ -530,6 +511,8 @@ function Stepper({
                 onClick={() => onSelect(step.id)}
                 disabled={!!locked[step.id] && !isActive}
                 title={locked[step.id]}
+                data-testid={`setup-step-${step.id}`}
+                aria-current={isActive ? "step" : undefined}
                 className={cn(
                   "flex shrink-0 items-center gap-2 rounded-lg px-2 py-1.5 outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/40 disabled:pointer-events-none disabled:opacity-50",
                   isActive
@@ -576,70 +559,56 @@ function Stepper({
   );
 }
 
-function WelcomeStep({
-  onSkip,
-  packaged,
-}: {
-  onSkip: () => void;
-  packaged: boolean;
-}) {
+function WelcomeStep({ onSkip, tenantCount }: { onSkip: () => void; tenantCount: number }) {
   return (
     <Card>
       <CardHeader>
         <CardTitle>Welcome to Fondor Open Admin</CardTitle>
         <CardDescription>
-          About ten minutes. Open Admin needs{" "}
-          {packaged ? "two things" : "three things"} to run admin operations.
+          About ten minutes, three steps. Nothing to install: everything
+          happens here and in two Google consoles.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-5">
-        <div className={cn("grid gap-3", packaged ? "sm:grid-cols-2" : "sm:grid-cols-3")}>
-          {!packaged && (
-            <PrereqCard
-              icon={Terminal}
-              title="gws CLI"
-              description="Google's official Workspace CLI, installed on this machine."
-              tone="blue"
-            />
-          )}
+        <div className="grid gap-3 sm:grid-cols-3">
           <PrereqCard
-            icon={Cloud}
-            title="Service account"
-            description="A Google Cloud service account with domain-wide delegation."
+            icon={FileKey2}
+            title="1. A key"
+            description="Create a service account in Google Cloud and hand its key file to Open Admin."
+            tone="blue"
+          />
+          <PrereqCard
+            icon={Waypoints}
+            title="2. Two approvals"
+            description="Switch on the APIs and authorise the service account, from links that arrive filled in."
             tone="violet"
           />
           <PrereqCard
             icon={Building2}
-            title="Tenant"
-            description="A name, a super-admin email, and the path to the account's JSON key."
+            title="3. Your admin address"
+            description="Open Admin checks the connection as soon as you save it."
             tone="emerald"
           />
         </div>
 
         <p className="text-sm text-muted-foreground">
-          Have the{" "}
+          You need to be a <strong>super admin</strong> of the Workspace, and
+          able to create a service account in a{" "}
           <a
             href="https://console.cloud.google.com"
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex items-center gap-1 underline"
           >
-            Google Cloud console <ExternalLink className="size-3" />
-          </a>{" "}
-          and the{" "}
-          <a
-            href="https://admin.google.com"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 underline"
-          >
-            Admin console <ExternalLink className="size-3" />
-          </a>{" "}
-          open, signed in as a super admin.
+            Google Cloud project <ExternalLink className="size-3" />
+          </a>
+          . A new, empty project is fine and costs nothing.
         </p>
 
         <p className="text-xs text-muted-foreground">
-          Already set up, or prefer doing it by hand?{" "}
+          {tenantCount > 0
+            ? "Already set up? "
+            : "Already have a configuration backup, or prefer doing it by hand? "}
           <button
             type="button"
             onClick={onSkip}
@@ -649,73 +618,6 @@ function WelcomeStep({
           </button>
           . It stays here, under Setup in the sidebar.
         </p>
-      </CardContent>
-    </Card>
-  );
-}
-
-function SsoStep({
-  config,
-  onOpen,
-}: {
-  config: PublicSsoConfig | null;
-  onOpen: () => void;
-}) {
-  const preset = config ? SSO_PROVIDER_PRESETS[config.provider] : null;
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <KeyRound className="h-5 w-5" />
-          Single sign-on
-        </CardTitle>
-        <CardDescription>
-          Optional. Let admins sign in through your identity provider instead
-          of sharing the Open Admin password. You can also do this later, under{" "}
-          <strong>Single Sign-On</strong> in the sidebar.
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-5">
-        <div className="rounded-lg border p-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <div
-              className={cn(
-                "h-9 w-9 rounded-md flex items-center justify-center shrink-0",
-                config?.enabled
-                  ? "bg-success/10 text-success"
-                  : "bg-muted text-muted-foreground"
-              )}
-            >
-              {config?.enabled ? (
-                <CheckCircle2 className="h-4 w-4" />
-              ) : (
-                <KeyRound className="h-4 w-4" />
-              )}
-            </div>
-            <div>
-              <p className="text-sm font-medium">
-                {config
-                  ? `${preset?.label ?? config.provider} — ${
-                      config.enabled ? "enabled" : "saved, not enabled yet"
-                    }`
-                  : "Not configured"}
-              </p>
-              <p className="text-xs text-muted-foreground mt-0.5">
-                {config
-                  ? `Login button: "Continue with ${config.displayName}"${
-                      config.passwordLoginEnabled
-                        ? ", password form kept as a fallback"
-                        : ", password sign-in off"
-                    }.`
-                  : "The login page only offers the password form."}
-              </p>
-            </div>
-          </div>
-          <Button size="sm" onClick={onOpen} data-testid="onboarding-sso-open">
-            <KeyRound />
-            {config ? "Edit single sign-on" : "Set up single sign-on"}
-          </Button>
-        </div>
       </CardContent>
     </Card>
   );
@@ -749,312 +651,112 @@ function PrereqCard({
   );
 }
 
-function InstallStep({
-  status,
-  loading,
-  onRefresh,
+function KeyStep({
+  value,
+  onChange,
+  saved,
+  tenantCount,
 }: {
-  status: GwsStatus | null;
-  loading: boolean;
-  onRefresh: () => void;
+  value: KeyChoice;
+  onChange: (next: KeyChoice) => void;
+  saved: boolean;
+  tenantCount: number;
 }) {
-  const installed = !!status?.installed;
-  const packaged = !!status?.packaged;
-  const customBin =
-    !!status?.bin && status.bin !== "gws" && status.bin !== "gws.cmd";
-
-  const installCommands = (
-    <Tabs defaultValue="mac">
-      <TabsList>
-        <TabsTrigger value="mac">macOS</TabsTrigger>
-        <TabsTrigger value="linux">Linux</TabsTrigger>
-        <TabsTrigger value="windows">Windows</TabsTrigger>
-      </TabsList>
-
-      <TabsContent value="mac" className="mt-4 space-y-3">
-        <CommandSnippet
-          label="Install via npm"
-          command="npm install -g @googleworkspace/cli"
-        />
-        <CommandSnippet
-          label="Or via Homebrew"
-          command="brew install googleworkspace-cli"
-        />
-      </TabsContent>
-
-      <TabsContent value="linux" className="mt-4 space-y-3">
-        <CommandSnippet
-          label="Install via npm"
-          command="npm install -g @googleworkspace/cli"
-        />
-        <p className="text-xs text-muted-foreground">
-          Needs Node.js 18 or newer on your PATH.
-        </p>
-      </TabsContent>
-
-      <TabsContent value="windows" className="mt-4 space-y-3">
-        <CommandSnippet
-          label="Install via npm (PowerShell)"
-          command="npm install -g @googleworkspace/cli"
-        />
-        <p className="text-xs text-muted-foreground">
-          If <code className="font-mono">gws --version</code> isn&apos;t
-          recognised afterwards, point Open Admin at the shim:
-        </p>
-        <CommandSnippet
-          label="PowerShell: set GWS_BIN"
-          command={'$env:GWS_BIN = "C:\\Users\\<you>\\AppData\\Roaming\\npm\\gws.cmd"'}
-        />
-      </TabsContent>
-    </Tabs>
-  );
-
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
-          <Terminal />
-          {packaged ? "The gws CLI (optional)" : "Install the gws CLI"}
+          <FileKey2 className="h-5 w-5" />
+          Create a service account key
         </CardTitle>
         <CardDescription>
-          {packaged
-            ? "Nothing to do here. This build runs every Workspace operation through Google's APIs; install the CLI only if you also want it in your terminal."
-            : "Pick your platform and run the install command. Open Admin runs this CLI for everything that isn't a direct Google API call."}
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-5">
-        {packaged ? (
-          <MoreInfo label="Install it anyway">{installCommands}</MoreInfo>
-        ) : (
-          installCommands
-        )}
-
-        <div className="rounded-lg border bg-card p-4">
-          <div className="flex items-start gap-3">
-            <div
-              className={cn(
-                "flex size-9 shrink-0 items-center justify-center rounded-md",
-                installed
-                  ? "bg-success/10 text-success"
-                  : "bg-muted text-muted-foreground"
-              )}
-            >
-              {loading ? (
-                <Loader2 className="size-4 animate-spin" />
-              ) : installed ? (
-                <CheckCircle2 className="size-4" />
-              ) : (
-                <XCircle className="size-4" />
-              )}
-            </div>
-            <div className="min-w-0 flex-1">
-              <p className="text-sm font-medium">CLI status</p>
-              {loading ? (
-                <p className="mt-0.5 text-xs text-muted-foreground">
-                  Checking this machine…
-                </p>
-              ) : installed ? (
-                <p className="mt-0.5 text-xs text-muted-foreground">
-                  Found{" "}
-                  <span className="font-mono">gws {status?.version ?? ""}</span>
-                  {status?.authenticated
-                    ? ", signed in."
-                    : ". It is not signed in, which only matters for using it in a terminal: Open Admin uses the tenant's service account."}
-                </p>
-              ) : packaged ? (
-                <p className="mt-0.5 text-xs text-muted-foreground">
-                  Not installed, and not needed.
-                </p>
-              ) : (
-                <div className="mt-0.5 space-y-1 text-xs text-muted-foreground">
-                  <p>
-                    Not found yet. Run the command above, then press{" "}
-                    <strong>Re-check</strong>.
-                  </p>
-                  {status?.bin && (
-                    <p>
-                      Tried to run{" "}
-                      <code className="font-mono">{status.bin}</code>
-                      {customBin && " (from GWS_BIN)"}.
-                    </p>
-                  )}
-                  {status?.error && (
-                    <p className="break-all text-warning-fg">
-                      <code className="font-mono">{status.error}</code>
-                    </p>
-                  )}
-                  <p>
-                    <code className="font-mono">gws --version</code> has to
-                    work in the terminal this app was started from.
-                  </p>
-                </div>
-              )}
-            </div>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={onRefresh}
-              disabled={loading}
-            >
-              {loading ? <Loader2 className="animate-spin" /> : null}
-              Re-check
-            </Button>
-          </div>
-        </div>
-
-        {(installed || !packaged) && (
-          <MoreInfo label="Signing the CLI in, for use in a terminal">
-            <p>
-              Open Admin does not need this: it works through each
-              tenant&apos;s service account. It is for running{" "}
-              <code className="font-mono">gws</code> yourself.
-            </p>
-            <CommandSnippet
-              label="Sign in (uses the gcloud CLI)"
-              command="gws auth setup"
-            />
-            <CommandSnippet
-              label="Or sign in by hand"
-              command="gws auth login -s gmail,calendar"
-            />
-            <CommandSnippet
-              label="Check it works"
-              command="gws gmail users getProfile --userId=me"
-            />
-          </MoreInfo>
-        )}
-
-        <p className="text-xs text-muted-foreground">
-          <a
-            href="https://github.com/googleworkspace/cli"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 underline"
-          >
-            googleworkspace/cli on GitHub <ExternalLink className="size-3" />
-          </a>
-        </p>
-      </CardContent>
-    </Card>
-  );
-}
-
-function ServiceAccountStep() {
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <Cloud className="h-5 w-5" />
-          Set up a service account
-        </CardTitle>
-        <CardDescription>
-          A GCP service account with domain-wide delegation lets Open Admin act
-          on behalf of any user in your tenant — no per-user OAuth dance.
+          A service account is how Open Admin signs in to Google. Its key is a
+          small file you create once and hand over here.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-6">
+        {tenantCount > 0 && (
+          <Alert variant="info">
+            <AlertCircle className="h-4 w-4" />
+            <AlertDescription>
+              {tenantCount === 1 ? "A tenant is" : `${tenantCount} tenants are`}{" "}
+              already connected. These steps add another one.
+            </AlertDescription>
+          </Alert>
+        )}
+
         <NumberedStep
           n={1}
           title="Create a service account"
           body={
             <>
-              In{" "}
+              Open{" "}
               <a
-                href="https://console.cloud.google.com/iam-admin/serviceaccounts"
+                href={serviceAccountsLink()}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="underline inline-flex items-center gap-1"
               >
-                Google Cloud Console → IAM &amp; Admin → Service Accounts
+                Service accounts in the Google Cloud console
                 <ExternalLink className="h-3 w-3" />
               </a>
-              , create a new service account in the GCP project tied to your Workspace.
+              , pick a project and choose <strong>Create service account</strong>.
+              Any name will do. It needs no roles: skip the two optional
+              &quot;grant access&quot; steps.
             </>
           }
         />
 
         <NumberedStep
           n={2}
-          title="Generate a JSON key"
+          title="Download a JSON key"
           body={
             <>
-              On the service account&apos;s <strong>Keys</strong> tab, add a new
-              JSON key. The browser will download a file like{" "}
+              Open the new service account, go to its <strong>Keys</strong>{" "}
+              tab, choose <strong>Add key</strong>, then{" "}
+              <strong>Create new key</strong>, and keep the type as{" "}
+              <strong>JSON</strong>. Your browser downloads a file with a name
+              like{" "}
               <code className="font-mono bg-muted px-1 rounded">
-                project-id-abc123.json
+                my-project-1a2b3c4d5e6f.json
               </code>
-              . Save it somewhere stable (you&apos;ll paste the full path in the next step).
+              .
+              <MoreInfo label="Google says key creation is disabled?" className="mt-2">
+                <p>
+                  Newer Google Cloud organisations block service account keys
+                  with the organisation policy{" "}
+                  <em>Disable service account key creation</em>. Someone with
+                  the Organisation Policy Administrator role has to turn that
+                  policy off for this project (IAM &amp; Admin, then
+                  Organisation policies) before a key can be made.
+                </p>
+              </MoreInfo>
             </>
           }
         />
 
         <NumberedStep
           n={3}
-          title="Enable the required APIs"
+          title="Give the key to Open Admin"
           body={
-            <>
-              In{" "}
-              <a
-                href="https://console.cloud.google.com/apis/library"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="underline inline-flex items-center gap-1"
-              >
-                APIs &amp; Services → Library
-                <ExternalLink className="h-3 w-3" />
-              </a>
-              , enable each of these for the project:
-              <ul className="mt-2 grid sm:grid-cols-2 gap-1.5">
-                {REQUIRED_APIS.map((api) => (
-                  <li
-                    key={api.name}
-                    className="flex items-center gap-1.5 text-xs text-muted-foreground"
-                  >
-                    <Check className="h-3 w-3 text-success shrink-0" />
-                    {api.name}
-                  </li>
-                ))}
-              </ul>
-            </>
-          }
-        />
-
-        <NumberedStep
-          n={4}
-          title="Authorise domain-wide delegation"
-          body={
-            <>
-              In{" "}
-              <a
-                href="https://admin.google.com/ac/owl/domainwidedelegation"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="underline inline-flex items-center gap-1"
-              >
-                Workspace Admin Console → Security → API Controls → Domain-wide Delegation
-                <ExternalLink className="h-3 w-3" />
-              </a>
-              , add the service account&apos;s <strong>client ID</strong> (from the JSON key) and paste in this comma-separated scope list:
-              <div className="relative mt-3">
-                <pre className="text-xs font-mono bg-muted rounded-lg p-3 pr-12 overflow-x-auto whitespace-pre">
-                  {SCOPE_LIST.join(",\n")}
-                </pre>
-                <CopyButton
-                  value={SCOPE_LIST.join(",")}
-                  className="absolute top-2 right-2"
-                  label="Copy scopes"
-                />
-              </div>
-            </>
+            <div className="space-y-2 text-foreground">
+              <KeyFileField value={value} onChange={onChange} disabled={saved} />
+              {saved && (
+                <p className="text-xs text-muted-foreground">
+                  This key is saved with the tenant. To use another, replace it
+                  on the Tenants page.
+                </p>
+              )}
+            </div>
           }
         />
 
         <Alert variant="warning">
           <AlertCircle className="h-4 w-4 text-warning" />
           <AlertDescription>
-            Domain-wide delegation grants the service account broad access. Treat
-            the JSON key like a password — store it somewhere only your admin
-            machines can read.
+            Treat the key file like a password: once the next step is done,
+            whoever holds it can act across your Workspace. After you have
+            handed it over here, delete the copy in your downloads folder.
           </AlertDescription>
         </Alert>
       </CardContent>
@@ -1084,66 +786,312 @@ function NumberedStep({
   );
 }
 
+function GoogleStep({
+  facts,
+  set,
+  onSetChange,
+}: {
+  facts: KeyFacts | null;
+  set: PermissionSet;
+  onSetChange: (set: PermissionSet) => void;
+}) {
+  const scopes = scopesForSet(set);
+  const scopeList = scopes.map((s) => s.scope);
+  const apis = apisForSet(set);
+  const readOnly = scopes.filter((s) => s.readOnly).length;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Waypoints className="h-5 w-5" />
+          Two approvals in Google
+        </CardTitle>
+        <CardDescription>
+          {facts ? (
+            <>
+              Both links below open with{" "}
+              <span className="font-medium text-foreground break-all">{facts.clientEmail}</span>
+              &apos;s details already entered.
+            </>
+          ) : (
+            <>Switch on the APIs, then authorise the service account for your domain.</>
+          )}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-6">
+        <div className="space-y-2">
+          <p className="text-sm font-semibold">How much should Open Admin be allowed to do?</p>
+          <div
+            role="radiogroup"
+            aria-label="Permission set"
+            className="grid gap-2 sm:grid-cols-2"
+          >
+            {PERMISSION_SETS.map((option) => {
+              const selected = option.id === set;
+              const count = scopesForSet(option.id).length;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  data-testid={`permission-set-${option.id}`}
+                  onClick={() => onSetChange(option.id)}
+                  className={cn(
+                    "flex flex-col justify-start rounded-lg border p-3 text-left outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/40",
+                    selected
+                      ? "border-primary bg-primary/5"
+                      : "border-border hover:border-foreground/20"
+                  )}
+                >
+                  <span className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold">{option.name}</span>
+                    <span className="text-xs text-muted-foreground">
+                      {count} permissions
+                    </span>
+                  </span>
+                  <span className="mt-1 block text-xs text-muted-foreground">
+                    {option.summary}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <MoreInfo
+            label={`The ${scopes.length} permissions in this set${
+              set === "audit" ? `, ${readOnly} of them read-only` : ""
+            }`}
+          >
+            <ul className="space-y-1.5">
+              {scopes.map((s) => (
+                <li key={s.scope}>
+                  <span className="font-medium text-foreground">{s.label}</span>
+                  {s.readOnly && (
+                    <Badge variant="outline" className="ml-1.5 px-1.5 py-0 text-[10px]">
+                      read-only
+                    </Badge>
+                  )}
+                  <span className="block">{s.feature}</span>
+                </li>
+              ))}
+            </ul>
+            {set === "audit" && (
+              <p>
+                Google has no read-only form of the other two, so each allows
+                a little more than reading: revoking an app&apos;s access or
+                signing a user out, and changing mail settings such as
+                filters and signatures. Open Admin does those only when you
+                ask, after a confirmation. You can move to the full set later
+                from the Tenants page.
+              </p>
+            )}
+          </MoreInfo>
+        </div>
+
+        <NumberedStep
+          n={1}
+          title={`Switch on ${apis.length} APIs in the key's project`}
+          body={
+            <div className="space-y-2">
+              <a
+                href={enableApisLink(
+                  apis.map((a) => a.id),
+                  facts?.projectId
+                )}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="enable-apis-link"
+                className={cn(buttonVariants({ variant: "outline", size: "sm" }), "text-foreground")}
+              >
+                Enable all {apis.length} in the Cloud console
+                <ExternalLink />
+              </a>
+              <p>
+                {facts?.projectId ? (
+                  <>
+                    Check the page says project{" "}
+                    <code className="font-mono bg-muted px-1 rounded">{facts.projectId}</code>,
+                    then confirm.
+                  </>
+                ) : (
+                  <>Pick the project the service account is in, then confirm.</>
+                )}
+              </p>
+              <MoreInfo label="Or enable them one at a time">
+                <ul className="space-y-1">
+                  {apis.map((api) => (
+                    <li key={api.id}>
+                      <a
+                        href={apiLibraryLink(api.id, facts?.projectId)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 font-medium text-foreground underline"
+                      >
+                        {api.name}
+                        <ExternalLink className="size-3" />
+                      </a>
+                      <span className="block">{api.feature}</span>
+                    </li>
+                  ))}
+                </ul>
+              </MoreInfo>
+            </div>
+          }
+        />
+
+        <NumberedStep
+          n={2}
+          title="Authorise the service account for your domain"
+          body={
+            <div className="space-y-2">
+              <a
+                href={delegationLink(facts?.clientId, scopeList)}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="delegation-link"
+                className={cn(buttonVariants({ variant: "outline", size: "sm" }), "text-foreground")}
+              >
+                {facts?.clientId
+                  ? "Open the Admin console, filled in"
+                  : "Open domain-wide delegation in the Admin console"}
+                <ExternalLink />
+              </a>
+              <p>
+                {facts?.clientId ? (
+                  <>
+                    Signed in as a super admin, you land on the &quot;add a
+                    client&quot; form with the client ID and all{" "}
+                    {scopeList.length} scopes entered. Press{" "}
+                    <strong>Authorise</strong>.
+                  </>
+                ) : (
+                  <>
+                    Choose <strong>Add new</strong>, enter the service
+                    account&apos;s client ID (the <code className="font-mono">client_id</code>{" "}
+                    in its key file) and paste the scope list.
+                  </>
+                )}
+              </p>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {facts?.clientId && (
+                  <span className="inline-flex items-center gap-1.5 rounded-md border bg-card py-1 pr-1 pl-2 text-foreground">
+                    Client ID <code className="font-mono">{facts.clientId}</code>
+                    <CopyButton value={facts.clientId} label="Copy client ID" />
+                  </span>
+                )}
+                <span className="inline-flex items-center gap-1.5 rounded-md border bg-card py-1 pr-1 pl-2 text-foreground">
+                  {scopeList.length} scopes, comma-separated
+                  <CopyButton value={scopeList.join(",")} label="Copy scopes" />
+                </span>
+              </div>
+              <p className="text-xs">
+                The buttons above are for pasting by hand if the form opens
+                empty. The next step checks that Google accepted every one.
+              </p>
+            </div>
+          }
+        />
+      </CardContent>
+    </Card>
+  );
+}
+
 function TenantStep({
   form,
   onChange,
   onSave,
   saving,
   error,
-  createdTenantId,
+  created,
   geminiSaved,
+  facts,
+  set,
+  check,
+  onRecheck,
+  onSwitchSet,
+  onChooseKey,
 }: {
   form: TenantForm;
   onChange: (f: TenantForm) => void;
   onSave: () => void;
   saving: boolean;
   error: string | null;
-  createdTenantId: string | null;
+  created: { id: string; name: string } | null;
   geminiSaved: boolean;
+  facts: KeyFacts | null;
+  set: PermissionSet;
+  check: PreflightState | null;
+  onRecheck: () => void;
+  onSwitchSet: (set: PermissionSet) => void;
+  onChooseKey: () => void;
 }) {
-  const isCreated = !!createdTenantId;
+  const setInfo = PERMISSION_SETS.find((s) => s.id === set);
+  const checking = saving || check?.kind === "loading";
+  const works = check?.kind === "ok" && connectionWorks(check.data);
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <Building2 className="h-5 w-5" />
-          Add your first tenant
+          Connect your Workspace
         </CardTitle>
         <CardDescription>
-          A tenant ties together a service account JSON, an admin email, and a
-          friendly name. Switch between tenants from the sidebar — nothing carries over between them.
+          A tenant is one Google Workspace: its key, the admin Open Admin acts
+          as, and a name to tell it apart in the sidebar. Saving checks the
+          connection with Google straight away.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-5">
-        {error && (
-          <Alert variant="destructive">
-            <AlertCircle className="h-4 w-4 text-danger" />
+        {!created && !facts && (
+          <Alert variant="warning">
+            <AlertCircle className="h-4 w-4 text-warning" />
             <AlertDescription>
-              {error}
+              There is no key yet.{" "}
+              <button type="button" className="underline font-medium" onClick={onChooseKey}>
+                Go to the Key step
+              </button>
             </AlertDescription>
           </Alert>
         )}
 
-        {isCreated && (
-          <Alert variant="success">
-            <CheckCircle2 className="h-4 w-4 text-success" />
-            <AlertDescription>
-              Tenant <strong>{form.name}</strong> saved and activated. Continue to verify the connection.
-            </AlertDescription>
-          </Alert>
+        {facts && (
+          <div className="space-y-1.5">
+            <KeySummary
+              facts={facts}
+              source={`${setInfo?.name ?? set} permissions`}
+            />
+          </div>
         )}
+
+        <div className="space-y-1.5">
+          <Label htmlFor="ob-admin" className="text-xs">
+            Super admin email <span className="text-danger">*</span>
+          </Label>
+          <Input
+            id="ob-admin"
+            type="email"
+            value={form.adminEmail}
+            onChange={(e) => onChange({ ...form, adminEmail: e.target.value })}
+            placeholder="admin@yourdomain.com"
+            autoComplete="off"
+            spellCheck={false}
+          />
+          <p className="text-xs text-muted-foreground">
+            A super admin of the Workspace, usually you. Open Admin acts as
+            this account when it talks to Google.
+          </p>
+        </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="space-y-1.5">
             <Label htmlFor="ob-name" className="text-xs">
-              Display name <span className="text-danger">*</span>
+              Name <span className="text-danger">*</span>
             </Label>
             <Input
               id="ob-name"
               value={form.name}
               onChange={(e) => onChange({ ...form, name: e.target.value })}
               placeholder="Production"
-              disabled={isCreated}
             />
             <p className="text-xs text-muted-foreground">
               A short label like <em>Production</em> or <em>Sandbox</em>.
@@ -1151,8 +1099,10 @@ function TenantStep({
           </div>
 
           <div className="space-y-1.5">
-            <Label className="text-xs">Color</Label>
-            <div className="flex gap-2 pt-1">
+            <Label id="ob-colour" className="text-xs">
+              Colour
+            </Label>
+            <div role="group" aria-labelledby="ob-colour" className="flex gap-2 pt-1">
               {TENANT_COLORS.map((color) => {
                 const tc = TENANT_COLOR_CLASSES[color];
                 const selected = form.color === color;
@@ -1162,364 +1112,289 @@ function TenantStep({
                     type="button"
                     onClick={() => onChange({ ...form, color })}
                     title={color}
-                    disabled={isCreated}
+                    aria-label={color}
                     aria-pressed={selected}
                     className={cn(
-                      "h-6 w-6 rounded-full transition-transform",
+                      "h-6 w-6 rounded-full transition-transform outline-none focus-visible:ring-3 focus-visible:ring-ring/40",
                       tc.dot,
                       selected
                         ? "ring-2 ring-offset-1 ring-foreground scale-110"
-                        : "hover:scale-110",
-                      isCreated && "opacity-60"
+                        : "hover:scale-110"
                     )}
                   />
                 );
               })}
             </div>
             <p className="text-xs text-muted-foreground">
-              Picked up by the sidebar pill so you always see which tenant you&apos;re acting on.
+              Shown in the sidebar, so you always see which tenant you are on.
             </p>
           </div>
         </div>
 
-        <div className="space-y-1.5">
-          <Label htmlFor="ob-admin" className="text-xs">
-            Super-admin email <span className="text-danger">*</span>
-          </Label>
-          <Input
-            id="ob-admin"
-            type="email"
-            value={form.adminEmail}
-            onChange={(e) => onChange({ ...form, adminEmail: e.target.value })}
-            placeholder="admin@yourdomain.com"
-            disabled={isCreated}
-          />
+        <MoreInfo
+          label={
+            geminiSaved
+              ? "AI features: a Gemini key is saved"
+              : "AI features (optional): add a Gemini API key"
+          }
+        >
+          <div className="space-y-1.5">
+            <Label htmlFor="ob-gemini" className="text-xs text-foreground">
+              Gemini API key
+            </Label>
+            <Input
+              id="ob-gemini"
+              // A secret: masked on screen, kept out of the browser's form
+              // history, and blanked from the page once saved.
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              value={form.geminiApiKey}
+              onChange={(e) => onChange({ ...form, geminiApiKey: e.target.value })}
+              placeholder={geminiSaved ? "Saved with the tenant" : "AIza…"}
+            />
+            <p>
+              Only AI Command and User Audit use it. Everything else works
+              without one, and you can add it later on the Tenants page. Get a
+              key at{" "}
+              <a
+                href="https://aistudio.google.com/apikey"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline inline-flex items-center gap-1"
+              >
+                Google AI Studio <ExternalLink className="h-3 w-3" />
+              </a>
+              .
+            </p>
+          </div>
+        </MoreInfo>
+
+        {error && (
+          <Alert variant="destructive" data-testid="setup-tenant-error">
+            <AlertCircle className="h-4 w-4 text-danger" />
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
           <p className="text-xs text-muted-foreground">
-            The Workspace user the service account will impersonate. Must be a super admin.
+            {created
+              ? works
+                ? "Saved and connected."
+                : "Saved. Fix what the check found, then save or check again."
+              : "The check takes a few seconds."}
           </p>
+          <Button onClick={onSave} disabled={checking} data-testid="setup-save-tenant">
+            {checking ? <Loader2 className="animate-spin" /> : <Check />}
+            {saving
+              ? "Saving…"
+              : created
+                ? "Save changes and check again"
+                : "Save and check the connection"}
+          </Button>
         </div>
 
-        <div className="space-y-1.5">
-          <Label htmlFor="ob-creds" className="text-xs">
-            Path to service account JSON <span className="text-danger">*</span>
-          </Label>
-          <Input
-            id="ob-creds"
-            value={form.credentialsFile}
-            onChange={(e) =>
-              onChange({ ...form, credentialsFile: e.target.value })
-            }
-            placeholder="/Users/me/secrets/sa-key.json"
-            className="font-mono"
-            disabled={isCreated}
-          />
-          <p className="text-xs text-muted-foreground">
-            Absolute path on this machine. Must end in{" "}
-            <code className="font-mono bg-muted px-1 rounded">.json</code>. The file
-            stays on disk — only its path is stored in{" "}
-            <code className="font-mono bg-muted px-1 rounded">tenants.json</code>.
-          </p>
-        </div>
-
-        <div className="space-y-1.5">
-          <Label htmlFor="ob-gemini" className="text-xs">
-            Gemini API key{" "}
-            <span className="text-muted-foreground">(optional)</span>
-          </Label>
-          <Input
-            id="ob-gemini"
-            // A secret: masked on screen, kept out of the browser's form
-            // history, and blanked from the page once saved.
-            type="password"
-            autoComplete="off"
-            spellCheck={false}
-            value={form.geminiApiKey}
-            onChange={(e) =>
-              onChange({ ...form, geminiApiKey: e.target.value })
-            }
-            placeholder={
-              isCreated
-                ? geminiSaved
-                  ? "Saved with the tenant"
-                  : "None saved"
-                : "AIza... — only needed for AI Command and User Audit"
-            }
-            disabled={isCreated}
-          />
-          <p className="text-xs text-muted-foreground">
-            Leave blank to fall back to the{" "}
-            <code className="font-mono bg-muted px-1 rounded">
-              GOOGLE_GENERATIVE_AI_API_KEY
-            </code>{" "}
-            env var. Get one free at{" "}
-            <a
-              href="https://aistudio.google.com/apikey"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline inline-flex items-center gap-1"
-            >
-              Google AI Studio <ExternalLink className="h-3 w-3" />
-            </a>
-            .
-          </p>
-        </div>
-
-        <div className="flex justify-end pt-1">
-          {isCreated ? (
-            <Badge
-              variant="outline"
-              className="border-success/25 bg-success/10 text-success-fg"
-            >
-              <CheckCircle2 className="h-3.5 w-3.5 mr-1" />
-              Tenant saved
-            </Badge>
-          ) : (
-            <Button onClick={onSave} disabled={saving}>
-              {saving ? (
-                <Loader2 className="h-4 w-4 mr-1.5 animate-spin" />
-              ) : (
-                <Check className="h-4 w-4 mr-1.5" />
-              )}
-              {saving ? "Saving..." : "Save tenant"}
-            </Button>
-          )}
-        </div>
+        {check && (
+          <ScopePreflightPanel state={check} onRetry={onRecheck} onSwitchSet={onSwitchSet} />
+        )}
       </CardContent>
     </Card>
   );
 }
 
-function VerifyStep({
-  status,
-  loading,
+function FinishStep({
   tenant,
-  checking,
+  check,
+  stored,
   onCheck,
+  onSwitchSet,
   onAddTenant,
-  scopePreflight,
-  onScopeRetry,
+  onFinish,
+  finishing,
+  ssoConfig,
+  onOpenSso,
 }: {
-  status: GwsStatus | null;
-  loading: boolean;
-  /** The tenant to check: the one added in this wizard, else the active one. */
+  /** The tenant this is about: the one added in this visit, else the active one. */
   tenant: { id: string; name: string } | null;
-  checking: boolean;
+  check: PreflightState | null;
+  /** What the last check found, when none has run in this visit. */
+  stored: ReturnType<typeof useConnection>["health"];
   onCheck: () => void;
-  onAddTenant: () => void;
-  scopePreflight: PreflightState | null;
-  onScopeRetry: () => void;
+  onSwitchSet: (set: PermissionSet) => void;
+  /** Null once this visit has made a tenant: further ones go on the Tenants page. */
+  onAddTenant: (() => void) | null;
+  onFinish: (to: string) => void;
+  finishing: boolean;
+  ssoConfig: PublicSsoConfig | null;
+  onOpenSso: () => void;
 }) {
-  const packaged = !!status?.packaged;
-  const missing =
-    scopePreflight?.kind === "ok"
-      ? scopePreflight.data.results.filter((r) => !r.authorized).length
-      : 0;
-  const connection =
-    scopePreflight?.kind === "ok"
-      ? missing === 0
-        ? { ok: true, detail: "All scopes authorized" }
-        : { ok: false, detail: `${missing} scope${missing === 1 ? "" : "s"} missing` }
-      : scopePreflight?.kind === "error"
-        ? { ok: false, detail: "Check failed" }
-        : null;
+  const works = check?.kind === "ok" && connectionWorks(check.data);
+  const preset = ssoConfig ? SSO_PROVIDER_PRESETS[ssoConfig.provider] : null;
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <PartyPopper className="h-5 w-5" />
-          Verify and finish
+          {works ? "You're connected" : "Finish"}
         </CardTitle>
         <CardDescription>
           {tenant ? (
-            <>
-              One last sanity check that Open Admin can talk to{" "}
-              <strong>{tenant.name}</strong> with the service account you
-              configured.
-            </>
+            works ? (
+              <>
+                Open Admin can reach <strong>{tenant.name}</strong>. Here is a
+                good first thing to do, and two optional ones.
+              </>
+            ) : (
+              <>
+                <strong>{tenant.name}</strong> is saved. The connection check
+                below says whether Google lets Open Admin in.
+              </>
+            )
           ) : (
-            <>There is no tenant to check yet.</>
+            <>There is no tenant yet.</>
           )}
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-5">
-        {!tenant && !loading && (
+        {!tenant && (
           <Alert variant="warning">
             <AlertCircle className="h-4 w-4 text-warning" />
             <AlertDescription>
-              Add a tenant first — Open Admin has nothing to connect to yet.{" "}
-              <button
-                type="button"
-                className="underline font-medium"
-                onClick={onAddTenant}
-              >
-                Go to the tenant step
-              </button>
+              Connect a tenant first: Open Admin has nothing to work on yet.{" "}
+              {onAddTenant && (
+                <button type="button" className="underline font-medium" onClick={onAddTenant}>
+                  Start with the key
+                </button>
+              )}
             </AlertDescription>
           </Alert>
         )}
 
-        <div className="rounded-lg border p-4 space-y-3">
-          <StatusRow
-            label={packaged ? "gws CLI (optional)" : "gws CLI installed"}
-            ok={!!status?.installed}
-            optional={packaged}
-            loading={loading}
-            detail={
-              status?.installed
-                ? `v${status?.version}`
-                : packaged
-                ? "Not needed"
-                : "Not detected"
-            }
-          />
-          {status?.installed && (
-            <StatusRow
-              label="gws CLI signed in (terminal use only)"
-              ok={!!status.authenticated}
-              optional
-              loading={loading}
-              detail={status.authenticated ? "Signed in" : "Not signed in"}
-            />
-          )}
-          <StatusRow
-            label="Tenant configured"
-            ok={!!tenant}
-            loading={loading}
-            detail={tenant ? tenant.name : "None yet"}
-          />
-          <StatusRow
-            label="Connection to the tenant"
-            ok={!!connection?.ok}
-            optional={!connection}
-            loading={scopePreflight?.kind === "loading"}
-            detail={connection ? connection.detail : "Not checked yet"}
-          />
-        </div>
-
         {tenant && (
-          <div className="rounded-lg border p-4 space-y-3">
-            <div>
-              <p className="text-sm font-medium">Run the connection check</p>
-              <p className="text-xs text-muted-foreground mt-0.5">
-                Asks Google for a token for every permission Open Admin uses,
-                as {tenant.name}&apos;s admin. A missing one shows up here
-                instead of breaking an operation later.
-              </p>
-            </div>
-            <div className="flex items-center gap-3">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={onCheck}
-                disabled={checking || scopePreflight?.kind === "loading"}
-              >
-                {checking ? <Loader2 className="animate-spin" /> : null}
-                {checking ? "Running check…" : "Run connection check"}
-              </Button>
-              {connection?.ok && (
-                <span className="text-sm text-success inline-flex items-center gap-1.5">
-                  <CheckCircle2 className="h-4 w-4" />
-                  Open Admin can reach {tenant.name}
-                </span>
-              )}
-              {connection && !connection.ok && (
-                <span className="text-sm text-danger inline-flex items-center gap-1.5">
-                  <XCircle className="h-4 w-4" />
-                  {connection.detail}
-                </span>
-              )}
-            </div>
-            {scopePreflight && (
-              <ScopePreflightPanel state={scopePreflight} onRetry={onScopeRetry} />
+          <div className="space-y-2">
+            {check ? (
+              <ScopePreflightPanel state={check} onRetry={onCheck} onSwitchSet={onSwitchSet} />
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium">Connection to {tenant.name}</p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    {stored
+                      ? stored.diagnosis === "ok" && !stored.error
+                        ? `All ${stored.granted.length} permissions were authorised when it was checked ${checkedAgo(stored.checkedAt)}.`
+                        : `The check ${checkedAgo(stored.checkedAt)} found a problem. Run it again to see the details.`
+                      : "Not checked yet."}
+                  </p>
+                </div>
+                <Button variant="outline" size="sm" onClick={onCheck} data-testid="setup-check">
+                  Check the connection
+                </Button>
+              </div>
             )}
           </div>
         )}
 
-        <div className="rounded-lg border p-4 space-y-2">
-          <p className="text-sm font-medium flex items-center gap-2">
-            <Download className="h-4 w-4" />
-            Save a configuration backup
-          </p>
-          <p className="text-xs text-muted-foreground">
-            Export this setup from <strong>App Settings</strong> to keep a
-            copy or move it to another server. The full export contains the
-            service-account keys, so store it like a password.
-          </p>
-          <div className="flex flex-wrap items-center gap-2 pt-1">
+        {tenant && (
+          <div className="rounded-lg border border-primary/25 bg-primary/5 p-4">
+            <p className="flex items-center gap-2 text-sm font-semibold">
+              <ShieldCheck className="h-4 w-4 text-primary" />
+              Start with a Security Check
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              It reads your accounts and reports six common risks: accounts
+              without 2-Step Verification, mail forwarded outside, apps with
+              broad access and more. It only reads, and a fix always asks
+              first.
+            </p>
+            <Button
+              size="sm"
+              className="mt-3"
+              onClick={() => onFinish("/security-check")}
+              disabled={finishing}
+              data-testid="setup-first-action"
+            >
+              {finishing ? <Loader2 className="animate-spin" /> : null}
+              Run a Security Check
+              <ArrowRight />
+            </Button>
+          </div>
+        )}
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="rounded-lg border p-4 space-y-2">
+            <p className="text-sm font-medium flex items-center gap-2">
+              <KeyRound className="h-4 w-4" />
+              Single sign-on
+              <span className="text-xs font-normal text-muted-foreground">optional</span>
+            </p>
+            <p className="text-xs text-muted-foreground">
+              {ssoConfig
+                ? `${preset?.label ?? ssoConfig.provider}: ${
+                    ssoConfig.enabled ? "enabled" : "saved, not enabled yet"
+                  }.`
+                : "Let admins sign in through your identity provider instead of sharing the Open Admin password."}
+            </p>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={onOpenSso}
+              data-testid="onboarding-sso-open"
+            >
+              {ssoConfig ? "Edit single sign-on" : "Set up single sign-on"}
+            </Button>
+          </div>
+
+          <div className="rounded-lg border p-4 space-y-2">
+            <p className="text-sm font-medium flex items-center gap-2">
+              <Download className="h-4 w-4" />
+              Configuration backup
+              <span className="text-xs font-normal text-muted-foreground">optional</span>
+            </p>
+            <p className="text-xs text-muted-foreground">
+              Export this setup to keep a copy or move it to another server.
+              The full export holds the key, so store it like a password.
+            </p>
             <Link
               href="/settings"
               className={cn(buttonVariants({ variant: "outline", size: "sm" }))}
             >
-              <Download />
-              Open configuration backup
+              Open App Settings
             </Link>
-            <a
-              href="/api/config/export"
-              download
-              className={cn(buttonVariants({ variant: "ghost", size: "sm" }))}
-            >
-              Download without keys or secrets
-            </a>
           </div>
         </div>
+
+        {tenant && (
+          <p className="text-xs text-muted-foreground">
+            Managing more than one Workspace?{" "}
+            {onAddTenant ? (
+              <>
+                <button
+                  type="button"
+                  className="rounded-sm underline outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/40"
+                  onClick={onAddTenant}
+                >
+                  Add another tenant
+                </button>{" "}
+                with its own key, or do it on the{" "}
+              </>
+            ) : (
+              <>Add the others, each with its own key, on the{" "}</>
+            )}
+            <Link href="/tenants" className="underline hover:text-foreground">
+              Tenants page
+            </Link>
+            .
+          </p>
+        )}
+
+        {works && (
+          <p className="flex items-center gap-1.5 text-xs text-success-fg">
+            <CheckCircle2 className="size-3.5 text-success" />
+            Setup is complete. You can leave this page.
+          </p>
+        )}
       </CardContent>
     </Card>
-  );
-}
-
-function StatusRow({
-  label,
-  ok,
-  loading,
-  detail,
-  optional = false,
-}: {
-  label: string;
-  ok: boolean;
-  loading: boolean;
-  detail: string;
-  /** Render a not-ok row as a neutral fact rather than a failure. */
-  optional?: boolean;
-}) {
-  return (
-    <div className="flex items-center justify-between">
-      <div className="flex items-center gap-2.5">
-        {loading ? (
-          <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
-        ) : ok ? (
-          <CheckCircle2 className="h-4 w-4 text-success" />
-        ) : (
-          <XCircle
-            className={`h-4 w-4 ${
-              optional ? "text-muted-foreground" : "text-danger"
-            }`}
-          />
-        )}
-        <span className="text-sm">{label}</span>
-      </div>
-      <span className="text-xs text-muted-foreground font-mono">{detail}</span>
-    </div>
-  );
-}
-
-function CommandSnippet({
-  label,
-  command,
-}: {
-  label: string;
-  command: string;
-}) {
-  return (
-    <div className="space-y-1">
-      <p className="text-[11px] uppercase tracking-wider font-semibold text-muted-foreground">
-        {label}
-      </p>
-      <div className="relative">
-        <pre className="text-xs sm:text-sm font-mono bg-muted rounded-lg p-3 pr-20 overflow-x-auto">
-          {command}
-        </pre>
-        <CopyButton value={command} className="absolute top-1.5 right-1.5" />
-      </div>
-    </div>
   );
 }

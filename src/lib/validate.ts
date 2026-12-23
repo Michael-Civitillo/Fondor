@@ -1,7 +1,7 @@
 /**
  * Strict input validation for values that flow into Workspace mutating calls.
  *
- * Goal: stop typos and malformed input from reaching the gws CLI / Admin SDK,
+ * Goal: stop typos and malformed input from reaching Google's APIs,
  * and provide a single trustworthy place to reject anything that doesn't look
  * like a real Google Workspace identifier.
  */
@@ -72,6 +72,7 @@ export class ValidationError extends Error {
 }
 
 import { existsSync, realpathSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 /**
@@ -87,18 +88,27 @@ import path from "node:path";
  * Rules: must be absolute (POSIX or Windows), must end in .json, no `..`
  * segments, no embedded NUL bytes, no control characters. If
  * GWS_CREDENTIALS_DIR is set, the path must live inside that directory.
+ *
+ * A leading `~` is the home folder of the account the server runs as, the
+ * way a shell reads it: people paste the path their terminal shows them.
+ *
+ * The messages are shown to the person filling in the form, so they say
+ * "key file path", not the name of the field in the request.
  */
 export function validateCredentialsFilePath(p: unknown): string {
   if (typeof p !== "string" || !p.trim()) {
-    throw new ValidationError("credentialsFile is required");
+    throw new ValidationError("A service account key file is required");
   }
-  const raw = p.trim();
+  let raw = p.trim();
   if (raw.includes("\0") || /[\r\n]/.test(raw)) {
-    throw new ValidationError("credentialsFile contains illegal characters");
+    throw new ValidationError("The key file path contains characters a path can't have");
+  }
+  if (raw === "~" || /^~[\\/]/.test(raw)) {
+    raw = path.join(os.homedir(), raw.slice(1));
   }
   if (!path.isAbsolute(raw)) {
     throw new ValidationError(
-      "credentialsFile must be an absolute path"
+      "The key file path must be the full path on the server, such as /srv/keys/key.json or C:\\keys\\key.json"
     );
   }
   // A network path (\\server\share\key.json, or a \\?\ device path): on
@@ -106,18 +116,18 @@ export function validateCredentialsFilePath(p: unknown): string {
   // offer it the signed-in user's credentials. A key belongs on this disk.
   if (/^[\\/]{2}/.test(raw)) {
     throw new ValidationError(
-      "credentialsFile must be on this computer's own disk, not a network path"
+      "The key file must be on the server's own disk, not a network path"
     );
   }
   // Reject `..` segments using either separator.
   if (raw.split(/[\\/]/).some((seg) => seg === "..")) {
     throw new ValidationError(
-      "credentialsFile must not contain `..` path segments"
+      "The key file path must not contain `..`"
     );
   }
   if (!raw.toLowerCase().endsWith(".json")) {
     throw new ValidationError(
-      "credentialsFile must point to a .json service-account key"
+      "The key file path must end in .json: a service account key is a JSON file"
     );
   }
   // Normalise to the OS-native form for consistent storage and the
@@ -132,7 +142,7 @@ export function validateCredentialsFilePath(p: unknown): string {
     };
     if (outside(allowedResolved, resolved)) {
       throw new ValidationError(
-        `credentialsFile must live under ${allowedDir} (set by GWS_CREDENTIALS_DIR)`
+        `The key file must be inside ${allowedDir} (set by GWS_CREDENTIALS_DIR)`
       );
     }
     // And where it really is: a link inside the folder can point anywhere.
@@ -142,7 +152,7 @@ export function validateCredentialsFilePath(p: unknown): string {
     const target = real(resolved) ?? (real(path.dirname(resolved)) ? path.join(real(path.dirname(resolved))!, path.basename(resolved)) : null);
     if (target !== null && outside(realDir, target)) {
       throw new ValidationError(
-        `credentialsFile must live under ${allowedDir} (set by GWS_CREDENTIALS_DIR); it is a link to somewhere else`
+        `The key file must be inside ${allowedDir} (set by GWS_CREDENTIALS_DIR); it is a link to somewhere else`
       );
     }
   }

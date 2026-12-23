@@ -207,7 +207,7 @@ export async function POST(req: NextRequest) {
         // file's content — the key gets relocated somewhere valid below.
         if (!rawPath || !credFiles.has(rawPath)) {
           const detail =
-            e instanceof ValidationError ? e.message : "invalid credentialsFile";
+            e instanceof ValidationError ? e.message : "the key file path is not valid";
           return NextResponse.json(
             { error: `Tenant "${name}": ${detail}` },
             { status: 400 }
@@ -248,6 +248,7 @@ export async function POST(req: NextRequest) {
         rawPath,
         credPath,
         adminEmail: (t.adminEmail as string).toLowerCase(),
+        ...(t.permissionSet === "audit" ? { permissionSet: "audit" as const } : {}),
         geminiApiKey:
           typeof t.geminiApiKey === "string" && t.geminiApiKey
             ? t.geminiApiKey

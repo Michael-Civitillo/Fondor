@@ -6,6 +6,8 @@
  * Components that only need types/colors should import from here.
  */
 
+import type { PermissionSet } from "./required-scopes";
+
 export const TENANT_COLORS = [
   "emerald",
   "blue",
@@ -23,6 +25,12 @@ export interface Tenant {
   color: TenantColor;
   credentialsFile: string;
   adminEmail: string;
+  /**
+   * Which list of Google permissions the tenant is set up with. Absent means
+   * the full list: every tenant made before the audits-only set existed. See
+   * required-scopes.ts.
+   */
+  permissionSet?: PermissionSet;
   /**
    * Server-only secret. Stored in tenants.json and read by the AI features.
    * Never serialise this to API responses — use PublicTenant for anything that

@@ -1,7 +1,18 @@
-import { REQUIRED_SCOPES } from "./required-scopes";
+import {
+  DIRECTORY_USER_READONLY_SCOPE,
+  DIRECTORY_USER_SCOPE,
+  normalisePermissionSet,
+  REQUIRED_SCOPES,
+  scopesForSet,
+  type PermissionSet,
+} from "./required-scopes";
 import { JWT } from "google-auth-library";
 import { readFileSync } from "fs";
 import type { Tenant } from "./tenant-types";
+import { diagnose, type DiagnosisKind } from "./connection-diagnosis";
+import { probeEnabledApis, type ApiProbe, type AdminRole } from "./admin-sdk";
+import { recordConnectionHealth } from "./connection-health";
+import { projectIdOfKey } from "./service-account-key";
 
 /**
  * Pre-flight check for a tenant's Domain-Wide Delegation configuration.
@@ -32,18 +43,40 @@ export interface PreflightResult {
   adminEmail: string;
   serviceAccountEmail: string | null;
   serviceAccountClientId: string | null;
+  /** The Google Cloud project the key belongs to, for links into its console. */
+  projectId: string | null;
+  /** The list this check was run against: the tenant's own. */
+  permissionSet: PermissionSet;
   results: ScopePreflightResult[];
+  /** The one cause behind the result, when there is one. */
+  diagnosis: DiagnosisKind;
+  /**
+   * Set when the tenant's directory permission was refused but the other
+   * set's was granted: Google has been given the other list, and the tenant
+   * should be switched to match it.
+   */
+  suggestedSet: PermissionSet | null;
+  /**
+   * One read per Google API the authorised permissions reach, to catch an
+   * API that is switched off in the key's project. Empty when only tokens
+   * were checked.
+   */
+  apis: ApiProbe[];
+  /** What Google says the admin address is; null when it wasn't asked or couldn't say. */
+  adminRole: AdminRole | null;
+  checkedAt: string;
 }
 
-/** Every scope Open Admin asks Google for, and no others. */
-export function usedScopes(): string[] {
-  return REQUIRED_SCOPES.map((s) => s.scope);
+/** Every scope Open Admin asks Google for on a set, and no others. */
+export function usedScopes(set: PermissionSet = "full"): string[] {
+  return scopesForSet(set).map((s) => s.scope);
 }
 
 interface ServiceAccountCreds {
   client_email?: string;
   private_key?: string;
   client_id?: string;
+  project_id?: string;
 }
 
 /**
@@ -237,12 +270,13 @@ export async function preflightTenantScopes(
   }
 
   const creds = readServiceAccount(tenant);
+  const permissionSet = normalisePermissionSet(tenant.permissionSet);
 
   // Run scope checks in parallel — Google's OAuth endpoint handles the
   // concurrency fine and the operator gets results in one round-trip's
   // worth of wall time rather than N.
   const results = await Promise.all(
-    REQUIRED_SCOPES.map(async ({ scope, label, feature }) => {
+    scopesForSet(permissionSet).map(async ({ scope, label, feature }) => {
       try {
         await mintToken(creds, tenant.adminEmail, scope);
         return {
@@ -264,12 +298,62 @@ export async function preflightTenantScopes(
     })
   );
 
+  const diagnosis = diagnose(results);
+
+  // The tenant says one list and Google may have been given the other. The
+  // two differ in the directory permission, so when the tenant's own was
+  // refused and the rest was not all refused for some other reason, ask for
+  // the other one: a yes means "switch this tenant", which is a far better
+  // answer than a red row.
+  let suggestedSet: PermissionSet | null = null;
+  const own = permissionSet === "audit" ? DIRECTORY_USER_READONLY_SCOPE : DIRECTORY_USER_SCOPE;
+  const other = permissionSet === "audit" ? DIRECTORY_USER_SCOPE : DIRECTORY_USER_READONLY_SCOPE;
+  const ownRefused = results.some(
+    (r) => r.scope === own && !r.authorized && /unauthorized_client/i.test(r.error ?? "")
+  );
+  if (ownRefused && (diagnosis === "missing" || diagnosis === "not-delegated")) {
+    try {
+      await mintToken(creds, tenant.adminEmail, other);
+      suggestedSet = permissionSet === "audit" ? "full" : "audit";
+    } catch {
+      // Not granted either: the rows above already say what is missing.
+    }
+  }
+
+  // As the setup guide reads it from the same file: the key's own word, or
+  // the project in the service account's address.
+  const projectId = projectIdOfKey(creds);
   return {
     adminEmail: tenant.adminEmail,
     serviceAccountEmail: creds.client_email ?? null,
     serviceAccountClientId: creds.client_id ?? null,
+    projectId,
+    permissionSet,
     results,
+    diagnosis,
+    suggestedSet,
+    apis: [],
+    adminRole: null,
+    checkedAt: new Date().toISOString(),
   };
+}
+
+/**
+ * The whole connection check: a token for every permission, then one small
+ * read through each Google API those permissions reach.
+ *
+ * Tokens only prove that the Admin console lists the scopes. They are issued
+ * just the same when the Gmail API is switched off in the key's project, or
+ * when the "admin" address is an ordinary user, and both of those are
+ * mistakes a first setup makes. The reads catch them here instead of on the
+ * first real operation. They change nothing.
+ */
+export async function checkConnection(tenant: Tenant): Promise<PreflightResult> {
+  const tokens = await preflightTenantScopes(tenant);
+  const granted = new Set(tokens.results.filter((r) => r.authorized).map((r) => r.scope));
+  if (granted.size === 0) return tokens;
+  const probed = await probeEnabledApis(tenant, granted);
+  return { ...tokens, apis: probed.apis, adminRole: probed.adminRole };
 }
 
 /**
@@ -280,6 +364,10 @@ export async function preflightTenantScopes(
  * onboarding pages ask for it on visit, so a few reloads would multiply into
  * dozens of outbound handshakes. Cache the answer briefly and coalesce
  * concurrent probes; `fresh` (the "Re-check" button) forces a real probe.
+ *
+ * Every real check is also written down (connection-health.ts), so the
+ * dashboard and the notice at the top of each page can say what the last one
+ * found without asking Google again.
  */
 const PREFLIGHT_CACHE_TTL_MS = 10_000;
 const preflightCache = new Map<string, { at: number; value: PreflightResult }>();
@@ -309,7 +397,7 @@ export async function preflightTenantScopesCached(
   // Keyed by what the check depends on, not only by tenant: pointing a
   // tenant at another key file or admin used to show the old key's result
   // until the cache ran out.
-  const key = `${tenant.id}|${tenant.credentialsFile}|${tenant.adminEmail.toLowerCase()}`;
+  const key = `${tenant.id}|${tenant.credentialsFile}|${tenant.adminEmail.toLowerCase()}|${normalisePermissionSet(tenant.permissionSet)}`;
   if (!opts.fresh) {
     const hit = preflightCache.get(key);
     if (hit && Date.now() - hit.at < PREFLIGHT_CACHE_TTL_MS) {
@@ -321,11 +409,22 @@ export async function preflightTenantScopesCached(
     const inFlight = preflightInFlight.get(key);
     if (inFlight) return { result: await inFlight, cached: true };
   }
-  const probe = preflightTenantScopes(tenant)
-    .then((value) => {
-      rememberPreflight(key, value);
-      return value;
-    })
+  const probe = checkConnection(tenant)
+    .then(
+      async (value) => {
+        rememberPreflight(key, value);
+        await recordConnectionHealth(tenant, { result: value });
+        return value;
+      },
+      async (e) => {
+        // A check that could not even start (no key at that path, say) is a
+        // finding too, and the one the dashboard most needs to show.
+        await recordConnectionHealth(tenant, {
+          error: e instanceof Error ? e.message : "The connection check failed",
+        });
+        throw e;
+      }
+    )
     .finally(() => {
       if (preflightInFlight.get(key) === probe) preflightInFlight.delete(key);
     });

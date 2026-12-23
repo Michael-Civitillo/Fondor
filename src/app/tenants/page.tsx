@@ -48,7 +48,17 @@ import {
   ScopePreflightPanel,
   type PreflightState,
 } from "@/components/scope-preflight-panel";
-import type { PreflightResult } from "@/lib/preflight";
+import {
+  KeyFileField,
+  keyRequestFields,
+  type KeyChoice,
+} from "@/components/key-file-field";
+import { runConnectionCheck } from "@/lib/connection-client";
+import {
+  PERMISSION_SETS,
+  scopesForSet,
+  type PermissionSet,
+} from "@/lib/required-scopes";
 
 interface TenantsState {
   tenants: Tenant[];
@@ -58,18 +68,30 @@ interface TenantsState {
 interface TenantForm {
   name: string;
   color: TenantColor;
-  credentialsFile: string;
+  /** The key: a file chosen here, or the path of one on the server. */
+  key: KeyChoice;
   adminEmail: string;
   geminiApiKey: string;
+  permissionSet: PermissionSet;
 }
 
 const defaultForm = (): TenantForm => ({
   name: "",
   color: "blue",
-  credentialsFile: "",
+  key: { kind: "none" },
   adminEmail: "",
   geminiApiKey: "",
+  permissionSet: "full",
 });
+
+/** What is wrong with the key part of a form, before it is sent. */
+function keyProblem(key: KeyChoice): string | null {
+  if (key.kind === "none") return "Choose the service account key file.";
+  if (key.kind === "path" && !key.path.trim()) {
+    return "Enter the path of the key file on the server, or upload the file.";
+  }
+  return null;
+}
 
 export default function TenantsPage() {
   const [state, setState] = useState<TenantsState>({
@@ -141,21 +163,12 @@ export default function TenantsPage() {
     void fetchTenants();
   }, [fetchTenants]);
 
-  function updateForm(
-    f: TenantForm,
-    setF: (v: TenantForm) => void,
-    key: keyof TenantForm,
-    value: string
-  ) {
-    setF({ ...f, [key]: value });
-  }
-
   async function handleAdd() {
     setError(null);
-    if (!form.name.trim()) return setError("Display name is required");
-    if (!form.credentialsFile.trim())
-      return setError("Service account JSON path is required");
-    if (!form.adminEmail.trim()) return setError("Admin email is required");
+    if (!form.name.trim()) return setError("Give the tenant a name.");
+    const problem = keyProblem(form.key);
+    if (problem) return setError(problem);
+    if (!form.adminEmail.trim()) return setError("Enter the admin email.");
 
     setSaving(true);
     try {
@@ -165,17 +178,22 @@ export default function TenantsPage() {
         body: JSON.stringify({
           name: form.name,
           color: form.color,
-          credentialsFile: form.credentialsFile,
           adminEmail: form.adminEmail,
           geminiApiKey: form.geminiApiKey || undefined,
+          permissionSet: form.permissionSet,
+          ...keyRequestFields(form.key),
         }),
       });
       const data = await res.json();
-      if (!res.ok) return setError(data.error ?? "Failed to add tenant");
+      if (!res.ok) return setError(data.error ?? "The tenant could not be added.");
       setAdding(false);
+      // Neither secret stays in page state once saved.
       setForm(defaultForm());
       load();
       notifyTenantsChanged();
+      // A new tenant is checked straight away, so a wrong address or a
+      // missing approval shows now and not on the first real operation.
+      if (typeof data?.tenant?.id === "string") void runPreflight(data.tenant.id);
     } catch {
       setError("Could not reach the server.");
     } finally {
@@ -185,10 +203,10 @@ export default function TenantsPage() {
 
   async function handleUpdate(id: string) {
     setError(null);
-    if (!editForm.name.trim()) return setError("Display name is required");
-    if (!editForm.credentialsFile.trim())
-      return setError("Service account JSON path is required");
-    if (!editForm.adminEmail.trim()) return setError("Admin email is required");
+    if (!editForm.name.trim()) return setError("Give the tenant a name.");
+    const problem = keyProblem(editForm.key);
+    if (problem) return setError(problem);
+    if (!editForm.adminEmail.trim()) return setError("Enter the admin email.");
 
     setSaving(true);
     try {
@@ -198,22 +216,52 @@ export default function TenantsPage() {
         body: JSON.stringify({
           name: editForm.name,
           color: editForm.color,
-          credentialsFile: editForm.credentialsFile,
           adminEmail: editForm.adminEmail,
           geminiApiKey: editForm.geminiApiKey || undefined,
+          permissionSet: editForm.permissionSet,
+          ...keyRequestFields(editForm.key),
         }),
       });
       const data = await res.json();
-      if (!res.ok) return setError(data.error ?? "Failed to update tenant");
+      if (!res.ok) return setError(data.error ?? "The changes could not be saved.");
+      const before = state.tenants.find((t) => t.id === id);
+      const connectionChanged =
+        !before ||
+        before.adminEmail !== data?.tenant?.adminEmail ||
+        before.credentialsFile !== data?.tenant?.credentialsFile ||
+        (before.permissionSet ?? "full") !== (data?.tenant?.permissionSet ?? "full");
       setEditingId(null);
       // Don't keep a saved key in page state.
       setEditForm(defaultForm());
       load();
       notifyTenantsChanged();
+      // Anything that changes how Open Admin reaches Google is checked again.
+      if (connectionChanged) void runPreflight(id);
     } catch {
       setError("Could not reach the server.");
     } finally {
       setSaving(false);
+    }
+  }
+
+  /** Google has authorised the other permission list: make the tenant match. */
+  async function switchPermissionSet(id: string, set: PermissionSet) {
+    setError(null);
+    try {
+      const res = await fetch(`/api/tenants/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ permissionSet: set }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        return setError(data.error ?? "The tenant could not be changed.");
+      }
+      load();
+      notifyTenantsChanged();
+      void runPreflight(id);
+    } catch {
+      setError("Could not reach the server.");
     }
   }
 
@@ -271,42 +319,18 @@ export default function TenantsPage() {
     }
   }
 
-  // `fresh` skips the server's short per-tenant cache. A retry means the
-  // operator just changed something in the Admin console and wants the real answer,
-  // not the one from ten seconds ago.
-  async function runPreflight(tenantId: string, fresh = false) {
+  // Always a real check: this runs when a tenant was just saved or when the
+  // operator asked for one, having changed something in the Admin console.
+  // The result is also what the dashboard and the page notices show.
+  async function runPreflight(tenantId: string) {
     setPreflightByTenant((prev) => ({ ...prev, [tenantId]: { kind: "loading" } }));
-    try {
-      const res = await fetch(
-        `/api/admin/preflight-scopes?tenantId=${encodeURIComponent(tenantId)}${
-          fresh ? "&fresh=1" : ""
-        }`,
-        { headers: { "x-tenant-id": tenantId } }
-      );
-      const json = await res.json();
-      if (!res.ok || !json.success) {
-        setPreflightByTenant((prev) => ({
-          ...prev,
-          [tenantId]: {
-            kind: "error",
-            message: json.error ?? "The scope check failed.",
-          },
-        }));
-        return;
-      }
-      setPreflightByTenant((prev) => ({
-        ...prev,
-        [tenantId]: { kind: "ok", data: json.data as PreflightResult },
-      }));
-    } catch {
-      setPreflightByTenant((prev) => ({
-        ...prev,
-        [tenantId]: {
-          kind: "error",
-          message: "Could not reach the server.",
-        },
-      }));
-    }
+    const outcome = await runConnectionCheck(tenantId);
+    setPreflightByTenant((prev) => ({
+      ...prev,
+      [tenantId]: outcome.ok
+        ? { kind: "ok", data: outcome.result }
+        : { kind: "error", message: outcome.error },
+    }));
   }
 
   function dismissPreflight(tenantId: string) {
@@ -322,11 +346,13 @@ export default function TenantsPage() {
     setEditForm({
       name: tenant.name,
       color: tenant.color,
-      credentialsFile: tenant.credentialsFile,
+      // The path it has now. Sent back unchanged, it is left as it is.
+      key: { kind: "path", path: tenant.credentialsFile, facts: null },
       adminEmail: tenant.adminEmail,
       // The key is never sent to the browser. Blank means "keep the existing
       // key"; the PUT route only overwrites it when a value is supplied.
       geminiApiKey: "",
+      permissionSet: tenant.permissionSet === "audit" ? "audit" : "full",
     });
     setError(null);
   }
@@ -405,9 +431,8 @@ export default function TenantsPage() {
                       <TenantFormFields
                         idPrefix="edit-tenant"
                         form={editForm}
-                        onChange={(key, val) =>
-                          updateForm(editForm, setEditForm, key, val)
-                        }
+                        onChange={setEditForm}
+                        editing
                         onSave={() => handleUpdate(tenant.id)}
                         onCancel={() => {
                           setEditingId(null);
@@ -439,6 +464,9 @@ export default function TenantsPage() {
                                 >
                                   Active
                                 </Badge>
+                              )}
+                              {tenant.permissionSet === "audit" && (
+                                <Badge variant="outline">Audits only</Badge>
                               )}
                             </div>
                             <p
@@ -483,14 +511,14 @@ export default function TenantsPage() {
                               else void runPreflight(tenant.id);
                             }}
                             disabled={preflight?.kind === "loading"}
-                            title="Check that every scope Open Admin needs is authorised in domain-wide delegation"
+                            title="Ask Google whether this tenant's key, admin address and permissions all work"
                           >
                             {preflight?.kind === "loading" ? (
                               <Loader2 className="animate-spin" />
                             ) : (
                               <ShieldCheck />
                             )}
-                            {preflight ? "Hide scopes" : "Test scopes"}
+                            {preflight ? "Hide check" : "Check connection"}
                           </Button>
                           <Button
                             variant="ghost"
@@ -517,7 +545,8 @@ export default function TenantsPage() {
                     {preflight && !isEditing && (
                       <ScopePreflightPanel
                         state={preflight}
-                        onRetry={() => void runPreflight(tenant.id, true)}
+                        onRetry={() => void runPreflight(tenant.id)}
+                        onSwitchSet={(set) => void switchPermissionSet(tenant.id, set)}
                       />
                     )}
                   </div>
@@ -533,9 +562,7 @@ export default function TenantsPage() {
                   <TenantFormFields
                     idPrefix="new-tenant"
                     form={form}
-                    onChange={(key, val) =>
-                      updateForm(form, setForm, key, val)
-                    }
+                    onChange={setForm}
                     onSave={handleAdd}
                     onCancel={() => {
                       setAdding(false);
@@ -570,7 +597,7 @@ export default function TenantsPage() {
           { label: "Display name", after: deleteTarget?.name ?? "" },
           { label: "Admin email", after: deleteTarget?.adminEmail ?? "" },
           {
-            label: "Service account JSON path",
+            label: "Key file (left on the server)",
             after: deleteTarget?.credentialsFile ?? "",
           },
         ]}
@@ -586,6 +613,7 @@ function TenantFormFields({
   idPrefix,
   form,
   onChange,
+  editing = false,
   onSave,
   onCancel,
   saving,
@@ -594,7 +622,9 @@ function TenantFormFields({
   /** Keeps field ids apart when the add and edit forms are both open. */
   idPrefix: string;
   form: TenantForm;
-  onChange: (key: keyof TenantForm, value: string) => void;
+  onChange: (next: TenantForm) => void;
+  /** True for a tenant that exists: its key starts as the path it has. */
+  editing?: boolean;
   onSave: () => void;
   onCancel: () => void;
   saving: boolean;
@@ -610,7 +640,7 @@ function TenantFormFields({
           <Input
             id={`${idPrefix}-name`}
             value={form.name}
-            onChange={(e) => onChange("name", e.target.value)}
+            onChange={(e) => onChange({ ...form, name: e.target.value })}
             placeholder="Production"
           />
         </div>
@@ -628,7 +658,7 @@ function TenantFormFields({
                 <button
                   key={color}
                   type="button"
-                  onClick={() => onChange("color", color)}
+                  onClick={() => onChange({ ...form, color })}
                   title={color}
                   aria-label={color}
                   aria-pressed={selected}
@@ -647,22 +677,16 @@ function TenantFormFields({
       </div>
 
       <div className="space-y-2">
-        <Label htmlFor={`${idPrefix}-creds`}>
-          Service account JSON path <span className="text-danger">*</span>
+        <Label id={`${idPrefix}-key`}>
+          Service account key <span className="text-danger">*</span>
         </Label>
-        <Input
-          id={`${idPrefix}-creds`}
-          value={form.credentialsFile}
-          onChange={(e) => onChange("credentialsFile", e.target.value)}
-          placeholder="/Users/me/key.json"
-          className="font-mono"
-          spellCheck={false}
-        />
-        <p className="text-xs text-muted-foreground">
-          The full path to the key file on this server, such as{" "}
-          <code className="font-mono">/Users/me/key.json</code> or{" "}
-          <code className="font-mono">C:\creds\key.json</code>.
-        </p>
+        <div role="group" aria-labelledby={`${idPrefix}-key`}>
+          <KeyFileField
+            value={form.key}
+            onChange={(key) => onChange({ ...form, key })}
+            startWithPath={editing}
+          />
+        </div>
       </div>
 
       <div className="space-y-2">
@@ -673,11 +697,52 @@ function TenantFormFields({
           id={`${idPrefix}-admin`}
           type="email"
           value={form.adminEmail}
-          onChange={(e) => onChange("adminEmail", e.target.value)}
+          onChange={(e) => onChange({ ...form, adminEmail: e.target.value })}
           placeholder="admin@yourdomain.com"
         />
         <p className="text-xs text-muted-foreground">
           The super admin account Open Admin acts as.
+        </p>
+      </div>
+
+      <div className="space-y-2">
+        <Label id={`${idPrefix}-set`}>Permissions</Label>
+        <div
+          role="radiogroup"
+          aria-labelledby={`${idPrefix}-set`}
+          className="grid gap-2 sm:grid-cols-2"
+        >
+          {PERMISSION_SETS.map((option) => {
+            const selected = form.permissionSet === option.id;
+            return (
+              <button
+                key={option.id}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                onClick={() => onChange({ ...form, permissionSet: option.id })}
+                className={cn(
+                  "flex flex-col justify-start rounded-lg border bg-card p-2.5 text-left outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/40",
+                  selected ? "border-primary bg-primary/5" : "hover:border-foreground/20"
+                )}
+              >
+                <span className="flex items-center justify-between gap-2 text-sm font-medium">
+                  {option.name}
+                  <span className="text-xs font-normal text-muted-foreground">
+                    {scopesForSet(option.id).length} permissions
+                  </span>
+                </span>
+                <span className="mt-0.5 block text-xs text-muted-foreground">
+                  {option.summary}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <p className="text-xs text-muted-foreground">
+          This has to match the list authorised for the service account in
+          Google. Saving checks the connection, and the check offers a link
+          that fills the list in.
         </p>
       </div>
 
@@ -694,7 +759,7 @@ function TenantFormFields({
           autoComplete="off"
           spellCheck={false}
           value={form.geminiApiKey}
-          onChange={(e) => onChange("geminiApiKey", e.target.value)}
+          onChange={(e) => onChange({ ...form, geminiApiKey: e.target.value })}
         />
         <p className="text-xs text-muted-foreground">
           Leave blank to keep the saved key. With none saved, the server&apos;s{" "}

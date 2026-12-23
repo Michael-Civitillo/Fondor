@@ -395,10 +395,13 @@ async function main() {
       (await get("/api/tenants", { headers: authed })).status === 200
     );
 
-    const statusRes = await get("/api/gws/status", { headers: authed });
-    const status = await statusRes.json();
-    check("status route reports the packaged build", status.packaged === true);
-    check("status route marks the CLI optional", status.required === false);
+    // The app once probed for Google's gws command-line tool and asked
+    // people to install it, though nothing used it. That route is gone, and
+    // with it the only place the server started another program.
+    check(
+      "the CLI status route no longer exists",
+      (await get("/api/gws/status", { headers: authed })).status === 404
+    );
 
     console.log("\nAssets Next expects you to copy");
     check("GET /logo.svg serves from public/", (await get("/logo.svg")).status === 200);
@@ -410,10 +413,19 @@ async function main() {
     }
 
     console.log("\nState lands in the data folder, not the app folder");
-    const created = await postJson(
+    // A tenant is only saved against a real service account key. Nothing
+    // here signs with it, so the key material is a placeholder.
+    const smokeKey = JSON.stringify({
+      type: "service_account",
+      project_id: "smoke-project",
+      client_email: "smoke@smoke-project.iam.gserviceaccount.com",
+      client_id: "100000000000000000001",
+      private_key: "-----BEGIN PRIVATE KEY-----\nc21va2U=\n-----END PRIVATE KEY-----\n",
+    });
+    const noSuchKey = await postJson(
       "/api/tenants",
       {
-        name: "Smoke Test",
+        name: "No Such Key",
         adminEmail: "admin@example.com",
         credentialsFile:
           process.platform === "win32" ? "C:\\smoke\\sa.json" : "/smoke/sa.json",
@@ -421,7 +433,39 @@ async function main() {
       },
       { origin: BASE, cookie }
     );
+    check(
+      "a tenant pointed at a key file that does not exist is refused",
+      noSuchKey.status === 400,
+      `status ${noSuchKey.status}`
+    );
+    const created = await postJson(
+      "/api/tenants",
+      {
+        name: "Smoke Test",
+        adminEmail: "admin@example.com",
+        keyFile: { name: "smoke-project-0123456789ab.json", content: smokeKey },
+        color: "blue",
+      },
+      { origin: BASE, cookie }
+    );
     check("a tenant can be created", created.status === 201, `status ${created.status}`);
+    const keyDir = path.join(root, "data", "credentials");
+    const storedKeys = fs.existsSync(keyDir)
+      ? fs.readdirSync(keyDir).filter((n) => n.endsWith(".json")).map((n) => path.join(keyDir, n))
+      : [];
+    check(
+      "the uploaded key is kept in the data folder",
+      storedKeys.length === 1 && fs.readFileSync(storedKeys[0], "utf-8") === smokeKey,
+      storedKeys.join(", ")
+    );
+    if (process.platform === "win32") {
+      skip("the stored key is private to its owner", "Windows protects it with the profile's permissions");
+    } else {
+      check(
+        "the stored key is private to its owner",
+        storedKeys.length === 1 && (fs.statSync(storedKeys[0]).mode & 0o777) === 0o600
+      );
+    }
     check(
       "tenants.json is in the data folder",
       fs.existsSync(path.join(root, "data", "tenants.json"))

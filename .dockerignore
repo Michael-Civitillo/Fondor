@@ -20,6 +20,7 @@ sso.json*
 app-config.json*
 delegation-sightings.json*
 security-check-history.json*
+connection-health.json*
 audit.log
 session-secret
 credentials

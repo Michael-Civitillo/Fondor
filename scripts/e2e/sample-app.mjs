@@ -68,7 +68,10 @@ try {
   const { post } = await signIn(app.base, args.password);
   // Two tenants, so the tenant switcher has something to switch between.
   for (const tenant of [
-    { name: "Example Corp", adminEmail: ADMIN, credentialsFile: keyFile, color: "blue" },
+    // A placeholder Gemini key, so the dashboard shows its AI command box as
+    // an install with a key would. Nothing here plays Gemini: a command typed
+    // into it gets an error.
+    { name: "Example Corp", adminEmail: ADMIN, credentialsFile: keyFile, color: "blue", geminiApiKey: "sample-key-not-a-real-one" },
     { name: "Example Sandbox", adminEmail: "admin@sandbox.example.com", credentialsFile: keyFile, color: "amber" },
   ]) {
     const made = await post("/api/tenants", tenant);

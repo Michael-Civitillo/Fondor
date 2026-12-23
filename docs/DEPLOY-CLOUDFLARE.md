@@ -264,12 +264,13 @@ no trailing slash).
 For the record, and for whoever picks it up later. Running Open Admin on
 Workers via [OpenNext](https://opennext.js.org/cloudflare) would need:
 
-1. A storage abstraction over the five file-backed stores (`tenants.json`,
-   `app-config.json`, `sso.json`, `audit.log`, imported keys), with KV or D1
+1. A storage abstraction over the file-backed stores (`tenants.json`,
+   `app-config.json`, `sso.json`, `connection-health.json`, `audit.log`,
+   uploaded and imported keys), with KV or D1
    and R2 implementations. The stores already share one JSON-store module, so
    the seam exists.
-2. Removing the `gws` status probe's `child_process` use (it's the CLI's only
-   remaining call site) or feature-flagging it off.
+2. ~~Removing the `gws` status probe's `child_process` use.~~ Done: the probe
+   is gone, and nothing in the app starts another program any more.
 3. Splitting or trimming the `googleapis` import to the per-API packages so
    route bundles fit Worker limits.
 4. Reworking mailbox export/import, which stream to and from files.
