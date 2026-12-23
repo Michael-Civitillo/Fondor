@@ -48,29 +48,34 @@ const logged = (mailbox: string) =>
 
 describe("an export somebody cancelled", () => {
   it("does not hold on to its turn", async () => {
-    fake.google.reset((call) => {
+    let cancel: (() => void) | null = null;
+    fake.google.reset(async (call) => {
       const path = call.url.pathname;
       if (path === "/gmail/v1/users/me/messages") return json({ messages: [{ id: "a" }, { id: "b" }] });
       if (path === "/gmail/v1/users/me/labels") return json({ labels: [] });
+      // The first message is in, large enough to be sent in pieces, and the
+      // second on its way.
+      if (path.endsWith("/b")) {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        cancel?.();
+      }
       return json({ id: path.split("/").pop(), raw: "UmF3".repeat(100_000) });
     });
-    // Gone while the page was being put together, four times over: there are
-    // two turns, and a fifth export would find both taken.
-    for (let i = 0; i < 4; i++) {
+    const ask = (signal?: AbortSignal) =>
+      exportPage(
+        new NextRequest("http://localhost:3000/api/admin/mailbox-export?user=carol@example.com", {
+          headers: { cookie },
+          signal,
+        })
+      );
+    // There are two turns, and nobody reads the answer to a cancelled request.
+    for (let i = 0; i < 3; i++) {
       const ac = new AbortController();
-      const request = new NextRequest("http://localhost:3000/api/admin/mailbox-export?user=carol@example.com", {
-        headers: { cookie },
-        signal: ac.signal,
-      });
-      const answer = exportPage(request);
-      setTimeout(() => ac.abort(), 5 + i);
-      const res = await answer;
-      assert.notEqual(res.status, 429);
-      if (res.status === 200) await res.body?.cancel();
+      cancel = () => ac.abort();
+      assert.equal((await ask(ac.signal)).status, 499);
     }
-    const res = await exportPage(
-      new NextRequest("http://localhost:3000/api/admin/mailbox-export?user=carol@example.com", { headers: { cookie } })
-    );
+    cancel = null;
+    const res = await ask();
     assert.equal(res.status, 200);
     assert.equal((await res.json()).data.messages.length, 2);
   });
