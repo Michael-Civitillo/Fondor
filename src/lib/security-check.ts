@@ -464,26 +464,122 @@ export function summariseAccess(scopes: readonly string[]): {
 }
 
 /**
+ * summariseAccess, remembered per scope list. For lists that are replaced
+ * rather than edited in place, which is how mergeAppGrants treats them: a
+ * scan re-reads every app's access on every page, and sorting compares each
+ * app many times over.
+ */
+const ACCESS_BY_SCOPE_LIST = new WeakMap<readonly string[], ReturnType<typeof summariseAccess>>();
+export function accessOf(scopes: readonly string[]): ReturnType<typeof summariseAccess> {
+  let access = ACCESS_BY_SCOPE_LIST.get(scopes);
+  if (!access) {
+    access = summariseAccess(scopes);
+    ACCESS_BY_SCOPE_LIST.set(scopes, access);
+  }
+  return access;
+}
+
+/** Whether `sorted` (ascending, by code unit) holds `value`. */
+function sortedHas(sorted: readonly string[], value: string): boolean {
+  let lo = 0;
+  let hi = sorted.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const at = sorted[mid];
+    if (at === value) return true;
+    if (at < value) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return false;
+}
+
+/**
+ * `incoming` folded into `sorted`, which is ascending and without repeats and
+ * stays so. Returns `sorted` itself when nothing was new, and a new list
+ * otherwise: the old one is never edited, so whoever holds it sees no change.
+ *
+ * The work is in proportion to the page, not to the list: only the additions
+ * are sorted, and when they all sort after what is there (the usual case,
+ * since Google lists accounts in address order) they are simply appended.
+ * Rebuilding and re-sorting the whole list for every page made an app that
+ * most of a large tenant uses cost more than the rest of the scan.
+ */
+function addSortedUnique(
+  sorted: string[],
+  incoming: readonly string[],
+  intern: (value: string) => string = (value) => value
+): string[] {
+  const fresh: string[] = [];
+  for (const value of incoming) {
+    if (!sortedHas(sorted, value)) fresh.push(intern(value));
+  }
+  if (fresh.length === 0) return sorted;
+  fresh.sort();
+  let kept = 1;
+  for (let i = 1; i < fresh.length; i++) {
+    if (fresh[i] !== fresh[kept - 1]) fresh[kept++] = fresh[i];
+  }
+  fresh.length = kept;
+  if (sorted.length === 0) return fresh;
+  if (fresh[0] > sorted[sorted.length - 1]) return sorted.concat(fresh);
+
+  const merged = new Array<string>(sorted.length + fresh.length);
+  let a = 0;
+  let b = 0;
+  let out = 0;
+  while (a < sorted.length && b < fresh.length) {
+    merged[out++] = sorted[a] < fresh[b] ? sorted[a++] : fresh[b++];
+  }
+  while (a < sorted.length) merged[out++] = sorted[a++];
+  while (b < fresh.length) merged[out++] = fresh[b++];
+  return merged;
+}
+
+/**
+ * One copy of each address per running total. Every page arrives as fresh
+ * JSON, so an account with thirty apps came as thirty separate strings; kept
+ * that way, a large tenant's app lists held the same addresses many times.
+ */
+const ADDRESS_POOL = new WeakMap<Map<string, AppGrant>, Map<string, string>>();
+
+/**
  * Fold one page of grants into the running total. Keyed by client id, which is
  * what identifies an app to Google: two apps can share a name, and one that
  * imitates a well-known name must not be merged into the real one.
+ *
+ * An app's `scopes` and `users` stay sorted and without repeats. Each is
+ * replaced by a new list when a page adds to it and left alone (the same
+ * list) when it doesn't; neither is ever edited in place.
  */
 export function mergeAppGrants(
   total: Map<string, AppGrant>,
   page: readonly AppGrant[]
 ): Map<string, AppGrant> {
+  let pool = ADDRESS_POOL.get(total);
+  if (!pool) {
+    pool = new Map();
+    ADDRESS_POOL.set(total, pool);
+  }
+  const addresses = pool;
+  const intern = (address: string): string => {
+    const known = addresses.get(address);
+    if (known !== undefined) return known;
+    addresses.set(address, address);
+    return address;
+  };
+
   for (const grant of page) {
     const existing = total.get(grant.clientId);
     if (!existing) {
       total.set(grant.clientId, {
         ...grant,
-        scopes: [...new Set(grant.scopes)].sort(),
-        users: [...new Set(grant.users)].sort(),
+        scopes: addSortedUnique([], grant.scopes),
+        users: addSortedUnique([], grant.users, intern),
       });
       continue;
     }
-    existing.scopes = [...new Set([...existing.scopes, ...grant.scopes])].sort();
-    existing.users = [...new Set([...existing.users, ...grant.users])].sort();
+    existing.scopes = addSortedUnique(existing.scopes, grant.scopes);
+    existing.users = addSortedUnique(existing.users, grant.users, intern);
     existing.anonymous = existing.anonymous || grant.anonymous;
     existing.nativeApp = existing.nativeApp || grant.nativeApp;
     if (!existing.name && grant.name) existing.name = grant.name;
@@ -494,10 +590,47 @@ export function mergeAppGrants(
 /** Most access first, then most people, then by name. */
 export function compareApps(a: AppGrant, b: AppGrant): number {
   return (
-    LEVEL_RANK[summariseAccess(b.scopes).level] - LEVEL_RANK[summariseAccess(a.scopes).level] ||
+    LEVEL_RANK[accessOf(b.scopes).level] - LEVEL_RANK[accessOf(a.scopes).level] ||
     b.users.length - a.users.length ||
     a.name.localeCompare(b.name)
   );
+}
+
+/**
+ * `incoming` merged into `sorted` under `compare`, as a new list. `sorted`
+ * must already be in that order. Sorting only the page and merging costs one
+ * pass over the list; re-sorting everything found so far on every page of a
+ * scan is what made a tenant with many findings stutter.
+ */
+export function mergeSorted<T>(
+  sorted: readonly T[],
+  incoming: readonly T[],
+  compare: (a: T, b: T) => number
+): T[] {
+  if (incoming.length === 0) return sorted.slice();
+  const fresh = [...incoming].sort(compare);
+  if (sorted.length === 0) return fresh;
+
+  // Everything that sorts ahead of the first newcomer is copied as it stands,
+  // so a page whose findings all belong at the end costs a few comparisons
+  // and a copy. `<=` throughout keeps what was found first ahead of an equal
+  // newcomer, as a stable sort of the two lists together would.
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (compare(sorted[mid], fresh[0]) <= 0) lo = mid + 1;
+    else hi = mid;
+  }
+  const merged = sorted.slice(0, lo);
+  let a = lo;
+  let b = 0;
+  while (a < sorted.length && b < fresh.length) {
+    merged.push(compare(sorted[a], fresh[b]) <= 0 ? sorted[a++] : fresh[b++]);
+  }
+  while (a < sorted.length) merged.push(sorted[a++]);
+  while (b < fresh.length) merged.push(fresh[b++]);
+  return merged;
 }
 
 // ---------------------------------------------------------------------------
@@ -700,7 +833,7 @@ export const findingKey = {
     `idle${thresholdDays}|${f.user}`,
   forwarding: (f: ForwardingFinding) => `fwd|${f.user}|${f.kind}|${f.target}`,
   /** Includes how far the app reaches, so one that gains access counts as new. */
-  app: (app: AppGrant) => `app|${app.clientId}|${summariseAccess(app.scopes).level}`,
+  app: (app: AppGrant) => `app|${app.clientId}|${accessOf(app.scopes).level}`,
   /** Includes the time of the change, so every grant or removal is new once. */
   delegation: (client: DelegatedClient) =>
     `dwd|${client.clientId}|${client.status}|${client.lastChange}`,

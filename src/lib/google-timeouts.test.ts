@@ -1,0 +1,128 @@
+/**
+ * The per-call timeout on Google requests is a timer that is cleared when the
+ * call ends. (The client library's own runs its full length after every call
+ * and keeps the request that made it in memory until it fires.)
+ */
+import assert from "node:assert/strict";
+import { before, beforeEach, describe, it, mock } from "node:test";
+import { listExternallySharedFiles, listUsers } from "./admin-sdk";
+import type { Tenant } from "./tenant-types";
+import { installFakeGoogle, json } from "./test-support/fake-google";
+
+const fake = installFakeGoogle();
+let tenant: Tenant;
+
+/** The signal each request to Google was sent with, in order. */
+let signals: AbortSignal[] = [];
+/** How many of the next API requests get no answer until their signal aborts. */
+let unanswered = 0;
+/** Only requests to a path containing this are noted and left unanswered. */
+let watched = "";
+
+before(() => {
+  tenant = fake.tenant();
+  // Around the stand-in's fetch: note each request's signal, and leave some
+  // requests hanging the way a stalled connection does.
+  const w = (globalThis as unknown as { window: { fetch: typeof fetch } }).window;
+  const answer = w.fetch;
+  w.fetch = ((input: RequestInfo | URL, init: RequestInit = {}) => {
+    const ours = !String(input).includes("/token") && String(input).includes(watched);
+    if (ours && init.signal) signals.push(init.signal);
+    if (ours && unanswered > 0) {
+      unanswered--;
+      return new Promise<Response>((_, reject) => {
+        init.signal?.addEventListener("abort", () =>
+          reject(Object.assign(new Error("The operation was aborted."), { name: "AbortError" }))
+        );
+      });
+    }
+    return answer(input, init);
+  }) as typeof fetch;
+});
+
+beforeEach(() => {
+  signals = [];
+  unanswered = 0;
+  watched = "/users";
+  fake.google.reset((call) => {
+    if (call.url.pathname.endsWith("/users")) {
+      return json({ users: [{ primaryEmail: "alice@example.com", name: { fullName: "Alice" } }] });
+    }
+    if (call.url.pathname.endsWith("/customer/my_customer/domains")) {
+      return json({ domains: [{ domainName: "example.com", isPrimary: true, verified: true }] });
+    }
+    if (call.url.pathname === "/drive/v3/files") return json({ files: [] });
+    return undefined;
+  });
+});
+
+/** Let promise callbacks and I/O callbacks that are already due run. */
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+describe("the timeout on a call to Google", () => {
+  it("is cancelled once the call has been answered", async () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const result = await listUsers(tenant);
+      assert.equal(result.users.length, 1);
+      assert.equal(signals.length, 1);
+      // Long past any timeout: a timer left running would abort the signal now.
+      mock.timers.tick(10 * 60_000);
+      await settle();
+      assert.equal(signals[0].aborted, false);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it("still ends a call that gets no answer", async () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      unanswered = 1;
+      // Settled either way; looked at below.
+      const call = listUsers(tenant).then(
+        () => "answered",
+        (e: Error) => e.message
+      );
+      for (let i = 0; i < 50 && signals.length === 0; i++) await settle();
+      assert.equal(signals.length, 1);
+
+      mock.timers.tick(29_999);
+      await settle();
+      assert.equal(signals[0].aborted, false, "not before the timeout");
+      mock.timers.tick(1);
+      await settle();
+      assert.equal(signals[0].aborted, true, "at the timeout");
+      assert.equal((signals[0].reason as Error).name, "TimeoutError");
+      // The same failure the library's own timer produced: an aborted request.
+      assert.match(await call, /aborted/i);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it("gives way to the caller's own cancellation, and lets go of the caller's signal", async () => {
+    // The Drive request, which is the one sent with the caller's signal.
+    watched = "/drive/v3/files";
+    unanswered = 1;
+    const caller = new AbortController();
+    const removed: string[] = [];
+    const remove = caller.signal.removeEventListener.bind(caller.signal);
+    caller.signal.removeEventListener = ((type: string, ...rest: unknown[]) => {
+      removed.push(type);
+      return (remove as (...args: unknown[]) => void)(type, ...rest);
+    }) as typeof caller.signal.removeEventListener;
+
+    const scan = listExternallySharedFiles(tenant, "alice@example.com", undefined, {
+      signal: caller.signal,
+    });
+    for (let i = 0; i < 50 && signals.length === 0; i++) await settle();
+    assert.equal(signals.length, 1);
+    assert.notEqual(signals[0], caller.signal, "the request has its own signal");
+    caller.abort();
+    await assert.rejects(scan);
+    await settle();
+    assert.equal(signals[0].aborted, true);
+    assert.ok(removed.includes("abort"), "the listener on the caller's signal was removed");
+  });
+});

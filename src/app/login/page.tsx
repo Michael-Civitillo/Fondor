@@ -112,6 +112,7 @@ function LoginInner() {
       <div className="w-full max-w-sm">
         <div className="mb-6 flex flex-col items-center text-center">
           <span className="rgb-glow rounded-xl" style={logoGlow}>
+            <span className="rgb-glow-aura" aria-hidden="true" />
             <Image
               src="/logo.svg"
               alt="Fondor Open Admin"

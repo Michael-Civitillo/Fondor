@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useLiveList } from "@/lib/use-live-list";
 import {
   Card,
   CardContent,
@@ -147,7 +148,10 @@ export default function Signatures() {
   const [recipientsText, setRecipientsText] = useState("");
   const [loadingEveryone, setLoadingEveryone] = useState(false);
   const [recipientsNote, setRecipientsNote] = useState<Feedback | null>(null);
-  const [rows, setRows] = useState<Row[]>([]);
+  // One row per mailbox, written by the run's workers and shown a few times
+  // a second (see useLiveList). Each mailbox used to copy and re-render the
+  // whole list twice, which at 2,000 mailboxes outweighed the run itself.
+  const { items: rows, reset: resetRows, patch: patchRow, flush: flushRows } = useLiveList<Row>();
   const [confirmOpen, setConfirmOpen] = useState(false);
   // Why a run could not start, shown in the dialog that asked for it.
   const [dialogError, setDialogError] = useState<string | null>(null);
@@ -178,7 +182,7 @@ export default function Signatures() {
     setPreviewing(false);
     setRecipientsText("");
     setRecipientsNote(null);
-    setRows([]);
+    resetRows([]);
     setRan(false);
     setRunning(false);
     setStopping(false);
@@ -187,7 +191,7 @@ export default function Signatures() {
     setDialogError(null);
     setLoadingEveryone(false);
     return () => abortRef.current?.abort();
-  }, [tenantId]);
+  }, [tenantId, resetRows]);
 
   const problem = useMemo(() => templateProblem(template), [template]);
   const recipients = useMemo(() => parseRecipients(recipientsText), [recipientsText]);
@@ -279,7 +283,7 @@ export default function Signatures() {
         pageToken = result.data.nextPageToken;
       } while (pageToken);
       setRecipientsText(found.join("\n"));
-      setRows([]);
+      resetRows([]);
       setRan(false);
       setRecipientsNote({
         type: "info",
@@ -317,9 +321,9 @@ export default function Signatures() {
     setConfirmOpen(false);
     setRunning(true);
     setRan(false);
-    setRows(users.map((user) => ({ user, status: "pending" })));
+    const runRows = resetRows(users.map((user): Row => ({ user, status: "pending" })));
     const set = (i: number, patch: Partial<Row>) =>
-      setRows((prev) => prev.map((r, idx) => (idx === i ? { ...r, ...patch } : r)));
+      patchRow(runRows, i, (r) => ({ ...r, ...patch }));
     const live = () => !ac.signal.aborted && tenantIdRef.current === pinnedTenantId;
 
     const applyOne = async (i: number) => {
@@ -377,6 +381,8 @@ export default function Signatures() {
       );
       if (tenantIdRef.current === pinnedTenantId) setRan(true);
     } finally {
+      // The last few outcomes, together with the run ending.
+      flushRows();
       setRunning(false);
       setStopping(false);
     }
@@ -416,7 +422,13 @@ export default function Signatures() {
     ]);
   }
 
-  const count = (s: RowStatus) => rows.filter((r) => r.status === s).length;
+  // Counted once per change to the rows, not once per status per render.
+  const counts = useMemo(() => {
+    const by: Partial<Record<RowStatus, number>> = {};
+    for (const r of rows) by[r.status] = (by[r.status] ?? 0) + 1;
+    return by;
+  }, [rows]);
+  const count = (s: RowStatus) => counts[s] ?? 0;
   const n = recipients.users.length;
   const canApply = !problem && !recipientsProblem && n > 0 && !running && !loadingEveryone;
 

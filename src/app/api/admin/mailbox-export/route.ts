@@ -7,6 +7,7 @@ import { audit } from "@/lib/audit";
 import { actorFromRequest } from "@/lib/session";
 import { acquireSlot, BusyError } from "@/lib/concurrency";
 import { errorStatusFor } from "@/lib/api-errors";
+import { exportPageResponse } from "@/lib/mailbox-export-response";
 
 // When each (tenant, operator, mailbox) export was last written to the audit
 // log. The log records who read whose mail. Every request that starts an
@@ -65,8 +66,8 @@ export async function GET(request: NextRequest) {
 
   let release: (() => void) | null = null;
   try {
-    // A page holds up to 16 MiB of raw base64 message data and serialising the
-    // response roughly doubles that, so a couple of parallel exports can own a
+    // A page holds up to 16 MiB of raw base64 message data by budget, and more
+    // when large messages land together, so a few parallel exports can own a
     // small host's heap. 2 because the export client walks pages strictly
     // sequentially — one operator never trips it — and it still leaves room for
     // a second operator or a retry issued right after a cancel.
@@ -152,7 +153,9 @@ export async function GET(request: NextRequest) {
       });
     }
 
-    return NextResponse.json({ success: true, data: result });
+    // Written out a piece at a time: one JSON document for a page this size
+    // would be held three times over (see mailbox-export-response).
+    return exportPageResponse(result);
   } catch (e) {
     if (e instanceof BusyError) {
       return NextResponse.json(

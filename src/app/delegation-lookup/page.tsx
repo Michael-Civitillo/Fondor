@@ -33,6 +33,9 @@ import {
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
 import { cn } from "@/lib/utils";
 
+/** Mailboxes that couldn't be checked, listed by name; the rest are counted. */
+const UNSCANNED_SHOWN = 500;
+
 interface DelegateInfo {
   primaryEmail: string;
   fullName: string;
@@ -738,12 +741,17 @@ export default function DelegationLookup() {
               </Button>
               {showUnscanned && (
                 <ul className="space-y-1 text-xs">
-                  {unscanned.map((u) => (
+                  {unscanned.slice(0, UNSCANNED_SHOWN).map((u) => (
                     <li key={u.owner} className="flex flex-wrap gap-x-2">
                       <span className="font-medium">{u.owner}</span>
                       <span className="text-muted-foreground">{u.error}</span>
                     </li>
                   ))}
+                  {unscanned.length > UNSCANNED_SHOWN && (
+                    <li className="text-muted-foreground">
+                      and {(unscanned.length - UNSCANNED_SHOWN).toLocaleString()} more
+                    </li>
+                  )}
                 </ul>
               )}
             </CardContent>

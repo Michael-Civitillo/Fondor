@@ -129,6 +129,7 @@ function Brand() {
   return (
     <>
       <span className="rgb-glow shrink-0 rounded-[10px]" style={logoGlow}>
+        <span className="rgb-glow-aura" aria-hidden="true" />
         <Image
           src="/logo.svg"
           alt=""

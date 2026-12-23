@@ -253,6 +253,55 @@ function keyFingerprint(creds: ServiceAccountCreds): string {
   return fp;
 }
 
+/**
+ * Make this client's per-call `timeout` a timer that is cleared the moment
+ * the call ends, instead of the Google client library's own.
+ *
+ * The library turns `timeout` into `AbortSignal.timeout()` joined to the
+ * caller's signal with `AbortSignal.any()`. Neither is ever cancelled: the
+ * timer runs its full length (30 seconds, minutes for mail) after a call that
+ * took a fraction of a second, and while it waits it keeps alive everything
+ * the request that made it was holding: its response object, the compression
+ * stream, the framework's per-request caches. A scan that makes a hundred
+ * requests a second therefore carried the last three thousand of them in
+ * memory at all times, well over 100 MB that grew with how fast the tenant
+ * was being read.
+ *
+ * The outcome of a call is unchanged. A timeout still aborts the request and
+ * reaches withGoogleRetry as the same unanswered call it was before, and the
+ * caller's own signal still cancels it.
+ */
+function withPromptTimeouts(auth: JWT): JWT {
+  const transporter = auth.transporter;
+  const send = transporter.request.bind(transporter);
+  type Options = NonNullable<Parameters<typeof send>[0]>;
+  const request = async (opts: Options = {} as Options) => {
+    const timeout = opts.timeout;
+    if (!timeout) return send(opts);
+    const upstream = opts.signal ?? undefined;
+    if (upstream?.aborted) return send({ ...opts, timeout: undefined });
+
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () =>
+        controller.abort(
+          new DOMException("The operation was aborted due to timeout", "TimeoutError")
+        ),
+      timeout
+    );
+    const onUpstreamAbort = () => controller.abort(upstream?.reason);
+    upstream?.addEventListener("abort", onUpstreamAbort, { once: true });
+    try {
+      return await send({ ...opts, timeout: undefined, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+      upstream?.removeEventListener("abort", onUpstreamAbort);
+    }
+  };
+  transporter.request = request as typeof transporter.request;
+  return auth;
+}
+
 function buildAuth(tenant: Tenant | null, subject: string, scopes: string[]) {
   const credFile =
     tenant?.credentialsFile ||
@@ -280,12 +329,14 @@ function buildAuth(tenant: Tenant | null, subject: string, scopes: string[]) {
     return cached;
   }
 
-  const jwt = new JWT({
-    email: creds.client_email,
-    key: creds.private_key,
-    scopes,
-    subject,
-  });
+  const jwt = withPromptTimeouts(
+    new JWT({
+      email: creds.client_email,
+      key: creds.private_key,
+      scopes,
+      subject,
+    })
+  );
   // Bound the cache. A rotation or new subject/scope set adds keys; evict the
   // oldest insertion when we exceed the cap so it can't grow without limit.
   if (jwtCache.size >= JWT_CACHE_MAX) {

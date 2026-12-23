@@ -37,6 +37,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { tfetch, useCurrentTenant, tenantPinProblem } from "@/lib/tenant-client";
+import { useLiveList } from "@/lib/use-live-list";
 import { googleLink } from "@/lib/google-links";
 import { SharedDrivesAudit } from "./shared-drives";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
@@ -83,6 +84,22 @@ const UNREAD_KEEP = 50;
 /** Users with nothing found shown before the rest are folded away. */
 const CLEAN_ROWS_SHOWN = 50;
 
+/**
+ * Users still queued (or cancelled before their turn) listed by name. The rest
+ * are counted in one line: a large tenant starts with every user queued, and a
+ * card for each of them made the page slower than the scan.
+ */
+const QUEUED_ROWS_SHOWN = 20;
+
+/** User cards on screen at once, and how many more each "show more" adds. */
+const USER_CARDS_STEP = 200;
+
+/** Flagged files listed under one user before the rest are asked for. */
+const FILE_ROWS_STEP = 100;
+
+/** How often a tenant-wide scan's progress is put on screen. */
+const PROGRESS_FLUSH_MS = 200;
+
 /** Scanned, with nothing flagged and nothing left unread or cut short. */
 function isCleanOutcome(p: PerUserOutcome): boolean {
   return (
@@ -91,6 +108,28 @@ function isCleanOutcome(p: PerUserOutcome): boolean {
     (p.unreadableCount ?? 0) === 0 &&
     !p.truncated
   );
+}
+
+/** Every count the tenant-wide header shows, in one pass over the results. */
+function summariseOutcomes(perUser: PerUserOutcome[]) {
+  let done = 0;
+  let errored = 0;
+  let flaggedFiles = 0;
+  let flaggedUsers = 0;
+  let truncatedUsers = 0;
+  let unreadFiles = 0;
+  let clean = 0;
+  for (const p of perUser) {
+    const files = p.files?.length ?? 0;
+    if (p.status === "done") done++;
+    else if (p.status === "error") errored++;
+    flaggedFiles += files;
+    if (files > 0) flaggedUsers++;
+    if (p.truncated) truncatedUsers++;
+    unreadFiles += p.unreadableCount ?? 0;
+    if (isCleanOutcome(p)) clean++;
+  }
+  return { done, errored, flaggedFiles, flaggedUsers, truncatedUsers, unreadFiles, clean };
 }
 
 interface UserListItem {
@@ -445,16 +484,29 @@ export default function SharingAudit() {
   const [singleSelected, setSingleSelected] = useState<Set<string>>(
     () => new Set()
   );
+  // Flagged files on screen for the single-user result; grows on request.
+  const [singleFileLimit, setSingleFileLimit] = useState(FILE_ROWS_STEP);
 
   // Tenant-wide state
   const [tenantLoading, setTenantLoading] = useState(false);
-  const [perUser, setPerUser] = useState<PerUserOutcome[]>([]);
+  // The scan's results. Workers write them by index and the page shows them
+  // a few times a second (see useLiveList): a scan of n users costs a few
+  // copies of the list a second rather than 2n of them.
+  const {
+    items: perUser,
+    reset: resetPerUser,
+    patch: patchPerUser,
+    flush: flushPerUser,
+    current: livePerUser,
+  } = useLiveList<PerUserOutcome>(PROGRESS_FLUSH_MS);
   const [tenantUserCount, setTenantUserCount] = useState<number | null>(null);
   // Said when a tenant-wide scan had nobody to scan.
   const [tenantNote, setTenantNote] = useState<string | null>(null);
   // Users with nothing found are folded away on a large tenant: thousands of
   // "0 flagged" rows made the page slow and the findings hard to see.
   const [showClean, setShowClean] = useState(false);
+  // How many user cards are on screen; grows by USER_CARDS_STEP on request.
+  const [cardLimit, setCardLimit] = useState(USER_CARDS_STEP);
   // Per-user-result selection map keyed by userIndex — kept sparse so a switch
   // back to a tenant-wide scan after a single audit doesn't leak old picks.
   const [tenantSelected, setTenantSelected] = useState<
@@ -514,14 +566,16 @@ export default function SharingAudit() {
     exportAbortRef.current?.abort();
     setSingleResult(null);
     setSingleSelected(new Set());
-    setPerUser([]);
+    // A new list, so a scan still winding down for the old tenant has
+    // nowhere to write.
+    resetPerUser([]);
     setTenantSelected({});
     setCollapsedUsers(new Set());
     setTenantUserCount(null);
     setRevokeTarget(null);
     setRevokeNotice(null);
     setError(null);
-  }, [tenantId]);
+  }, [tenantId, resetPerUser]);
 
   // Which permission categories to strip on the next revoke. All on by default
   // because the most common workflow is a full lockdown.
@@ -628,11 +682,12 @@ export default function SharingAudit() {
     setError(null);
     setSingleResult(null);
     setSingleSelected(new Set());
+    setSingleFileLimit(FILE_ROWS_STEP);
     setRevokeNotice(null);
     // Clear any prior tenant-wide scan state. The single-user results card only
     // renders when perUser is empty, so without this a single-user audit run
     // after a tenant-wide scan would appear to do nothing.
-    setPerUser([]);
+    resetPerUser([]);
     setTenantSelected({});
     setTenantUserCount(null);
     singleCancelRef.current = false;
@@ -761,9 +816,10 @@ export default function SharingAudit() {
     setTenantNote(null);
     setSingleResult(null);
     setSingleSelected(new Set());
-    setPerUser([]);
+    resetPerUser([]);
     setTenantSelected({});
     setCollapsedUsers(new Set());
+    setCardLimit(USER_CARDS_STEP);
     setTenantUserCount(null);
     setRevokeNotice(null);
     cancelRef.current = false;
@@ -809,18 +865,15 @@ export default function SharingAudit() {
         user: u.primaryEmail,
         status: "pending",
       }));
-      setPerUser(seeded);
+      resetPerUser(seeded);
       setTenantUserCount(targets.length);
 
-      // Scan one user; every state update is functional, so completions from
-      // the workers below can interleave without clobbering each other.
+      // Scan one user. Outcomes are written into the live list by index, so
+      // completions from the workers below can interleave without clobbering
+      // each other, and the page re-renders on a timer, not per user.
       const scanOne = async (i: number) => {
         const target = targets[i];
-        setPerUser((prev) =>
-          prev.map((p, idx) =>
-            idx === i ? { ...p, status: "running" } : p
-          )
-        );
+        patchPerUser(seeded, i, (p) => ({ ...p, status: "running" }));
 
         try {
           const res = await tfetch(
@@ -831,49 +884,33 @@ export default function SharingAudit() {
           const data = await res.json();
           if (data.success) {
             const r: AuditResult = data.data;
-            setPerUser((prev) =>
-              prev.map((p, idx) =>
-                idx === i
-                  ? {
-                      ...p,
-                      status: "done",
-                      scannedFiles: r.scannedFiles,
-                      truncated: r.truncated,
-                      files: r.files,
-                      unreadable: r.unreadable ?? [],
-                      unreadableCount: r.unreadableCount ?? 0,
-                    }
-                  : p
-              )
-            );
+            patchPerUser(seeded, i, (p) => ({
+              ...p,
+              status: "done",
+              scannedFiles: r.scannedFiles,
+              truncated: r.truncated,
+              files: r.files,
+              unreadable: r.unreadable ?? [],
+              unreadableCount: r.unreadableCount ?? 0,
+            }));
           } else {
-            setPerUser((prev) =>
-              prev.map((p, idx) =>
-                idx === i
-                  ? {
-                      ...p,
-                      status: "error",
-                      error:
-                        (data.error || "Audit failed") +
-                        // Google may refuse to act as a suspended account at
-                        // all, which its error doesn't say.
-                        (target.suspended
-                          ? " (This account is suspended, and Google may not let Open Admin act as a suspended account.)"
-                          : ""),
-                    }
-                  : p
-              )
-            );
+            patchPerUser(seeded, i, (p) => ({
+              ...p,
+              status: "error",
+              error:
+                (data.error || "Audit failed") +
+                // Google may refuse to act as a suspended account at
+                // all, which its error doesn't say.
+                (target.suspended
+                  ? " (This account is suspended, and Google may not let Open Admin act as a suspended account.)"
+                  : ""),
+            }));
           }
         } catch {
-          setPerUser((prev) =>
-            prev.map((p, idx) =>
-              idx === i
-                ? cancelRef.current
-                  ? { ...p, status: "skipped" }
-                  : { ...p, status: "error", error: "Could not reach the server." }
-                : p
-            )
+          patchPerUser(seeded, i, (p) =>
+            cancelRef.current
+              ? { ...p, status: "skipped" }
+              : { ...p, status: "error", error: "Could not reach the server." }
           );
         }
       };
@@ -895,12 +932,10 @@ export default function SharingAudit() {
           worker
         )
       );
-      if (cancelRef.current) {
-        setPerUser((prev) =>
-          prev.map((p) =>
-            p.status === "pending" ? { ...p, status: "skipped" } : p
-          )
-        );
+      if (cancelRef.current && livePerUser() === seeded) {
+        for (let i = 0; i < seeded.length; i++) {
+          if (seeded[i].status === "pending") seeded[i] = { ...seeded[i], status: "skipped" };
+        }
       }
     } catch {
       // Without this catch a network failure during user enumeration escaped
@@ -911,6 +946,8 @@ export default function SharingAudit() {
         setError("Could not reach the server.");
       }
     } finally {
+      // Show the last few outcomes now rather than on the next timer tick.
+      flushPerUser();
       setTenantLoading(false);
     }
   };
@@ -1123,15 +1160,13 @@ export default function SharingAudit() {
         });
       } else {
         const idx = revokeTarget.scope.userIndex;
-        setPerUser((prev) =>
-          prev.map((p, i) =>
-            i === idx
-              ? {
-                  ...p,
-                  files: updateFiles(p.files ?? []),
-                }
-              : p
-          )
+        // Through the live list, so a scan still running can't write the
+        // revoked files back on its next flush.
+        patchPerUser(
+          livePerUser(),
+          idx,
+          (p) => ({ ...p, files: updateFiles(p.files ?? []) }),
+          true
         );
         setTenantSelected((prev) => {
           const cur = new Set(prev[idx] ?? []);
@@ -1217,22 +1252,43 @@ export default function SharingAudit() {
   // Derived
   // -------------------------------------------------------------------------
 
-  const cleanCount = perUser.filter(isCleanOutcome).length;
+  // One pass per flush of the results; these were seven passes on every
+  // render, including renders that had nothing to do with the scan.
+  const tenantSummary = useMemo(
+    () => (perUser.length === 0 ? null : summariseOutcomes(perUser)),
+    [perUser]
+  );
+  const cleanCount = tenantSummary?.clean ?? 0;
 
-  const tenantSummary = (() => {
-    if (perUser.length === 0) return null;
-    const done = perUser.filter((p) => p.status === "done").length;
-    const errored = perUser.filter((p) => p.status === "error").length;
-    const flaggedFiles = perUser
-      .map((p) => p.files?.length ?? 0)
-      .reduce((a, b) => a + b, 0);
-    const flaggedUsers = perUser.filter(
-      (p) => (p.files?.length ?? 0) > 0
-    ).length;
-    const truncatedUsers = perUser.filter((p) => p.truncated).length;
-    const unreadFiles = perUser.reduce((n, p) => n + (p.unreadableCount ?? 0), 0);
-    return { done, errored, flaggedFiles, flaggedUsers, truncatedUsers, unreadFiles };
-  })();
+  // Which users get a card. Users with nothing found are folded away on a
+  // large tenant, and only the next few queued users are listed by name: the
+  // rest are counted. `rows` holds indices into perUser.
+  const tenantRows = useMemo(() => {
+    const foldClean = !showClean && cleanCount > CLEAN_ROWS_SHOWN;
+    const rows: number[] = [];
+    let queuedShown = 0;
+    let queuedHidden = 0;
+    for (let i = 0; i < perUser.length; i++) {
+      const p = perUser[i];
+      if (p.status === "pending" || p.status === "skipped") {
+        if (queuedShown < QUEUED_ROWS_SHOWN) {
+          queuedShown++;
+          rows.push(i);
+        } else {
+          queuedHidden++;
+        }
+        continue;
+      }
+      if (foldClean && isCleanOutcome(p)) continue;
+      rows.push(i);
+    }
+    return { rows, queuedHidden };
+  }, [perUser, showClean, cleanCount]);
+  const shownRows =
+    tenantRows.rows.length > cardLimit
+      ? tenantRows.rows.slice(0, cardLimit)
+      : tenantRows.rows;
+  const hiddenCards = tenantRows.rows.length - shownRows.length;
 
   // Collapse state is keyed by user index and can hold stale entries after a
   // revoke empties a user's file list — count only indices that still have
@@ -1536,12 +1592,10 @@ export default function SharingAudit() {
                 </div>
               )}
               <div className="space-y-2">
-                {perUser.map((p, idx) => {
+                {shownRows.map((idx) => {
+                  const p = perUser[idx];
                   const isCollapsible =
                     p.status === "done" && (p.files?.length ?? 0) > 0;
-                  if (!showClean && isCleanOutcome(p) && cleanCount > CLEAN_ROWS_SHOWN) {
-                    return null;
-                  }
                   return (
                     <TenantUserCard
                       key={p.user}
@@ -1556,6 +1610,24 @@ export default function SharingAudit() {
                     />
                   );
                 })}
+                {hiddenCards > 0 && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="w-full"
+                    onClick={() => setCardLimit((n) => n + USER_CARDS_STEP)}
+                  >
+                    Show {Math.min(USER_CARDS_STEP, hiddenCards).toLocaleString()} more
+                    {" "}({hiddenCards.toLocaleString()} users not shown)
+                  </Button>
+                )}
+                {tenantRows.queuedHidden > 0 && (
+                  <p className="px-1 text-xs text-muted-foreground" data-testid="tenant-queued-note">
+                    {tenantLoading
+                      ? `${plural(tenantRows.queuedHidden, "more user")} waiting to be scanned`
+                      : `${plural(tenantRows.queuedHidden, "more user")} not scanned: the scan was cancelled first`}
+                  </p>
+                )}
                 {cleanCount > CLEAN_ROWS_SHOWN && (
                   <Button
                     variant="outline"
@@ -1735,7 +1807,10 @@ export default function SharingAudit() {
                     </div>
                   </div>
                   <div className="space-y-2">
-                    {singleResult.files.map((f) => (
+                    {(singleResult.files.length > singleFileLimit
+                      ? singleResult.files.slice(0, singleFileLimit)
+                      : singleResult.files
+                    ).map((f) => (
                       <FileRow
                         key={f.id}
                         file={f}
@@ -1754,6 +1829,11 @@ export default function SharingAudit() {
                         revokeDisabled={revokeBusy || noCategoriesSelected || singleLoading}
                       />
                     ))}
+                    <ShowMoreFiles
+                      total={singleResult.files.length}
+                      shown={singleFileLimit}
+                      onMore={() => setSingleFileLimit((n) => n + FILE_ROWS_STEP)}
+                    />
                   </div>
                 </div>
               )}
@@ -1820,7 +1900,7 @@ interface TenantCardHandlers {
   categoryFilter: Record<CategoryKey, boolean>;
 }
 
-const TenantUserCard = memo(_TenantUserCard, (prev, next) =>
+const TenantUserCard = memo(TenantUserCardBody, (prev, next) =>
   // Same idea as FileRow below: skip re-render unless something this card
   // displays changed. `handlers` is a ref whose identity never changes; the
   // card reads .current at event time so it always calls the live handlers
@@ -1833,7 +1913,7 @@ const TenantUserCard = memo(_TenantUserCard, (prev, next) =>
   prev.activeCategories === next.activeCategories
 );
 
-function _TenantUserCard({
+function TenantUserCardBody({
   p,
   idx,
   sel,
@@ -1856,8 +1936,16 @@ function _TenantUserCard({
   const allSelected = flagged.length > 0 && sel.size === flagged.length;
   const matching = flagged.filter((f) => fileMatchesFilter(f, activeCategories));
   const isCollapsible = p.status === "done" && flagged.length > 0;
+  // A user can have a thousand flagged files; list the first few and add more
+  // on request. "Select all" and the revoke buttons still act on all of them.
+  const [fileLimit, setFileLimit] = useState(FILE_ROWS_STEP);
+  const listed = flagged.length > fileLimit ? flagged.slice(0, fileLimit) : flagged;
   return (
-    <div className="rounded-lg border bg-muted/30 px-3 py-2">
+    // content-visibility: a card that is off screen is not styled, laid out or
+    // painted until it is scrolled near, so what each update to the list costs
+    // follows what is on screen and not how many files the tenant has flagged.
+    // Its text stays findable with the browser's find-in-page.
+    <div className="rounded-lg border bg-muted/30 px-3 py-2 [content-visibility:auto] [contain-intrinsic-size:auto_2.75rem]">
       <div
         className={cn(
           "flex items-center justify-between gap-3",
@@ -2002,7 +2090,7 @@ function _TenantUserCard({
             </div>
           </div>
           <div className="space-y-1.5">
-            {flagged.map((f) => (
+            {listed.map((f) => (
               <FileRow
                 key={f.id}
                 file={f}
@@ -2021,10 +2109,35 @@ function _TenantUserCard({
                 revokeDisabled={revokeBusy || noCategoriesSelected}
               />
             ))}
+            <ShowMoreFiles
+              total={flagged.length}
+              shown={fileLimit}
+              onMore={() => setFileLimit((n) => n + FILE_ROWS_STEP)}
+            />
           </div>
         </div>
       )}
     </div>
+  );
+}
+
+/** "Show more" under a file list that is longer than what is on screen. */
+function ShowMoreFiles({
+  total,
+  shown,
+  onMore,
+}: {
+  total: number;
+  shown: number;
+  onMore: () => void;
+}) {
+  if (total <= shown) return null;
+  const hidden = total - shown;
+  return (
+    <Button variant="outline" size="xs" className="w-full" onClick={onMore}>
+      Show {Math.min(FILE_ROWS_STEP, hidden).toLocaleString()} more (
+      {hidden.toLocaleString()} files not shown)
+    </Button>
   );
 }
 

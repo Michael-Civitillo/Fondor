@@ -38,6 +38,7 @@ import {
 import { cn } from "@/lib/utils";
 import { tfetch, useCurrentTenant, tenantPinProblem } from "@/lib/tenant-client";
 import {
+  accessOf,
   compareApps,
   delegationNeedsReview,
   emailAuthKeys,
@@ -46,6 +47,7 @@ import {
   INACTIVE_THRESHOLDS,
   isInactiveAt,
   mergeAppGrants,
+  mergeSorted,
   REVOKE_APP_BATCH,
   SNAPSHOT_MAX_KEYS,
   snapshotKeys,
@@ -118,6 +120,17 @@ const APP_USERS_SHOWN = 50;
 
 /** Rows shown per list until the operator asks for the rest. */
 const ROW_LIMIT = 100;
+/** Rows each "show more" adds to a list longer than that. */
+const ROW_STEP = 1000;
+
+/** Administrators first, then by address. */
+const compareTwoStep = (a: TwoStepFinding, b: TwoStepFinding) =>
+  Number(b.admin) - Number(a.admin) || a.user.localeCompare(b.user);
+
+/** Longest idle first; unknown age leads because it is the least certain. */
+const compareInactive = (a: InactiveFinding, b: InactiveFinding) =>
+  (b.idleDays ?? Number.MAX_SAFE_INTEGER) - (a.idleDays ?? Number.MAX_SAFE_INTEGER) ||
+  a.user.localeCompare(b.user);
 /** Per-account failure details kept for display; the counts are exact. */
 const UNREAD_DETAIL_LIMIT = 200;
 
@@ -395,7 +408,8 @@ export default function SecurityCheck() {
 
   const [selected, setSelected] = useState<CheckId>("twoStep");
   const [threshold, setThreshold] = useState<number>(INACTIVE_DEFAULT_DAYS);
-  const [showAll, setShowAll] = useState(false);
+  // Rows of the open list on screen; "show more" adds ROW_STEP at a time.
+  const [rowLimit, setRowLimit] = useState(ROW_LIMIT);
   const [openApp, setOpenApp] = useState<string | null>(null);
   const [openClient, setOpenClient] = useState<string | null>(null);
   const [showUnread, setShowUnread] = useState(false);
@@ -439,7 +453,7 @@ export default function SecurityCheck() {
     setOwnKey(null);
     setOwnKeyError(null);
     setOwnKeyBusy(false);
-    setShowAll(false);
+    setRowLimit(ROW_LIMIT);
     setOpenApp(null);
     setOpenClient(null);
     setShowUnread(false);
@@ -599,13 +613,13 @@ export default function SecurityCheck() {
           };
         });
         if (page.withoutTwoStep.length > 0) {
-          setTwoStep((prev) => [...prev, ...page.withoutTwoStep]);
+          setTwoStep((prev) => mergeSorted(prev, page.withoutTwoStep, compareTwoStep));
         }
         if (page.inactive.length > 0) {
-          setInactive((prev) => [...prev, ...page.inactive]);
+          setInactive((prev) => mergeSorted(prev, page.inactive, compareInactive));
         }
         if (page.externalForwarding.length > 0) {
-          setForwarding((prev) => [...prev, ...page.externalForwarding]);
+          setForwarding((prev) => prev.concat(page.externalForwarding));
         }
         if (page.apps.length > 0) {
           mergeAppGrants(allApps, page.apps);
@@ -615,12 +629,16 @@ export default function SecurityCheck() {
         }
         if (page.mailboxErrors.length > 0) {
           setMailboxErrors((prev) =>
-            [...prev, ...page.mailboxErrors].slice(0, UNREAD_DETAIL_LIMIT)
+            prev.length >= UNREAD_DETAIL_LIMIT
+              ? prev
+              : [...prev, ...page.mailboxErrors].slice(0, UNREAD_DETAIL_LIMIT)
           );
         }
         if (page.appErrors.length > 0) {
           setAppErrors((prev) =>
-            [...prev, ...page.appErrors].slice(0, UNREAD_DETAIL_LIMIT)
+            prev.length >= UNREAD_DETAIL_LIMIT
+              ? prev
+              : [...prev, ...page.appErrors].slice(0, UNREAD_DETAIL_LIMIT)
           );
         }
 
@@ -818,27 +836,15 @@ export default function SecurityCheck() {
     return revokeApp(fix.app, current?.users ?? []);
   };
 
-  const twoStepSorted = useMemo(
-    () =>
-      [...twoStep].sort(
-        (a, b) => Number(b.admin) - Number(a.admin) || a.user.localeCompare(b.user)
-      ),
-    [twoStep]
-  );
+  // `twoStep` and `inactive` are kept in the order they are shown in: each
+  // page is merged into place as it arrives, instead of everything found so
+  // far being sorted again on every page.
   const inactiveShown = useMemo(
-    () =>
-      inactive
-        .filter((f) => isInactiveAt(f, threshold))
-        // Longest idle first; unknown age leads because it is the least certain.
-        .sort(
-          (a, b) =>
-            (b.idleDays ?? Number.MAX_SAFE_INTEGER) - (a.idleDays ?? Number.MAX_SAFE_INTEGER) ||
-            a.user.localeCompare(b.user)
-        ),
+    () => inactive.filter((f) => isInactiveAt(f, threshold)),
     [inactive, threshold]
   );
   const appRows = useMemo(
-    () => apps.map((app) => ({ app, access: summariseAccess(app.scopes) })),
+    () => apps.map((app) => ({ app, access: accessOf(app.scopes) })),
     [apps]
   );
 
@@ -909,35 +915,101 @@ export default function SecurityCheck() {
     tenantId,
   ]);
 
-  /** New since the previous scan, for a check that scan actually covered. */
-  const isNew = (check: CheckName, key: string) =>
-    baseline !== null && baseline.covered.has(check) && !baseline.keys.has(key);
-  const newTwoStep = (f: TwoStepFinding) => isNew("twoStep", findingKey.twoStep(f));
-  const newInactive = (f: InactiveFinding) =>
-    isNew("inactive", findingKey.inactive(f, threshold));
-  // Not new where the previous scan couldn't look.
-  const unreadBefore = (check: "forwarding" | "apps", user: string) =>
-    baseline !== null && baseline.keys.has(`${UNREAD_KEY[check]}${user}`);
-  const newForwarding = (f: ForwardingFinding) =>
-    isNew("forwarding", findingKey.forwarding(f)) && !unreadBefore("forwarding", f.user);
-  const newApp = (app: AppGrant) =>
-    isNew("apps", findingKey.app(app)) && app.users.some((u) => !unreadBefore("apps", u));
-  const newClient = (client: DelegatedClient) =>
-    isNew("delegation", findingKey.delegation(client));
-  const newDomain = (d: DomainEmailAuth) =>
-    emailAuthKeys(d).some((key) => isNew("emailAuth", key));
+  // What is new since the previous scan, for the checks that scan actually
+  // covered. Rebuilt only when the baseline or the threshold changes, so the
+  // counts below can be remembered between renders.
+  const marks = useMemo(() => {
+    const isNew = (check: CheckName, key: string) =>
+      baseline !== null && baseline.covered.has(check) && !baseline.keys.has(key);
+    // Not new where the previous scan couldn't look.
+    const unreadBefore = (check: "forwarding" | "apps", user: string) =>
+      baseline !== null && baseline.keys.has(`${UNREAD_KEY[check]}${user}`);
+    return {
+      twoStep: (f: TwoStepFinding) => isNew("twoStep", findingKey.twoStep(f)),
+      inactive: (f: InactiveFinding) => isNew("inactive", findingKey.inactive(f, threshold)),
+      forwarding: (f: ForwardingFinding) =>
+        isNew("forwarding", findingKey.forwarding(f)) && !unreadBefore("forwarding", f.user),
+      app: (app: AppGrant) =>
+        isNew("apps", findingKey.app(app)) && app.users.some((u) => !unreadBefore("apps", u)),
+      client: (client: DelegatedClient) => isNew("delegation", findingKey.delegation(client)),
+      domain: (d: DomainEmailAuth) => emailAuthKeys(d).some((key) => isNew("emailAuth", key)),
+    };
+  }, [baseline, threshold]);
+  const {
+    twoStep: newTwoStep,
+    inactive: newInactive,
+    forwarding: newForwarding,
+    app: newApp,
+    client: newClient,
+    domain: newDomain,
+  } = marks;
 
-  const adminsWithoutTwoStep = twoStep.filter((f) => f.admin).length;
-  const forwardingMailboxes = new Set(forwarding.map((f) => f.user)).size;
-  const hiddenForwards = forwarding.filter((f) => f.hidesOriginal).length;
-  const broadApps = appRows.filter((r) => r.access.level === "high").length;
+  // Each list is counted once per change to it. These ran as a dozen separate
+  // passes over every finding on every render, including renders (a tile
+  // click, a dialog opening) that changed none of them.
+  const twoStepStats = useMemo(() => {
+    let admins = 0;
+    let fresh = 0;
+    for (const f of twoStep) {
+      if (f.admin) admins++;
+      if (marks.twoStep(f)) fresh++;
+    }
+    return { admins, fresh };
+  }, [twoStep, marks]);
+  const freshInactive = useMemo(() => {
+    let fresh = 0;
+    for (const f of inactiveShown) if (marks.inactive(f)) fresh++;
+    return fresh;
+  }, [inactiveShown, marks]);
+  const forwardingStats = useMemo(() => {
+    const mailboxes = new Set<string>();
+    const freshMailboxes = new Set<string>();
+    let hidden = 0;
+    for (const f of forwarding) {
+      mailboxes.add(f.user);
+      if (f.hidesOriginal) hidden++;
+      if (marks.forwarding(f)) freshMailboxes.add(f.user);
+    }
+    return { mailboxes: mailboxes.size, hidden, fresh: freshMailboxes.size };
+  }, [forwarding, marks]);
+  const appStats = useMemo(() => {
+    let broad = 0;
+    let freshBroad = 0;
+    let anyNew = false;
+    for (const row of appRows) {
+      const fresh = marks.app(row.app);
+      if (fresh) anyNew = true;
+      if (row.access.level === "high") {
+        broad++;
+        if (fresh) freshBroad++;
+      }
+    }
+    return { broad, freshBroad, anyNew };
+  }, [appRows, marks]);
+
+  const adminsWithoutTwoStep = twoStepStats.admins;
+  const forwardingMailboxes = forwardingStats.mailboxes;
+  const hiddenForwards = forwardingStats.hidden;
+  const broadApps = appStats.broad;
   const delegationToReview = delegatedAll.filter(delegationNeedsReview).length;
 
   // The lists as shown: everything, or only what the last scan didn't have.
-  const twoStepList = onlyNew ? twoStepSorted.filter(newTwoStep) : twoStepSorted;
-  const inactiveList = onlyNew ? inactiveShown.filter(newInactive) : inactiveShown;
-  const forwardingList = onlyNew ? forwarding.filter(newForwarding) : forwarding;
-  const appList = onlyNew ? appRows.filter((r) => newApp(r.app)) : appRows;
+  const twoStepList = useMemo(
+    () => (onlyNew ? twoStep.filter(marks.twoStep) : twoStep),
+    [onlyNew, twoStep, marks]
+  );
+  const inactiveList = useMemo(
+    () => (onlyNew ? inactiveShown.filter(marks.inactive) : inactiveShown),
+    [onlyNew, inactiveShown, marks]
+  );
+  const forwardingList = useMemo(
+    () => (onlyNew ? forwarding.filter(marks.forwarding) : forwarding),
+    [onlyNew, forwarding, marks]
+  );
+  const appList = useMemo(
+    () => (onlyNew ? appRows.filter((r) => marks.app(r.app)) : appRows),
+    [onlyNew, appRows, marks]
+  );
   const delegatedClients = onlyNew ? delegatedAll.filter(newClient) : delegatedAll;
   const domainList = onlyNew ? domainsAll.filter(newDomain) : domainsAll;
   const domainsToReview = domainsAll.filter(emailAuthNeedsReview).length;
@@ -946,18 +1018,18 @@ export default function SecurityCheck() {
     [d.spf, d.dkim, d.dmarc].some((c) => c.verdict === "bad")
   );
   const freshCount = {
-    twoStep: twoStepSorted.filter(newTwoStep).length,
-    inactive: inactiveShown.filter(newInactive).length,
-    forwarding: new Set(forwarding.filter(newForwarding).map((f) => f.user)).size,
-    apps: appRows.filter((r) => r.access.level === "high" && newApp(r.app)).length,
+    twoStep: twoStepStats.fresh,
+    inactive: freshInactive,
+    forwarding: forwardingStats.fresh,
+    apps: appStats.freshBroad,
     delegation: delegatedAll.filter((c) => delegationNeedsReview(c) && newClient(c)).length,
     emailAuth: domainsAll.filter((d) => emailAuthNeedsReview(d) && newDomain(d)).length,
   };
   const anythingNew =
-    twoStepSorted.some(newTwoStep) ||
-    inactiveShown.some(newInactive) ||
-    forwarding.some(newForwarding) ||
-    apps.some(newApp) ||
+    twoStepStats.fresh > 0 ||
+    freshInactive > 0 ||
+    forwardingStats.fresh > 0 ||
+    appStats.anyNew ||
     delegatedAll.some(newClient) ||
     domainsAll.some(newDomain);
   const hasResults = totals !== null;
@@ -1053,7 +1125,7 @@ export default function SecurityCheck() {
     downloadCsv(
       `security-check-${new Date().toISOString().slice(0, 10)}.csv`,
       toCsv(
-        twoStepSorted,
+        twoStep,
         inactiveShown,
         forwarding,
         apps,
@@ -1066,19 +1138,33 @@ export default function SecurityCheck() {
 
   const select = (id: CheckId) => {
     setSelected(id);
-    setShowAll(false);
+    setRowLimit(ROW_LIMIT);
     setOpenApp(null);
     setOpenClient(null);
     setOpenDomain(null);
   };
 
-  const limited = <T,>(rows: T[]): T[] => (showAll ? rows : rows.slice(0, ROW_LIMIT));
-  const more = (count: number) =>
-    !showAll && count > ROW_LIMIT ? (
-      <Button variant="outline" size="sm" className="w-full" onClick={() => setShowAll(true)}>
-        Show all {count.toLocaleString()}
+  const limited = <T,>(rows: T[]): T[] =>
+    rows.length > rowLimit ? rows.slice(0, rowLimit) : rows;
+  // A list of a few hundred opens in full, as before. A longer one opens a
+  // thousand rows at a time: tens of thousands of rows at once is more than
+  // a browser lays out comfortably, and the CSV export has them all.
+  const more = (count: number) => {
+    if (count <= rowLimit) return null;
+    const hidden = count - rowLimit;
+    return (
+      <Button
+        variant="outline"
+        size="sm"
+        className="w-full"
+        onClick={() => setRowLimit((n) => n + ROW_STEP)}
+      >
+        {hidden <= ROW_STEP
+          ? `Show all ${count.toLocaleString()}`
+          : `Show ${ROW_STEP.toLocaleString()} more (${hidden.toLocaleString()} not shown)`}
       </Button>
-    ) : null;
+    );
+  };
 
   // "Nothing found" is only the clean result when everything was read. A
   // panel whose accounts could not all be read says so instead, however the
@@ -1263,7 +1349,7 @@ export default function SecurityCheck() {
                       aria-pressed={onlyNew}
                       onClick={() => {
                         setOnlyNew((v) => !v);
-                        setShowAll(false);
+                        setRowLimit(ROW_LIMIT);
                       }}
                     >
                       Only show what&apos;s new
@@ -1386,7 +1472,7 @@ export default function SecurityCheck() {
                       aria-pressed={threshold === days}
                       onClick={() => {
                         setThreshold(days);
-                        setShowAll(false);
+                        setRowLimit(ROW_LIMIT);
                       }}
                     >
                       {days === 365 ? "1 year" : `${days} days`}

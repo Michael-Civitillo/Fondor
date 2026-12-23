@@ -213,6 +213,12 @@
   }
 }
 
+@keyframes rgb-turn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 @layer components {
   /* A hairline spectrum ring hugging the element's own border radius. */
   .rgb-ring {
@@ -256,19 +262,40 @@
     opacity: var(--rgb-ring-opacity, 1);
   }
 
-  /* A soft spectrum aura behind an element (logo tile, hero icon). */
+  /* A soft spectrum aura behind an element (logo tile, hero icon).
+   *
+   * Two boxes: `.rgb-glow-aura`, a still window in the element's own shape
+   * that carries the blur, and inside it an oversized gradient that turns.
+   * Turning a box is a transform, which the browser animates without the
+   * main thread. Animating the gradient's own angle, as the ring above does,
+   * is a restyle and repaint on the main thread for every frame, and this
+   * glow sits behind the logo on every page: on a page showing thousands of
+   * rows, each of those frames took the whole document's rendering with it.
+   * The picture is the same either way, since a conic gradient turned about
+   * its centre is that gradient started from another angle.
+   *
+   * Markup: <span class="rgb-glow"><span class="rgb-glow-aura" aria-hidden />…</span>
+   */
   .rgb-glow {
     position: relative;
     isolation: isolate;
   }
-  .rgb-glow::after {
-    content: "";
+  .rgb-glow-aura {
     position: absolute;
     inset: calc(var(--rgb-glow-spread, 3px) * -1);
     z-index: -1;
+    overflow: hidden;
     border-radius: inherit;
+    filter: blur(var(--rgb-glow-blur, 10px));
+    opacity: var(--rgb-glow-opacity, 0.45);
+    pointer-events: none;
+  }
+  .rgb-glow-aura::before {
+    content: "";
+    position: absolute;
+    /* Three times the window, so it is covered at every angle. */
+    inset: -100%;
     background: conic-gradient(
-      from var(--rgb-angle, 0deg),
       var(--rgb-1),
       var(--rgb-2),
       var(--rgb-3),
@@ -277,10 +304,7 @@
       var(--rgb-6),
       var(--rgb-1)
     );
-    filter: blur(var(--rgb-glow-blur, 10px));
-    opacity: var(--rgb-glow-opacity, 0.45);
-    pointer-events: none;
-    animation: rgb-rotate var(--rgb-speed, 9s) linear infinite;
+    animation: rgb-turn var(--rgb-speed, 9s) linear infinite;
   }
 
   /* Quiet scrollbars for the sidebar and long panels. */
@@ -306,7 +330,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .rgb-ring::before,
-  .rgb-glow::after {
+  .rgb-glow-aura::before {
     animation: none;
   }
 }

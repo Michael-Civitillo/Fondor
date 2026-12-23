@@ -1,3 +1,4 @@
+import { statSync } from "fs";
 import { dataPath } from "./data-dir";
 import {
   readJsonObjectFile,
@@ -83,14 +84,67 @@ function readStore(): SightingsStore {
   return { version: 1, entries };
 }
 
+/**
+ * The parsed store, kept between calls while the file on disk is still the
+ * one it was read from. A tenant-wide lookup records sightings page after
+ * page; reading, parsing and checking a file of up to 50,000 pairs for each
+ * page (and again for each history request) is megabytes of work on the
+ * request path to learn what the previous call already knew.
+ *
+ * Dropped after a minute without use: a full store is several megabytes, and
+ * there is no reason to hold that for a feature nobody is using right now.
+ */
+const CACHE_IDLE_MS = 60_000;
+let cached: { mtimeMs: number; size: number; store: SightingsStore } | null = null;
+let cacheTimer: ReturnType<typeof setTimeout> | null = null;
+
+function fileStamp(): { mtimeMs: number; size: number } | null {
+  try {
+    const stat = statSync(SIGHTINGS_PATH);
+    return { mtimeMs: stat.mtimeMs, size: stat.size };
+  } catch {
+    return null;
+  }
+}
+
+function remember(store: SightingsStore | null): void {
+  const stamp = store ? fileStamp() : null;
+  cached = store && stamp ? { ...stamp, store } : null;
+  if (cacheTimer) clearTimeout(cacheTimer);
+  cacheTimer = null;
+  if (cached) {
+    cacheTimer = setTimeout(() => {
+      cached = null;
+      cacheTimer = null;
+    }, CACHE_IDLE_MS);
+    // Never the reason the process stays up.
+    cacheTimer.unref?.();
+  }
+}
+
+/** The store: from memory when the file has not changed, else read afresh. */
+function loadStore(): SightingsStore {
+  const stamp = fileStamp();
+  if (cached && stamp && cached.mtimeMs === stamp.mtimeMs && cached.size === stamp.size) {
+    return cached.store;
+  }
+  const store = readStore();
+  remember(store);
+  return store;
+}
+
+/** Forget the in-memory copy, so the next call reads the file. For tests. */
+export function forgetSightingsCache(): void {
+  remember(null);
+}
+
 function evictIfOverCap(store: SightingsStore): void {
   const keys = Object.keys(store.entries);
   if (keys.length <= MAX_ENTRIES) return;
-  keys.sort(
-    (a, b) =>
-      Date.parse(store.entries[a].lastSeen) -
-      Date.parse(store.entries[b].lastSeen)
-  );
+  // Each timestamp parsed once, not on every comparison of the sort.
+  const seen = new Map<string, number>();
+  for (const k of keys) seen.set(k, Date.parse(store.entries[k].lastSeen));
+  keys.sort((a, b) => (seen.get(a) as number) - (seen.get(b) as number));
   for (const k of keys.slice(0, keys.length - MAX_ENTRIES)) {
     delete store.entries[k];
   }
@@ -112,7 +166,7 @@ export async function recordDelegationSightings(
   const nowMs = now.getTime();
   try {
     await withFileLock(SIGHTINGS_PATH, async () => {
-      const store = readStore();
+      const store = loadStore();
       let changed = false;
       for (const { owner, delegate } of pairs) {
         if (!owner || !delegate) continue;
@@ -130,8 +184,13 @@ export async function recordDelegationSightings(
         }
       }
       if (!changed) return;
+      // The copy in memory now runs ahead of the file. Let go of it until the
+      // write has landed, so a failed write can't leave sightings in memory
+      // that the file does not have.
+      remember(null);
       evictIfOverCap(store);
       await writeJsonFileAtomic(SIGHTINGS_PATH, store, { compact: true });
+      remember(store);
     });
   } catch (e) {
     console.warn(
@@ -153,7 +212,7 @@ export function getDelegationSightings(
   const out = new Map<string, SightingRecord>();
   let store: SightingsStore;
   try {
-    store = readStore();
+    store = loadStore();
   } catch {
     return out;
   }

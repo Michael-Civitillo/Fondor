@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  accessOf,
   classifyScope,
   compareApps,
   delegationNeedsReview,
@@ -11,6 +12,7 @@ import {
   isExternalAddress,
   isInactiveAt,
   mergeAppGrants,
+  mergeSorted,
   parseScopeList,
   parseSignInTime,
   parseSnapshot,
@@ -519,6 +521,98 @@ describe("mergeAppGrants", () => {
     mergeAppGrants(total, [first]);
     mergeAppGrants(total, [grant({ users: ["z@example.com"] })]);
     assert.deepEqual(first.users, ["a@example.com"]);
+  });
+});
+
+describe("mergeAppGrants across many pages", () => {
+  it("keeps people in order when pages arrive out of order or overlap", () => {
+    const total = new Map<string, AppGrant>();
+    mergeAppGrants(total, [grant({ users: ["m@example.com", "k@example.com", "m@example.com"] })]);
+    mergeAppGrants(total, [grant({ users: ["z@example.com", "a@example.com", "k@example.com"] })]);
+    mergeAppGrants(total, [grant({ users: ["l@example.com"] })]);
+    assert.deepEqual(total.get("1.apps.googleusercontent.com")?.users, [
+      "a@example.com",
+      "k@example.com",
+      "l@example.com",
+      "m@example.com",
+      "z@example.com",
+    ]);
+  });
+
+  it("matches a full rebuild over a long scan", () => {
+    // Pages mostly in address order, as Google lists accounts, with a few
+    // stragglers and repeats.
+    const total = new Map<string, AppGrant>();
+    const everyone = new Set<string>();
+    for (let pageNo = 0; pageNo < 40; pageNo++) {
+      const users: string[] = [];
+      for (let i = 0; i < 25; i++) {
+        const n = (pageNo * 25 + i * 7) % 613;
+        users.push(`user${String(n).padStart(4, "0")}@example.com`);
+      }
+      for (const u of users) everyone.add(u);
+      mergeAppGrants(total, [grant({ users })]);
+    }
+    assert.deepEqual(total.get("1.apps.googleusercontent.com")?.users, [...everyone].sort());
+  });
+
+  it("leaves a list alone, as the same list, when a page adds nothing to it", () => {
+    const total = new Map<string, AppGrant>();
+    mergeAppGrants(total, [grant({ users: ["a@example.com", "b@example.com"] })]);
+    const before = total.get("1.apps.googleusercontent.com");
+    const users = before?.users;
+    const scopes = before?.scopes;
+    mergeAppGrants(total, [grant({ users: ["b@example.com"] })]);
+    assert.equal(total.get("1.apps.googleusercontent.com")?.users, users);
+    assert.equal(total.get("1.apps.googleusercontent.com")?.scopes, scopes);
+  });
+
+  it("gives a new list, not an edited one, when a page does add to it", () => {
+    const total = new Map<string, AppGrant>();
+    mergeAppGrants(total, [grant({ users: ["a@example.com"] })]);
+    const users = total.get("1.apps.googleusercontent.com")?.users;
+    mergeAppGrants(total, [grant({ users: ["b@example.com"] })]);
+    assert.deepEqual(users, ["a@example.com"]);
+    assert.deepEqual(total.get("1.apps.googleusercontent.com")?.users, ["a@example.com", "b@example.com"]);
+  });
+});
+
+describe("mergeSorted", () => {
+  const byNumber = (a: number, b: number) => a - b;
+
+  it("gives the order a full sort would", () => {
+    let sorted: number[] = [];
+    const all: number[] = [];
+    for (const page of [[5, 1, 9], [], [4, 4, 10, 0], [7], [3, 11, 2]]) {
+      all.push(...page);
+      sorted = mergeSorted(sorted, page, byNumber);
+    }
+    assert.deepEqual(sorted, [...all].sort(byNumber));
+  });
+
+  it("keeps earlier findings ahead of equal later ones", () => {
+    const byRank = (a: { rank: number }, b: { rank: number }) => a.rank - b.rank;
+    const first = [{ rank: 1, id: "a" }, { rank: 2, id: "b" }];
+    const merged = mergeSorted(first, [{ rank: 2, id: "c" }, { rank: 1, id: "d" }], byRank);
+    assert.deepEqual(merged.map((x) => x.id), ["a", "d", "b", "c"]);
+  });
+
+  it("returns a new list and leaves both inputs as they were", () => {
+    const sorted = [1, 3];
+    const incoming = [2, 0];
+    const merged = mergeSorted(sorted, incoming, byNumber);
+    assert.deepEqual(merged, [0, 1, 2, 3]);
+    assert.deepEqual(sorted, [1, 3]);
+    assert.deepEqual(incoming, [2, 0]);
+    assert.notEqual(mergeSorted(sorted, [], byNumber), sorted);
+  });
+});
+
+describe("accessOf", () => {
+  it("answers as summariseAccess does, once per scope list", () => {
+    const scopes = ["openid", "https://mail.google.com/"];
+    assert.deepEqual(accessOf(scopes), summariseAccess(scopes));
+    assert.equal(accessOf(scopes), accessOf(scopes));
   });
 });
 
