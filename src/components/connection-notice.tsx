@@ -10,6 +10,7 @@ import {
   Loader2,
   PlugZap,
   RefreshCw,
+  Sparkles,
 } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -25,6 +26,7 @@ import {
   apiName,
   checkFacts,
   PAGE_NEEDS,
+  PAGES_NEEDING_AI,
   PAGES_WITHOUT_GOOGLE,
   pageVerdict,
   unmetLabels,
@@ -111,6 +113,23 @@ export function ConnectionNotice() {
           {pageName} has nothing to work on until it is. The setup guide takes
           about ten minutes.{" "}
           <FixLink href="/setup">Open the setup guide</FixLink>
+        </AlertDescription>
+      </Alert>
+    );
+  }
+
+  if (needs && PAGES_NEEDING_AI.has(pathname) && !connection.ai) {
+    return (
+      <Alert variant="info" className="mb-6" data-testid="connection-notice">
+        <Sparkles />
+        <AlertTitle>{pageName} needs a Gemini API key</AlertTitle>
+        <AlertDescription>
+          It has the AI write its report, and no key is set.{" "}
+          {connection.source === "tenant" ? (
+            <FixLink href="/tenants">Add one on the Tenants page</FixLink>
+          ) : (
+            <>Set GOOGLE_GENERATIVE_AI_API_KEY on the server and restart it.</>
+          )}
         </AlertDescription>
       </Alert>
     );

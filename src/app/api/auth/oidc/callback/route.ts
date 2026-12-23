@@ -5,10 +5,10 @@ import {
   sessionCookieOptions,
   SESSION_COOKIE_NAME,
 } from "@/lib/auth";
+import { evaluateSsoAccess } from "@/lib/sso-access";
 import { readSsoConfig, recordSsoTest, ssoLoginAvailable } from "@/lib/sso-server";
 import {
   completeOidcAuthorization,
-  evaluateSsoAccess,
   OidcFlowError,
   type OidcMode,
 } from "@/lib/oidc";
@@ -198,6 +198,7 @@ export async function GET(req: NextRequest) {
         email: identity.email,
         name: identity.name ?? undefined,
         sub: identity.sub,
+        hostedDomain: identity.hostedDomain ?? undefined,
       });
       audit({
         action: auditAction,

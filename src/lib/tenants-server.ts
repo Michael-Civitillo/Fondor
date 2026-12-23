@@ -1,6 +1,7 @@
 import { chmodSync, statSync } from "fs";
+import { isDeepStrictEqual } from "node:util";
 import type { Tenant, PublicTenant } from "./tenant-types";
-import { isUploadedKeyPath } from "./credential-files";
+import { currentKeyPath, isUploadedKeyPath } from "./credential-files";
 import { dataPath } from "./data-dir";
 import { ValidationError } from "./validate";
 import {
@@ -72,7 +73,9 @@ function readStore(): TenantStore {
   // One malformed entry (a hand edit, a half-restored file) used to break
   // every tenant route. It is left out of what the app uses, kept in the
   // file for whoever repairs it, and said once in the server's output.
-  const tenants = all.filter(isUsableTenant);
+  const tenants = all
+    .filter(isUsableTenant)
+    .map((t) => ({ ...t, credentialsFile: currentKeyPath(t.credentialsFile) }));
   const unusable = all.filter((t) => !isUsableTenant(t));
   if (unusable.length > 0 && !warnedUnusableTenants) {
     warnedUnusableTenants = true;
@@ -240,4 +243,30 @@ export async function replaceTenantStore(
         : tenants[0]?.id ?? null;
     await writeStoreAtomic({ activeTenantId: active, tenants });
   });
+}
+
+/**
+ * Do something that starts by replacing the tenant store, and put the store
+ * back exactly as it was if any of it fails: the active tenant and the
+ * entries kept for repair included. Throws what went wrong; when putting it
+ * back fails too, says that instead.
+ */
+export async function withTenantStoreRollback<T>(work: () => Promise<T>): Promise<T> {
+  const before = readStore();
+  try {
+    return await work();
+  } catch (e) {
+    try {
+      // Nothing to put back when it was the write itself that failed.
+      if (isDeepStrictEqual(readStore(), before)) throw e;
+      await withLock(() => writeStoreAtomic(before));
+    } catch (rollbackError) {
+      if (rollbackError === e) throw e;
+      console.error("[tenants] could not put the previous tenant list back:", rollbackError);
+      throw new Error(
+        `${e instanceof Error ? e.message : String(e)} The previous tenant list could not be put back either, so this server may now have the bundle's.`
+      );
+    }
+    throw e;
+  }
 }

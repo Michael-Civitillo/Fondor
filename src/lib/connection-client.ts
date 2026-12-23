@@ -128,13 +128,19 @@ export function loadConnection(
       if (mine !== generation) return;
       if (!res.ok) throw new Error(data?.error ?? `HTTP ${res.status}`);
       readAt = Date.now();
+      const health = (data.health as ConnectionHealth | null) ?? null;
+      // Told as an age and kept as a time by this browser's clock, so "2
+      // minutes ago" is right whatever that clock says.
+      if (health && typeof data.ageMs === "number") {
+        health.checkedAt = new Date(readAt - data.ageMs).toISOString();
+      }
       set({
         status: "loaded",
         tenantId: typeof data.tenantId === "string" ? data.tenantId : null,
         source:
           data.source === "tenant" || data.source === "environment" ? data.source : "none",
         permissionSet: data.permissionSet === "audit" ? "audit" : "full",
-        health: (data.health as ConnectionHealth | null) ?? null,
+        health,
         stale: data.stale === true,
         ai: data.ai === true,
         firstScanDone: data.firstScanDone !== false,

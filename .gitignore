@@ -40,8 +40,8 @@ tenants.json*
 # Single sign-on configuration (contains the OIDC client secret — keep local)
 sso.json*
 
-# Append-only audit log of all mutating actions
-audit.log
+# Append-only audit log of all mutating actions, and its older parts (audit.log.1 …)
+audit.log*
 
 # First-seen record of mailbox delegations (feeds Delegate Lookup) — local to this install
 delegation-sightings.json*
@@ -54,6 +54,9 @@ connection-health.json*
 
 # Auto-generated key that signs session cookies when APP_SESSION_SECRET is unset
 session-secret
+
+# Sessions that were signed out before they ran out — local to this install
+signed-out.json*
 
 # vercel
 .vercel

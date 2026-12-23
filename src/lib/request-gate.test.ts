@@ -1,0 +1,162 @@
+/**
+ * What stands between the network and the routes: the gate (src/proxy.ts),
+ * and the same checks in the routes that the gate leaves out.
+ */
+import "./test-support/isolated-env";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { NextRequest } from "next/server";
+import { createSessionToken, SESSION_COOKIE_NAME } from "./auth";
+import { crossOriginRefusal } from "./request-gate";
+import { ownGate } from "./route-guard";
+import { stripInternalHeaders } from "./strip-internal-headers";
+import { config as proxyConfig } from "@/proxy";
+
+const BASE = "http://localhost:3000";
+const API = path.join(process.cwd(), "src/app/api");
+/** What Next.js hands on of a body that went through the gate. */
+const GATE_BODY_LIMIT = 10 * 1024 * 1024;
+
+const routes = (fs.readdirSync(API, { recursive: true }) as string[])
+  .filter((f) => path.basename(f) === "route.ts")
+  .map((f) => ({
+    url: `/api/${path.dirname(f).split(path.sep).join("/")}`,
+    source: fs.readFileSync(path.join(API, f), "utf-8"),
+  }));
+
+/** Whether the gate's matcher covers a path, read the way Next.js reads it. */
+const gated = (url: string) => {
+  assert.equal(proxyConfig.matcher.length, 1);
+  return new RegExp(`^${proxyConfig.matcher[0]}$`).test(url);
+};
+
+describe("which requests go through the gate", () => {
+  it("found the routes to look at", () => assert.ok(routes.length > 50, String(routes.length)));
+
+  it("covers every route but the ones that do its work themselves", () => {
+    for (const { url, source } of routes) {
+      const own = /= ownGate\(/.test(source);
+      assert.equal(gated(url), !own, url);
+      if (own) {
+        // Every method, and no handler beside the wrapped ones.
+        assert.doesNotMatch(source, /export (async )?function (GET|POST|PUT|PATCH|DELETE)/, url);
+      }
+    }
+    assert.ok(gated("/tenants") && gated("/") && gated("/api/admin/mailbox-import/labels"));
+    // Any other spelling of a path that is left out is not left out.
+    assert.ok(gated("/api/admin/mailbox-import/") && gated("/api/admin/mailbox-import.json"));
+  });
+
+  it("leaves out every route that takes more than the gate lets through", () => {
+    for (const { url, source } of routes) {
+      const cap = /const MAX_BODY_BYTES = ([\d_ *]+);/.exec(source)?.[1];
+      if (!cap) continue;
+      const bytes = cap.replaceAll("_", "").split("*").reduce((n, x) => n * Number(x), 1);
+      if (bytes > GATE_BODY_LIMIT) assert.equal(gated(url), false, `${url} takes ${bytes} bytes`);
+    }
+  });
+
+  it("and every route checks the session itself, but the ones for signing in", () => {
+    const open = routes.filter(({ source }) => !/sessionRefusal\(|= ownGate\(/.test(source));
+    assert.deepEqual(open.map((r) => r.url).sort(), [
+      "/api/auth/launch",
+      "/api/auth/launch-ticket",
+      "/api/auth/login",
+      "/api/auth/logout",
+      "/api/auth/oidc/callback",
+      "/api/auth/oidc/start",
+      "/api/auth/sso/status",
+    ]);
+  });
+});
+
+describe("crossOriginRefusal", () => {
+  const status = (headers: Record<string, string>, method = "POST") =>
+    crossOriginRefusal(new NextRequest(`${BASE}/api/x`, { method, headers }))?.status ?? null;
+
+  it("lets the app's own pages through and nobody else's", () => {
+    assert.equal(status({ origin: BASE }), null);
+    assert.equal(status({ origin: "http://127.0.0.1:3000" }), null, "the same machine");
+    assert.equal(status({ origin: "https://evil.example" }), 403);
+    assert.equal(status({ origin: "http://localhost:4000" }), 403, "another app on this machine");
+    assert.equal(status({ origin: "null" }), 400);
+    assert.equal(status({ referer: `${BASE}/bulk` }), null);
+    assert.equal(status({ referer: "https://evil.example/x" }), 403);
+    assert.equal(status({ origin: "https://evil.example", referer: `${BASE}/` }), 403);
+  });
+
+  it("without either header, only when the browser says where it came from", () => {
+    assert.equal(status({}), 403);
+    assert.equal(status({ "sec-fetch-site": "same-origin" }), null);
+    assert.equal(status({ "sec-fetch-site": "same-site" }), 403);
+  });
+
+  it("has nothing to say about reading", () => {
+    assert.equal(status({ origin: "https://evil.example" }, "GET"), null);
+  });
+});
+
+describe("ownGate", () => {
+  const request = (headers: Record<string, string>, body = "x".repeat(1000)) =>
+    new NextRequest(`${BASE}/api/x`, { method: "POST", headers, body });
+
+  it("refuses without a session or from another site, and reads the body to its end", async () => {
+    let ran = 0;
+    const route = ownGate(async () => {
+      ran++;
+      return Response.json({ ok: true });
+    });
+    const cookie = `${SESSION_COOKIE_NAME}=${await createSessionToken()}`;
+
+    const nobody = request({ origin: BASE });
+    assert.equal((await route(nobody)).status, 401);
+    assert.equal(nobody.bodyUsed, true, "or the sender would wait for ever");
+    assert.equal((await route(request({ origin: "https://evil.example", cookie }))).status, 403);
+    assert.equal(ran, 0);
+
+    const fine = request({ origin: BASE, cookie });
+    const res = await route(fine);
+    assert.equal(res.status, 200);
+    assert.equal(ran, 1);
+    assert.equal(fine.bodyUsed, true);
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(res.headers.get("x-frame-options"), "DENY");
+  });
+});
+
+describe("stripInternalHeaders", () => {
+  it("removes the header that makes Next.js skip the gate, and leaves the rest", async () => {
+    stripInternalHeaders();
+    stripInternalHeaders();
+    let seen: http.IncomingHttpHeaders = {};
+    const server = http.createServer((req, res) => {
+      seen = req.headers;
+      res.end("ok");
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const { port } = server.address() as { port: number };
+    try {
+      await new Promise<void>((resolve, reject) => {
+        http
+          .get(
+            {
+              host: "127.0.0.1",
+              port,
+              agent: false,
+              headers: { "X-Prerender-Revalidate": "abc", "x-prerender-revalidate-if-generated": "1", "x-other": "kept" },
+            },
+            (res) => res.resume().on("end", resolve)
+          )
+          .on("error", reject);
+      });
+    } finally {
+      server.close();
+    }
+    assert.equal(seen["x-prerender-revalidate"], undefined);
+    assert.equal(seen["x-prerender-revalidate-if-generated"], undefined);
+    assert.equal(seen["x-other"], "kept");
+  });
+});

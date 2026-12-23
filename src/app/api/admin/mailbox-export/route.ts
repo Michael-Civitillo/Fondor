@@ -155,7 +155,14 @@ export async function GET(request: NextRequest) {
 
     // Written out a piece at a time: one JSON document for a page this size
     // would be held three times over (see mailbox-export-response).
-    return exportPageResponse(result);
+    // The slot goes with it, since the page is held until it has been sent.
+    // Not for a HEAD request, which the framework also brings here: its body
+    // is never read, so nothing would ever give the slot back.
+    if (request.method === "HEAD") return new Response(null);
+    const sent = release;
+    release = null;
+    request.signal.addEventListener("abort", sent, { once: true });
+    return exportPageResponse(result, sent);
   } catch (e) {
     if (e instanceof BusyError) {
       return NextResponse.json(

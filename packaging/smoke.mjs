@@ -334,6 +334,45 @@ async function main() {
     const cookie = (login.headers.get("set-cookie") ?? "").split(";")[0];
     check("login sets a session cookie", cookie.startsWith("gws_toolbox_session="));
 
+    console.log("\nThe gate in front of every page");
+    // Next.js skips the gate for a request it takes for its own, known by a
+    // value that is made when the app is built and ships with it.
+    const unpackedApp = fs
+      .readdirSync(path.join(root, "app"))
+      .map((name) => path.join(root, "app", name))
+      .find((dir) => fs.existsSync(path.join(dir, ".next", "server", "preview-props.json")));
+    const { previewModeId } = JSON.parse(
+      fs.readFileSync(path.join(unpackedApp ?? "", ".next", "server", "preview-props.json"), "utf-8")
+    );
+    const knocked = await get("/tenants", { headers: { "x-prerender-revalidate": previewModeId } });
+    check(
+      "is not skipped by the header Next.js uses for itself",
+      Boolean(previewModeId) &&
+        knocked.status === 307 &&
+        (knocked.headers.get("location") ?? "").includes("/login") &&
+        Boolean(knocked.headers.get("content-security-policy")),
+      `status ${knocked.status}`
+    );
+
+    // Larger than what Next.js hands on of a body that went through the gate.
+    const upload = {
+      user: "someone@example.com",
+      confirm: "someone else",
+      messages: [{ raw: "A".repeat(12 * 1024 * 1024) }],
+    };
+    const send = (headers) => postJson("/api/admin/mailbox-import", upload, headers);
+    check("a large upload needs a session", (await send({ origin: BASE })).status === 401);
+    check(
+      "a large upload from another site is blocked",
+      (await send({ origin: "http://evil.example", cookie })).status === 403
+    );
+    const arrived = await send({ origin: BASE, cookie });
+    check(
+      "a large upload arrives whole",
+      arrived.status === 400 && /confirm field/.test((await arrived.json()).error),
+      `status ${arrived.status}`
+    );
+
     console.log("\nSigning in with a one-time ticket (what the launcher does)");
     const ticketRes = await postJson(
       "/api/auth/launch-ticket",

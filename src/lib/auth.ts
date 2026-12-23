@@ -12,7 +12,11 @@
  * handshake cookie, which the public sign-in start route hands to anyone.
  */
 
+import { dataPath } from "./data-dir";
+import { readJsonObjectFile, withFileLock, writeJsonFileAtomic } from "./json-store";
 import { resolveSessionSecret } from "./session-secret";
+import { evaluateSsoAccess } from "./sso-access";
+import { readSsoConfig, ssoLoginAvailable } from "./sso-server";
 
 // Deliberately NOT a `__Host-` prefixed name. That prefix requires the Secure
 // attribute, which browsers refuse over plain http, and this tool is built to be
@@ -167,6 +171,8 @@ export interface SessionIdentity {
   name?: string;
   /** Stable subject identifier at the identity provider. */
   sub?: string;
+  /** The Google organisation the account is in (`hd`), which the access rule asks for. */
+  hostedDomain?: string;
 }
 
 const TOKEN_V2 = "v2";
@@ -182,7 +188,8 @@ const MAX_CLAIM_CHARS = 254;
  * Sessions revoked before their expiry (sign-out), keyed by the token's nonce
  * and kept until the token would have expired anyway. Lives on globalThis so
  * the proxy bundle and the route bundles — separate module graphs in the same
- * process — share one list.
+ * process — share one list, and in the data folder so that a restart doesn't
+ * bring a signed-out session back.
  *
  * Only a genuine, unexpired session is ever recorded (revokeSessionToken
  * checks the signature first), and an entry is only ever dropped once its
@@ -192,11 +199,27 @@ const MAX_CLAIM_CHARS = 254;
  * a real sign-out out of the list and the signed-out cookie worked again.
  */
 const REVOKED_KEY = "__openAdminRevokedSessions";
+const revokedPath = () => dataPath("signed-out.json");
 
 function revokedSessions(): Map<string, number> {
   const g = globalThis as unknown as Record<string, Map<string, number> | undefined>;
-  if (!g[REVOKED_KEY]) g[REVOKED_KEY] = new Map();
-  return g[REVOKED_KEY] as Map<string, number>;
+  return (g[REVOKED_KEY] ??= loadRevoked());
+}
+
+function loadRevoked(): Map<string, number> {
+  const map = new Map<string, number>();
+  try {
+    const stored = readJsonObjectFile(revokedPath())?.sessions;
+    if (stored && typeof stored === "object") {
+      for (const [nonce, exp] of Object.entries(stored)) {
+        if (typeof exp === "number") map.set(nonce, exp);
+      }
+    }
+  } catch (e) {
+    console.warn("[auth] could not read the list of signed-out sessions:", e);
+  }
+  pruneRevoked(map);
+  return map;
 }
 
 function pruneRevoked(map: Map<string, number>): void {
@@ -213,21 +236,29 @@ function pruneRevoked(map: Map<string, number>): void {
  * has to prove itself before it may take up space.
  */
 export async function revokeSessionToken(token: string | undefined | null): Promise<void> {
-  if (!token) return;
-  const parts = token.split(".");
-  if (parts.length !== 5 || parts[0] !== TOKEN_V2) return;
-  const [, expiresAt, nonce, encoded, sigHex] = parts;
-  if (!/^[0-9a-f]{32}$/.test(nonce)) return;
-  if (!(await hmacMatches(`${TOKEN_V2}.${expiresAt}.${nonce}.${encoded}`, sigHex))) return;
-  if (!notExpired(expiresAt)) return;
+  const session = await openToken(token);
+  if (!session) return;
   const map = revokedSessions();
   pruneRevoked(map);
-  map.set(nonce, Number(expiresAt));
+  map.set(session.nonce, session.expiresAt);
+  try {
+    await withFileLock(revokedPath(), () =>
+      writeJsonFileAtomic(
+        revokedPath(),
+        { version: 1, sessions: Object.fromEntries(map) },
+        { compact: true }
+      )
+    );
+  } catch (e) {
+    // It holds until the server restarts.
+    console.warn("[auth] could not save a sign-out:", e);
+  }
 }
 
 /** Forget every sign-out. For tests. */
-export function clearRevokedSessions(): void {
+export async function clearRevokedSessions(): Promise<void> {
   revokedSessions().clear();
+  await writeJsonFileAtomic(revokedPath(), { version: 1, sessions: {} });
 }
 
 function encodeIdentity(identity: SessionIdentity): string {
@@ -235,6 +266,7 @@ function encodeIdentity(identity: SessionIdentity): string {
   if (identity.email) compact.e = identity.email.slice(0, MAX_CLAIM_CHARS);
   if (identity.name) compact.n = identity.name.slice(0, MAX_CLAIM_CHARS);
   if (identity.sub) compact.s = identity.sub.slice(0, MAX_CLAIM_CHARS);
+  if (identity.hostedDomain) compact.h = identity.hostedDomain.slice(0, MAX_CLAIM_CHARS);
   return bytesToBase64Url(TEXT_ENCODER.encode(JSON.stringify(compact)));
 }
 
@@ -254,7 +286,24 @@ function decodeIdentity(encoded: string): SessionIdentity | null {
   if (typeof p.e === "string") out.email = p.e;
   if (typeof p.n === "string") out.name = p.n;
   if (typeof p.s === "string") out.sub = p.s;
+  if (typeof p.h === "string") out.hostedDomain = p.h;
   return out;
+}
+
+/**
+ * What a session's signature is taken over. For one opened with the password
+ * that includes the password, so changing it ends every session opened with
+ * the old one: somebody who knew it and has left is out at once, and not up
+ * to twelve hours later. The password goes in under the server's secret, so
+ * a cookie is no help in guessing it.
+ */
+async function signedPart(payload: string, method: SessionMethod): Promise<string> {
+  if (method !== "password") return payload;
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    TEXT_ENCODER.encode(process.env.APP_PASSWORD ?? "")
+  );
+  return `${payload}.${bytesToHex(digest)}`;
 }
 
 export async function createSessionToken(
@@ -263,31 +312,66 @@ export async function createSessionToken(
   const expiresAt = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
   const nonce = randomHex(16);
   const payload = `${TOKEN_V2}.${expiresAt}.${nonce}.${encodeIdentity(identity)}`;
-  return `${payload}.${await hmacHex(payload)}`;
+  return `${payload}.${await hmacHex(await signedPart(payload, identity.method))}`;
 }
 
 /**
- * Verify a session token and return the identity embedded in it, or null
- * when the token is missing, malformed, tampered with, expired, or revoked
- * by a sign-out.
+ * Take apart a token this server issued and that has not run out, or null
+ * when it is missing, malformed, tampered with, expired, or was signed with
+ * a password that has been changed since.
  *
  * Only the tagged `v2.<exp>.<nonce>.<identity>.<sig>` format is accepted.
  * The untagged three-part format from before identities were embedded is
  * deliberately gone: it was byte-for-byte the shape of a handshake cookie.
  */
-export async function readSessionIdentity(
+async function openToken(
   token: string | undefined | null
-): Promise<SessionIdentity | null> {
+): Promise<{ nonce: string; expiresAt: number; identity: SessionIdentity } | null> {
   if (!token) return null;
   const parts = token.split(".");
   if (parts.length !== 5 || parts[0] !== TOKEN_V2) return null;
-
   const [, expiresAt, nonce, encoded, sigHex] = parts;
+  if (!/^[0-9a-f]{32}$/.test(nonce)) return null;
+  // Read before the signature is checked, because how it was opened decides
+  // what was signed. Claiming the other way only makes the signature wrong.
+  const identity = decodeIdentity(encoded);
+  if (!identity) return null;
   const payload = `${TOKEN_V2}.${expiresAt}.${nonce}.${encoded}`;
-  if (!(await hmacMatches(payload, sigHex))) return null;
+  if (!(await hmacMatches(await signedPart(payload, identity.method), sigHex))) return null;
   if (!notExpired(expiresAt)) return null;
-  if (revokedSessions().has(nonce)) return null;
-  return decodeIdentity(encoded);
+  return { nonce, expiresAt: Number(expiresAt), identity };
+}
+
+/**
+ * Whether somebody who signed in through single sign-on could still do so:
+ * it is on, and they are among the people it lets in. Without this, taking a
+ * person off the list left them everything for the rest of the day.
+ */
+function ssoStillAdmits(identity: SessionIdentity): boolean {
+  try {
+    const cfg = readSsoConfig();
+    return (
+      ssoLoginAvailable(cfg) &&
+      evaluateSsoAccess(cfg, {
+        email: identity.email ?? "",
+        hostedDomain: identity.hostedDomain ?? null,
+      }).allowed
+    );
+  } catch (e) {
+    // Can't be read right now: not known to be allowed, so not allowed.
+    console.error("[auth] could not read the single sign-on settings:", e);
+    return false;
+  }
+}
+
+/** Who a session token belongs to, or null when it doesn't open one (any more). */
+export async function readSessionIdentity(
+  token: string | undefined | null
+): Promise<SessionIdentity | null> {
+  const session = await openToken(token);
+  if (!session || revokedSessions().has(session.nonce)) return null;
+  const { identity } = session;
+  return identity.method === "oidc" && !ssoStillAdmits(identity) ? null : identity;
 }
 
 export async function verifySessionToken(token: string | undefined | null): Promise<boolean> {

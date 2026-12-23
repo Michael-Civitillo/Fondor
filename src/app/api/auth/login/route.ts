@@ -6,7 +6,9 @@ import {
   sessionCookieOptions,
   SESSION_COOKIE_NAME,
 } from "@/lib/auth";
+import { audit, auditThrottled } from "@/lib/audit";
 import { reserveAttempt, clearRateLimit, clientKey } from "@/lib/rate-limit";
+import { describeActor } from "@/lib/session";
 import { passwordLoginEnabled, readSsoConfig } from "@/lib/sso-server";
 import { readCappedBody, BODY_TOO_LARGE } from "@/lib/request-body";
 
@@ -19,6 +21,25 @@ const FAIL_WINDOW_MS = 15 * 60 * 1000;
 // Every wrong guess also pays a fixed delay, so even the free attempts inside
 // the window can't be streamed.
 const FAILED_ATTEMPT_DELAY_MS = 400;
+
+/**
+ * One line for a sign-in, or an attempt at one. Attempts are capped together,
+ * whoever they come from: anybody can make them, and a log can be flooded.
+ */
+function logSignIn(req: NextRequest, error?: string): void {
+  const from = clientKey(req);
+  const entry = {
+    action: "auth.password_login",
+    tenantId: null,
+    tenantName: null,
+    params: from === "anon" ? {} : { from },
+    outcome: error ? ("error" as const) : ("success" as const),
+    ...(error ? { error } : {}),
+    ...(error ? {} : { actor: describeActor({ method: "password" }) }),
+  };
+  if (error) auditThrottled("password-login", entry);
+  else audit(entry);
+}
 
 export async function POST(req: NextRequest) {
   if (!authConfigured()) {
@@ -85,6 +106,7 @@ export async function POST(req: NextRequest) {
   // password is not.
   const gate = reserveAttempt(key, MAX_FAILED_ATTEMPTS, FAIL_WINDOW_MS);
   if (!gate.allowed) {
+    logSignIn(req, "Refused: too many failed attempts");
     return NextResponse.json(
       { error: `Too many failed attempts. Try again in ${gate.retryAfter}s.` },
       { status: 429, headers: { "Retry-After": String(gate.retryAfter) } }
@@ -92,6 +114,7 @@ export async function POST(req: NextRequest) {
   }
 
   if (!(await passwordMatches(body.password))) {
+    logSignIn(req, "Wrong password");
     await new Promise((r) => setTimeout(r, FAILED_ATTEMPT_DELAY_MS));
     return NextResponse.json({ error: "Invalid password" }, { status: 401 });
   }
@@ -100,6 +123,7 @@ export async function POST(req: NextRequest) {
   // the next login.
   clearRateLimit(key);
 
+  logSignIn(req);
   const token = await createSessionToken();
   const res = NextResponse.json({ success: true });
   // Cookie attributes (including SameSite=Strict) are shared with the single

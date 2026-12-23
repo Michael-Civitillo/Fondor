@@ -11,7 +11,7 @@ import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 import { notifyTenantsChanged } from "@/lib/tenant-client";
 import { CONFIG_BUNDLE_KIND } from "@/lib/app-config-types";
 import { cn } from "@/lib/utils";
-import { CheckCircle2, Download, FileUp, Loader2, Upload } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Download, FileUp, Loader2, Upload } from "lucide-react";
 
 /**
  * Export / import of the whole Open Admin configuration (SSO settings + tenant
@@ -97,6 +97,8 @@ export function ConfigBackupPanel() {
   const [exportConfirmOpen, setExportConfirmOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  // Tenants whose key the bundle just downloaded does not hold.
+  const [keysLeftOut, setKeysLeftOut] = useState<string[]>([]);
   // The picked file's name, shown beside the button that stands in for the
   // browser's own file control.
   const [fileName, setFileName] = useState<string | null>(null);
@@ -254,6 +256,7 @@ export function ConfigBackupPanel() {
   async function runExport() {
     setExporting(true);
     setExportError(null);
+    setKeysLeftOut([]);
     try {
       const res = await fetch("/api/config/export", {
         method: "POST",
@@ -266,6 +269,8 @@ export function ConfigBackupPanel() {
         return;
       }
       const blob = await res.blob();
+      const without: unknown = JSON.parse(await blob.text())?.tenantsWithoutKey;
+      setKeysLeftOut(Array.isArray(without) ? without.filter((n) => typeof n === "string") : []);
       const disposition = res.headers.get("content-disposition") ?? "";
       const match = /filename="([^"]+)"/.exec(disposition);
       const url = URL.createObjectURL(blob);
@@ -339,6 +344,18 @@ export function ConfigBackupPanel() {
               : null
           }
         />
+        {keysLeftOut.length > 0 && (
+          <Alert variant="warning" data-testid="export-keys-left-out">
+            <AlertTriangle />
+            <AlertDescription>
+              The bundle was downloaded without the key of{" "}
+              {keysLeftOut.slice(0, 5).join(", ")}
+              {keysLeftOut.length > 5 ? ` and ${keysLeftOut.length - 5} more` : ""}: the file is
+              missing on this server, or is not a service account key. A restore from this bundle
+              needs that key put in place by hand. The Tenants page shows where it should be.
+            </AlertDescription>
+          </Alert>
+        )}
       </section>
 
       <Separator />
@@ -477,7 +494,8 @@ export function ConfigBackupPanel() {
 
       <ConfirmActionDialog
         open={confirmOpen}
-        onOpenChange={setConfirmOpen}
+        // Not while it runs: closing would not stop it.
+        onOpenChange={(o) => !importing && setConfirmOpen(o)}
         title={
           freshServer
             ? "Restore configuration from bundle"

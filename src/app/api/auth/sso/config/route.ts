@@ -59,8 +59,9 @@ export async function PUT(req: NextRequest) {
         allowedEmails: pub.allowedEmails,
         allowAnyIdpUser: pub.allowAnyIdpUser,
         passwordLoginEnabled: pub.passwordLoginEnabled,
-        // Redacted by the audit writer; recorded so a secret rotation is visible.
-        clientSecret: typeof body.clientSecret === "string" && body.clientSecret ? "(rotated)" : "(unchanged)",
+        // Whether, never what. (Under the name clientSecret the audit writer
+        // redacts even that.)
+        newClientSecret: typeof body.clientSecret === "string" && body.clientSecret !== "",
       },
       outcome: "success",
       actor,

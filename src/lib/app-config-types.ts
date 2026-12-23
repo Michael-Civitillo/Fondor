@@ -63,4 +63,9 @@ export interface ConfigBundle {
    * older versions.
    */
   credentialFiles?: Record<string, string>;
+  /**
+   * The names of tenants whose key is not in credentialFiles although secrets
+   * were asked for: the file was missing, or was not a key.
+   */
+  tenantsWithoutKey?: string[];
 }

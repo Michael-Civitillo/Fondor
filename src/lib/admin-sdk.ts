@@ -12,6 +12,7 @@ import { licensing_v1 } from "googleapis/build/src/apis/licensing/v1";
 import { JWT } from "google-auth-library";
 import {
   googleHttpStatus,
+  GoogleTimeoutError,
   httpStatusOf,
   isAbortError,
   LicenseChangedError,
@@ -34,6 +35,7 @@ export {
 } from "./google-errors";
 import { readFileSync, statSync, type Stats } from "fs";
 import { scopeForSet } from "./required-scopes";
+import { tokenAnswerOf } from "./connection-diagnosis";
 import { withDeadline } from "./deadline";
 import { createHash } from "crypto";
 import type { Tenant } from "./tenant-types";
@@ -269,9 +271,8 @@ function keyFingerprint(creds: ServiceAccountCreds): string {
  * memory at all times, well over 100 MB that grew with how fast the tenant
  * was being read.
  *
- * The outcome of a call is unchanged. A timeout still aborts the request and
- * reaches withGoogleRetry as the same unanswered call it was before, and the
- * caller's own signal still cancels it.
+ * A timeout aborts the request and reaches withGoogleRetry as a call that got
+ * no answer (GoogleTimeoutError); the caller's own signal still cancels it.
  *
  * The one request that gets a limit it did not ask for is the one for an
  * access token. The library sends it with none, and while it is waiting hands
@@ -294,17 +295,22 @@ function withPromptTimeouts(auth: JWT): JWT {
     if (upstream?.aborted) return send({ ...opts, timeout: undefined });
 
     const controller = new AbortController();
-    const timer = setTimeout(
-      () =>
-        controller.abort(
-          new DOMException("The operation was aborted due to timeout", "TimeoutError")
-        ),
-      timeout
-    );
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(
+        new DOMException("The operation was aborted due to timeout", "TimeoutError")
+      );
+    }, timeout);
     const onUpstreamAbort = () => controller.abort(upstream?.reason);
     upstream?.addEventListener("abort", onUpstreamAbort, { once: true });
     try {
       return await send({ ...opts, timeout: undefined, signal: controller.signal });
+    } catch (e) {
+      // The client's own error for this is the one it gives for a cancelled
+      // call. Which of the two it was is only known here.
+      if (timedOut && !upstream?.aborted) throw new GoogleTimeoutError(timeout, e);
+      throw e;
     } finally {
       clearTimeout(timer);
       upstream?.removeEventListener("abort", onUpstreamAbort);
@@ -1152,7 +1158,7 @@ export type LicensingSetupProblem = "scope_missing" | "api_disabled";
 
 export function licensingSetupProblem(e: unknown): LicensingSetupProblem | null {
   const message = e instanceof Error ? e.message : String(e ?? "");
-  if (/unauthorized_client/i.test(message)) return "scope_missing";
+  if (tokenAnswerOf(e) === "refused") return "scope_missing";
   const { reasons } = googleErrorInfo(e);
   if (
     reasons.includes("accessnotconfigured") ||
@@ -5503,6 +5509,8 @@ const DROPPED_CONNECTION_CODES = new Set([
   "UND_ERR_SOCKET",
   "UND_ERR_HEADERS_TIMEOUT",
   "UND_ERR_BODY_TIMEOUT",
+  // The answer stopped half-way.
+  "ERR_STREAM_PREMATURE_CLOSE",
 ]);
 
 /**
@@ -5513,6 +5521,8 @@ const DROPPED_CONNECTION_CODES = new Set([
  * back-off meant for "Google asked us to slow down".
  */
 const NO_RESPONSE_RETRIES = 2;
+/** Once only for a call that sat out its whole time limit: each try costs that again. */
+const TIMED_OUT_RETRIES = 1;
 
 type RetryKind = "no" | "backoff" | "no-response";
 
@@ -5595,7 +5605,8 @@ export async function withGoogleRetry<T>(
       attempt++;
       const kind = retryKindOf(e, opts);
       if (attempt > retries || kind === "no") throw e;
-      if (kind === "no-response" && ++unanswered > NO_RESPONSE_RETRIES) throw e;
+      const allowed = e instanceof GoogleTimeoutError ? TIMED_OUT_RETRIES : NO_RESPONSE_RETRIES;
+      if (kind === "no-response" && ++unanswered > allowed) throw e;
       const backoff = Math.min(8000, 300 * 2 ** (attempt - 1));
       const jitter = Math.floor(Math.random() * 300);
       await new Promise((r) => setTimeout(r, backoff + jitter));

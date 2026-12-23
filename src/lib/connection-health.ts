@@ -231,6 +231,25 @@ export async function recordConnectionHealth(
   }
 }
 
+/** Drop what is kept about a tenant that has been deleted. Never throws. */
+export async function forgetConnectionHealth(tenantId: string): Promise<void> {
+  recordedOrder.delete(tenantId);
+  try {
+    await withFileLock(connectionHealthPath(), async () => {
+      const all = readAll();
+      if (!(tenantId in all)) return;
+      delete all[tenantId];
+      await writeJsonFileAtomic(connectionHealthPath(), { version: 1, tenants: all });
+    });
+  } catch (e) {
+    console.warn(
+      `[connection-health] could not drop the record of a deleted tenant: ${
+        e instanceof Error ? e.message : String(e)
+      }`
+    );
+  }
+}
+
 /** Whether Google access is set up at all, and from where. */
 export type ConnectionSource = "tenant" | "environment" | "none";
 

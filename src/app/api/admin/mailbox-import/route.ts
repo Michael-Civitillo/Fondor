@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { sessionRefusal } from "@/lib/route-guard";
+import { ownGate } from "@/lib/route-guard";
 import {
   importMessageBatch,
   MAILBOX_IMPORT_BATCH_CAP,
@@ -37,9 +37,7 @@ const MAX_BODY_BYTES = 80 * 1024 * 1024;
  * The message payload (which contains mail content) is deliberately kept out
  * of the audit log — only counts are recorded.
  */
-export async function POST(request: NextRequest) {
-  const noSession = await sessionRefusal(request);
-  if (noSession) return noSession;
+export const POST = ownGate(async (request: NextRequest) => {
   // Resolved before the try so the error path can attribute the failure too.
   const actor = await actorFromRequest(request);
 
@@ -171,4 +169,4 @@ export async function POST(request: NextRequest) {
   } finally {
     release?.();
   }
-}
+});

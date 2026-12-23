@@ -1,10 +1,13 @@
 import {
+  existsSync,
   openSync,
   readSync,
   closeSync,
   fstatSync,
   readFileSync,
+  realpathSync,
   renameSync,
+  statSync,
   unlinkSync,
 } from "fs";
 import { createHash, createPrivateKey } from "crypto";
@@ -32,30 +35,36 @@ export const MAX_CREDENTIAL_FILE_BYTES = MAX_KEY_FILE_BYTES;
 
 /**
  * Read every tenant's key file for embedding in an export bundle, deduped by
- * path (tenants may share a key). Unreadable, oversized, or non-JSON files
- * are silently skipped — the bundle then carries only the path, and import
- * warns if the file is missing on the target, same as pre-embedding bundles.
+ * path (tenants may share a key). A file that is missing, unreadable,
+ * oversized or not a key can't be embedded: the bundle then carries only the
+ * path, and `missing` names the tenants that concerns. Whoever made a backup
+ * has to hear that now, while the key can still be found, and not when they
+ * restore it.
  */
-export function collectCredentialFiles(
-  tenants: Tenant[]
-): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const t of tenants) {
-    const p = t.credentialsFile;
-    if (!p || out[p] !== undefined) continue;
+export function collectCredentialFiles(tenants: Tenant[]): {
+  files: Record<string, string>;
+  missing: string[];
+} {
+  const files: Record<string, string> = {};
+  const missing: string[] = [];
+  for (const { name, credentialsFile: p } of tenants) {
+    if (p && files[p] !== undefined) continue;
+    let raw = "";
     try {
-      const raw = readFileSync(p, "utf-8");
-      if (Buffer.byteLength(raw, "utf-8") > MAX_CREDENTIAL_FILE_BYTES) continue;
-      // Only a service-account key is worth embedding. Anything else that
-      // happens to be JSON at that path (a tenant pointed at the wrong file,
-      // or at a file it should not be reading) stays out of the bundle.
-      if (!looksLikeServiceAccountKey(raw)) continue;
-      out[p] = raw;
+      raw = readFileSync(p, "utf-8");
     } catch {
-      // Missing or unreadable — nothing to embed for this tenant.
+      // Named below.
+    }
+    // Only a service-account key is worth embedding. Anything else that
+    // happens to be JSON at that path (a tenant pointed at the wrong file,
+    // or at a file it should not be reading) stays out of the bundle.
+    if (Buffer.byteLength(raw, "utf-8") <= MAX_CREDENTIAL_FILE_BYTES && looksLikeServiceAccountKey(raw)) {
+      files[p] = raw;
+    } else {
+      missing.push(name);
     }
   }
-  return out;
+  return { files, missing };
 }
 
 function looksLikeServiceAccountKey(raw: string): boolean {
@@ -103,27 +112,27 @@ function safeBaseName(originalPath: string): string {
   return name;
 }
 
-function shortHash(s: string): string {
-  return createHash("sha256").update(s).digest("hex").slice(0, 8);
-}
-
 /**
  * Ensure `content` exists at `target`. An existing identical file is left
- * alone; an existing different file is moved aside to `<target>.bak-<ts>`
- * first, so a restore can never silently destroy a key.
+ * alone. An existing different one is "taken", unless `replace` says the name
+ * is for this content only (see contentMark): what is there then has been
+ * changed or damaged since, and is moved aside to `<target>.bak-<ts>`.
  */
 async function writeKeyFile(
   target: string,
-  content: string
-): Promise<"written" | "unchanged" | "replaced"> {
+  content: string,
+  opts: { replace: boolean }
+): Promise<"written" | "unchanged" | "taken"> {
   let existing: string | null = null;
   try {
     existing = readFileSync(target, "utf-8");
-  } catch {
-    // Missing or unreadable — treat as absent and write fresh.
+  } catch (e) {
+    // There, but not readable here: somebody's, and not to be written over.
+    if ((e as NodeJS.ErrnoException)?.code !== "ENOENT" && !opts.replace) return "taken";
   }
-  if (existing !== null && existing === content) return "unchanged";
+  if (existing === content) return "unchanged";
   if (existing !== null) {
+    if (!opts.replace) return "taken";
     try {
       renameSync(target, `${target}.bak-${Date.now()}`);
     } catch {
@@ -131,13 +140,15 @@ async function writeKeyFile(
     }
   }
   await writeTextFileAtomic(target, content);
-  return existing !== null ? "replaced" : "written";
+  return "written";
 }
 
 export interface CredentialPlacement {
   /** Validated path the importing tenant(s) should point at. */
   path: string;
   restored: boolean;
+  /** This restore made the file, so it goes again if the restore fails. */
+  created: boolean;
   note?: string;
   warning?: string;
 }
@@ -151,8 +162,12 @@ export interface CredentialPlacement {
  * so restoring onto the same layout is exact; anything else — a different
  * OS, a path elsewhere on the disk, a path that merely ends in `.json` — is
  * relocated into the directory and the tenant re-pointed automatically.
- * Name collisions with different content get a stable per-source-path
- * suffix, so re-importing the same bundle is idempotent.
+ *
+ * A file that is there and holds another key is never touched. It belongs to
+ * a tenant this server has now, which has to keep working if the restore
+ * fails, or to one this very bundle put there a moment ago. The key then
+ * gets the name an upload of it would get, which ends in a hash of its
+ * content: nobody else's, and the same one again for the same bundle.
  */
 export async function placeCredentialFile(
   originalPath: string,
@@ -160,63 +175,48 @@ export async function placeCredentialFile(
   content: string
 ): Promise<CredentialPlacement> {
   const dir = credentialFallbackDir();
-  if (validatedPath && isInside(dir, validatedPath)) {
+  const own = validatedPath && isInside(dir, validatedPath) ? validatedPath : null;
+  const plain = path.join(dir, safeBaseName(originalPath));
+  const marked = plain.replace(/\.json$/i, `-${contentMark(content)}.json`);
+
+  let problem = "";
+  for (const candidate of [own ?? plain, marked]) {
     try {
-      const action = await writeKeyFile(validatedPath, content);
+      const target = validateCredentialsFilePath(candidate);
+      const action = await writeKeyFile(target, content, { replace: candidate === marked });
+      if (action === "taken") continue;
       return {
-        path: validatedPath,
+        path: target,
         restored: true,
+        created: action === "written",
         note:
-          action === "replaced"
-            ? `Key file ${validatedPath} differed — previous file kept as a .bak alongside it.`
-            : undefined,
+          target === originalPath
+            ? undefined
+            : own
+              ? `${own} is another key on this server and was left as it is. The bundle's key is in ${target}.`
+              : `Key file from ${originalPath} restored to ${target} (restores only write inside the credentials directory).`,
       };
-    } catch {
-      // Not writable here (missing mount, permissions) — relocate below.
+    } catch (e) {
+      // Not writable (missing mount, permissions, a full disk).
+      problem = e instanceof Error ? e.message : String(e);
     }
   }
+  return {
+    path: marked,
+    restored: false,
+    created: false,
+    warning: `Could not write the key file for ${originalPath} to ${marked} — copy it there manually (${problem}).`,
+  };
+}
 
-  const base = safeBaseName(originalPath);
-  let candidate = path.join(dir, base);
+/** Take back a key file this restore made, when the restore did not go through. */
+export function discardPlacedKey(placement: CredentialPlacement, tenants: readonly Tenant[]): void {
+  if (!placement.created) return;
+  if (tenants.some((t) => mayBeSameFile(t.credentialsFile, placement.path))) return;
   try {
-    if (readFileSync(candidate, "utf-8") !== content) {
-      candidate = path.join(
-        dir,
-        `${base.replace(/\.json$/i, "")}-${shortHash(originalPath)}.json`
-      );
-    }
+    unlinkSync(placement.path);
   } catch {
-    // Nothing there yet — the plain basename is free.
-  }
-
-  let finalPath: string;
-  try {
-    finalPath = validateCredentialsFilePath(candidate);
-  } catch (e) {
-    return {
-      path: candidate,
-      restored: false,
-      warning: `Could not restore the key file for ${originalPath}: ${
-        e instanceof Error ? e.message : String(e)
-      }`,
-    };
-  }
-
-  try {
-    await writeKeyFile(finalPath, content);
-    return {
-      path: finalPath,
-      restored: true,
-      note: `Key file from ${originalPath} restored to ${finalPath} (restores only write inside the credentials directory).`,
-    };
-  } catch (e) {
-    return {
-      path: finalPath,
-      restored: false,
-      warning: `Could not write the key file for ${originalPath} to ${finalPath} — copy it there manually (${
-        e instanceof Error ? e.message : String(e)
-      }).`,
-    };
+    // Left behind: a key no tenant uses.
   }
 }
 
@@ -321,9 +321,53 @@ function contentMark(content: string): string {
 export function isUploadedKeyPath(filePath: string): boolean {
   const full = path.resolve(filePath);
   return (
-    path.dirname(full) === path.resolve(credentialFallbackDir()) &&
-    /^[a-z0-9._-]+-[0-9a-f]{16}\.json$/.test(path.basename(full))
+    UPLOADED_KEY_NAME.test(path.basename(full)) &&
+    realFolder(path.dirname(full)) === realFolder(credentialFallbackDir())
   );
+}
+
+const UPLOADED_KEY_NAME = /^[A-Za-z0-9._-]+-[0-9a-f]{16}\.json$/;
+
+/**
+ * Where a tenant's key file is now. The path is stored in full, so moving the
+ * data folder left every tenant with an uploaded key pointing at where the
+ * key used to be: another drive letter for a USB stick is enough, and the key
+ * sat unread in the folder that had moved. The name says what is in the file,
+ * so a file of that name in today's folder is the same key.
+ */
+export function currentKeyPath(stored: string): string {
+  // Split by hand: the path may be another system's.
+  const name = stored.split(/[\\/]/).pop() ?? "";
+  if (!UPLOADED_KEY_NAME.test(name) || existsSync(stored)) return stored;
+  const here = path.join(credentialFallbackDir(), name);
+  return existsSync(here) ? here : stored;
+}
+
+/** Where a folder really is, whatever link or letter case it was reached by. */
+function realFolder(dir: string): string {
+  try {
+    return realpathSync.native(dir);
+  } catch {
+    return path.resolve(dir);
+  }
+}
+
+/**
+ * Whether two paths lead to one file. By the file and not by the text: a
+ * tenant can point at a key through a link, or in other letter case where the
+ * system doesn't tell the two apart. When it can't be told, the answer is
+ * yes, because it is asked before deleting.
+ */
+function mayBeSameFile(a: string, b: string): boolean {
+  if (path.resolve(a) === path.resolve(b)) return true;
+  try {
+    const one = statSync(a, { bigint: true });
+    const two = statSync(b, { bigint: true });
+    return one.dev === two.dev && one.ino === two.ino;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    return code !== "ENOENT" && code !== "ENOTDIR";
+  }
 }
 
 /**
@@ -334,6 +378,29 @@ export function isUploadedKeyPath(filePath: string): boolean {
  */
 export function withKeysLocked<T>(work: () => Promise<T>): Promise<T> {
   return withFileLock(`${path.resolve(credentialFallbackDir())}/*`, work);
+}
+
+/**
+ * Uploaded keys in the credentials folder that no tenant uses, out of those
+ * some tenants used before. For a restore, which replaces the whole tenant
+ * list: it deletes no key itself, since the bundle may turn out to be the
+ * wrong one, and says which are still there instead.
+ */
+export function unusedUploadedKeys(
+  before: readonly Tenant[],
+  after: readonly Tenant[]
+): string[] {
+  const left = new Set<string>();
+  for (const { credentialsFile } of before) {
+    if (!isUploadedKeyPath(credentialsFile)) continue;
+    if (after.some((t) => mayBeSameFile(t.credentialsFile, credentialsFile))) continue;
+    try {
+      if (statSync(credentialsFile).isFile()) left.add(path.resolve(credentialsFile));
+    } catch {
+      // Gone already.
+    }
+  }
+  return [...left];
 }
 
 /**
@@ -352,7 +419,7 @@ export function removeUnusedUploadedKey(filePath: string, tenants: readonly Tena
     ...tenants.map((t) => t.credentialsFile),
     process.env.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE?.trim() ?? "",
   ];
-  if (inUse.some((used) => used !== "" && path.resolve(used) === full)) return false;
+  if (inUse.some((used) => used !== "" && mayBeSameFile(used, full))) return false;
   try {
     if (!full.endsWith(`-${contentMark(readFileSync(full, "utf-8"))}.json`)) return false;
     unlinkSync(full);
@@ -393,7 +460,7 @@ export async function storeUploadedKey(
   const name = `${keyFileStem(inspected.facts)}-${contentMark(content)}.json`;
   const target = validateCredentialsFilePath(path.join(credentialFallbackDir(), name));
   try {
-    await writeKeyFile(target, content);
+    await writeKeyFile(target, content, { replace: true });
   } catch (e) {
     const code = (e as NodeJS.ErrnoException)?.code;
     throw new Error(

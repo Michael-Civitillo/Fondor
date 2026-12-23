@@ -37,9 +37,7 @@ function buildBundle(includeSecrets: boolean): ConfigBundle {
   const config = getAppConfig();
   const ssoConfig = readSsoConfig();
   const { tenants, activeTenantId } = getTenantStoreSnapshot();
-  const credentialFiles = includeSecrets
-    ? collectCredentialFiles(tenants)
-    : undefined;
+  const keys = includeSecrets ? collectCredentialFiles(tenants) : null;
 
   // hasGeminiApiKey is a response-only decoration — never export it.
   const exportTenants: Tenant[] = tenants.map((t) => {
@@ -68,7 +66,8 @@ function buildBundle(includeSecrets: boolean): ConfigBundle {
       activeTenantId,
       tenants: exportTenants,
     },
-    credentialFiles,
+    credentialFiles: keys?.files,
+    ...(keys && keys.missing.length > 0 ? { tenantsWithoutKey: keys.missing } : {}),
   };
 }
 
@@ -87,6 +86,7 @@ async function respondWithBundle(req: NextRequest, includeSecrets: boolean) {
         credentialFileCount: bundle.credentialFiles
           ? Object.keys(bundle.credentialFiles).length
           : 0,
+        ...(bundle.tenantsWithoutKey ? { tenantsWithoutKey: bundle.tenantsWithoutKey.slice(0, 50) } : {}),
       },
       outcome: "success",
     });

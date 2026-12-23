@@ -24,82 +24,96 @@ export const REQUIRED_SCOPES: readonly RequiredScope[] = [
   {
     scope: "https://www.googleapis.com/auth/admin.directory.user",
     label: "Directory user",
-    feature: "User lookup, suspension, primary-email change, Security Check (sign-in facts)",
+    feature:
+      "Every page that lists, looks up or changes accounts: New User, Domain Change, Offboarding, Licences, Email Signatures, Delegate Lookup, Drive Transfer, Security Check, Sharing Audit",
   },
   {
     scope: "https://www.googleapis.com/auth/admin.directory.user.security",
     label: "Directory user security",
-    feature: "OAuth token revoke, force sign-out (offboarding), Security Check (connected apps)",
+    feature:
+      "Offboarding (revoking apps, signing out), Security Check (connected apps), and every page that uses the directory",
   },
   {
     scope: "https://www.googleapis.com/auth/admin.directory.domain.readonly",
     label: "Directory domains (read)",
-    feature: "Verified-domain listing (drives external-sharing classification)",
+    feature:
+      "Telling your own addresses and files shared outside apart, and every page that uses the directory",
     readOnly: true,
   },
   {
     scope: "https://www.googleapis.com/auth/admin.directory.group",
     label: "Directory groups",
-    feature: "Group membership management + offboarding group removal",
+    feature:
+      "Groups, adding a new user to groups, Offboarding (leaving groups), User Audit",
   },
   {
     scope: "https://www.googleapis.com/auth/apps.licensing",
     label: "Licences",
-    feature: "Licences page: who holds which licence, assign and remove",
+    feature:
+      "Licences: who holds which licence, assigning and removing them",
   },
   {
     scope: "https://www.googleapis.com/auth/admin.reports.audit.readonly",
     label: "Reports (audit, read)",
     feature:
-      "Sign-in/admin activity reports + AI security digest, Security Check (domain-wide delegation)",
+      "Activity Reports and their digest, Security Check (domain-wide delegation), User Audit (recent sign-ins)",
     readOnly: true,
   },
   {
     scope: "https://www.googleapis.com/auth/admin.datatransfer",
     label: "Data transfer",
-    feature: "Drive ownership transfer during offboarding",
+    feature:
+      "Offboarding (handing over Drive)",
   },
   {
     scope: "https://www.googleapis.com/auth/drive.metadata.readonly",
     label: "Drive metadata (read)",
-    feature: "External-sharing audit",
+    feature:
+      "Sharing Audit, and choosing folders in Drive Transfer",
     readOnly: true,
   },
   {
     scope: "https://www.googleapis.com/auth/drive",
     label: "Drive (full)",
-    feature: "Revoke external sharing on files (un-share)",
+    feature:
+      "Drive Transfer, shared drives in the Sharing Audit, and removing external sharing",
   },
   {
     scope: "https://www.googleapis.com/auth/gmail.settings.sharing",
     label: "Gmail settings (sharing)",
-    feature: "Email forwarding setup",
+    feature:
+      "Email Delegation, Delegate Lookup, Email Transfer, forwarding in Offboarding and Bulk Operations, User Audit",
   },
   {
     scope: "https://www.googleapis.com/auth/gmail.settings.basic",
     label: "Gmail settings (basic)",
-    feature: "Email delegation setup + delegate lookup, Security Check (forwarding)",
+    feature:
+      "Email Delegation, Delegate Lookup, Email Transfer, Email Signatures, out-of-office replies, Security Check (forwarding), User Audit",
   },
   {
     scope: "https://www.googleapis.com/auth/gmail.readonly",
     label: "Gmail (read)",
-    feature: "Mailbox export (backup)",
+    feature:
+      "Mailbox Export",
     readOnly: true,
   },
   {
     scope: "https://www.googleapis.com/auth/gmail.insert",
     label: "Gmail (insert)",
-    feature: "Mailbox import (restore)",
+    feature:
+      "Mailbox Import (messages)",
   },
   {
     scope: "https://www.googleapis.com/auth/gmail.labels",
     label: "Gmail (labels)",
-    feature: "Mailbox import — recreate labels",
+    feature:
+      "Mailbox Import (labels), User Audit",
   },
   {
     scope: "https://www.googleapis.com/auth/calendar",
     label: "Calendar",
-    feature: "Calendar delegation and transfer",
+    feature:
+      "Calendar Delegation, Calendar Transfer, the calendar hand-over in Offboarding, User Audit",
   },
 ];
 

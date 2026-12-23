@@ -72,7 +72,9 @@ export function KeyFileField({
   const id = useId();
   const fileInput = useRef<HTMLInputElement>(null);
   const [mode, setMode] = useState<"upload" | "path">(
-    startWithPath || value.kind === "path" ? "path" : "upload"
+    // What the field holds decides first: a form drawn again with a chosen
+    // file in it must show that file, not an empty path.
+    value.kind === "path" || (startWithPath && value.kind === "none") ? "path" : "upload"
   );
   const [problem, setProblem] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);

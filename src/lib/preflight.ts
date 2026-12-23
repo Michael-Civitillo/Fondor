@@ -226,9 +226,9 @@ export interface OwnKeyResult {
  * changed, but each request is a token grant Google records against this
  * service account, which is why the page runs it only on an explicit click.
  *
- * Only an `unauthorized_client` refusal counts as "not granted". Any other
- * failure (network, a revoked key, a wrong admin address) is reported as
- * unknown rather than as good news.
+ * Only Google refusing the scope itself (tokenAnswerOf) counts as "not
+ * granted". Any other failure (network, a revoked key, a wrong admin address)
+ * is reported as unknown rather than as good news.
  */
 export async function probeUnneededScopes(tenant: Tenant): Promise<OwnKeyResult> {
   if (!tenant.adminEmail) {
@@ -250,7 +250,7 @@ export async function probeUnneededScopes(tenant: Tenant): Promise<OwnKeyResult>
           return { scope, label, meaning, granted: true, error: null };
         } catch (e) {
           const message = e instanceof Error ? e.message : String(e);
-          return /unauthorized_client/i.test(message)
+          return tokenAnswerOf(e) === "refused"
             ? { scope, label, meaning, granted: false, error: null }
             : { scope, label, meaning, granted: null, error: message.slice(0, 300) };
         }

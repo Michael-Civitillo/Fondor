@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback } from "react";
 import {
   setCurrentTenantState,
+  syncCurrentTenant,
   notifyTenantsChanged,
   tenantStateGeneration,
   useCurrentTenant,
@@ -122,9 +123,9 @@ export default function TenantsPage() {
 
   const fetchTenants = useCallback(() => {
     // Snapshot the tenant-state generation before the round trip: if a switch
-    // lands while this list is in flight (the sidebar, another tab's
-    // re-sync, a Switch button here), the answer describes the tenant that
-    // was active BEFORE it, and applying it would silently undo the switch.
+    // lands while this list is in flight (the sidebar, a Switch button here),
+    // the answer describes the tenant that was active BEFORE it, and applying
+    // it would silently undo the switch.
     const genBefore = tenantStateGeneration();
     return fetch("/api/tenants")
       .then(async (r) => {
@@ -139,15 +140,10 @@ export default function TenantsPage() {
         const activeId: string | null = data.activeTenantId ?? null;
         setState({ tenants, activeTenantId: activeId });
         setLoaded(true);
-        if (tenantStateGeneration() !== genBefore) return;
-        // Keep the module-scoped current tenant (used by tfetch's x-tenant-id
-        // header and confirm dialogs) in sync with the server's active tenant.
-        // After a delete this also adopts the server's newly-promoted active
-        // tenant, so tfetch never keeps sending a now-deleted id.
-        setCurrentTenantState(
-          activeId,
-          activeId ? tenants.find((t) => t.id === activeId) ?? null : null
-        );
+        // The tenant the rest of the app is on: its latest details, or, when
+        // it was just deleted, the one the server made active instead, so
+        // tfetch never keeps sending an id that is gone.
+        syncCurrentTenant(tenants, activeId, genBefore);
       })
       .catch(() => setError("Could not load the tenants."))
       .finally(() => setLoading(false));
@@ -395,7 +391,9 @@ export default function TenantsPage() {
           </CardHeader>
 
           <CardContent className="space-y-3">
-            {loading ? (
+            {/* Only the first time: a list being fetched again stays, and with
+                it any form that is open in it. */}
+            {loading && !loaded ? (
               <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
                 <Loader2 className="size-4 animate-spin" />
                 Loading tenants…

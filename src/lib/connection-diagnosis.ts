@@ -163,6 +163,33 @@ export function connectionIsHealthy(result: {
   );
 }
 
+/**
+ * What a result leaves to fix, in one line, or null when nothing is. For the
+ * places that have room for one: the audit log.
+ */
+export function connectionProblem(
+  result: Parameters<typeof connectionIsHealthy>[0] & {
+    adminEmail: string;
+    results: ReadonlyArray<{ answer: TokenAnswer }>;
+  }
+): string | null {
+  if (connectionIsHealthy(result)) return null;
+  if (result.diagnosis !== "ok") {
+    const count = (answer: TokenAnswer) => result.results.filter((r) => r.answer === answer).length;
+    return describeDiagnosis(result.diagnosis, {
+      total: result.results.length,
+      missing: count("refused"),
+      unclear: result.results.length - count("granted") - count("refused"),
+      adminEmail: result.adminEmail,
+    }).title;
+  }
+  if (result.adminRole === "none") {
+    return `Google does not accept ${result.adminEmail} as an administrator`;
+  }
+  const off = result.apis.filter((a) => a.state === "disabled").map((a) => a.id);
+  return `Switched off in the key's Google Cloud project: ${off.join(", ")}`;
+}
+
 export interface DiagnosisText {
   title: string;
   /**

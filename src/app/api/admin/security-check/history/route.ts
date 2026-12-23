@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { sessionRefusal } from "@/lib/route-guard";
+import { ownGate } from "@/lib/route-guard";
 import { tenantFromRequest } from "@/lib/gws";
 import { parseSnapshot } from "@/lib/security-check";
 import { readLastScan, saveLastScan } from "@/lib/security-history";
@@ -20,9 +20,7 @@ import { actorFromRequest } from "@/lib/session";
  */
 const MAX_BODY_BYTES = 24 * 1024 * 1024;
 
-export async function GET(request: NextRequest) {
-  const noSession = await sessionRefusal(request);
-  if (noSession) return noSession;
+export const GET = ownGate(async (request: NextRequest) => {
   try {
     const tenant = tenantFromRequest(request);
     return NextResponse.json(
@@ -32,11 +30,9 @@ export async function GET(request: NextRequest) {
   } catch (e) {
     return errorResponse(e, "Could not read the previous scan");
   }
-}
+});
 
-export async function POST(request: NextRequest) {
-  const noSession = await sessionRefusal(request);
-  if (noSession) return noSession;
+export const POST = ownGate(async (request: NextRequest) => {
   const actor = await actorFromRequest(request);
   const body = await readCappedJson(request, MAX_BODY_BYTES);
   if (body === BODY_TOO_LARGE) {
@@ -69,4 +65,4 @@ export async function POST(request: NextRequest) {
   } catch (e) {
     return errorResponse(e, "Could not save the scan");
   }
-}
+});

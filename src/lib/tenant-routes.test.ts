@@ -12,7 +12,9 @@ import { createSessionToken, SESSION_COOKIE_NAME } from "./auth";
 import { POST as createTenant } from "@/app/api/tenants/route";
 import { DELETE as deleteTenantRoute, PUT as updateTenantRoute } from "@/app/api/tenants/[id]/route";
 import { POST as keyInfo } from "@/app/api/tenants/key-info/route";
+import { POST as importConfig } from "@/app/api/config/import/route";
 import { GET as connectionHealth } from "@/app/api/admin/connection-health/route";
+import { CONFIG_BUNDLE_KIND, CONFIG_BUNDLE_VERSION } from "./app-config-types";
 import { recordConnectionHealth } from "./connection-health";
 import { getTenantById, getTenants } from "./tenants-server";
 import { keyText, TEST_PEM } from "./test-support/test-key";
@@ -294,6 +296,7 @@ describe("GET /api/admin/connection-health", () => {
       permissionSet: "audit",
       health: null,
       stale: false,
+      ageMs: null,
       ai: false,
       firstScanDone: false,
     });
@@ -320,5 +323,72 @@ describe("GET /api/admin/connection-health", () => {
     await record(10, 2);
     body = await (await get(tenant.id)).json();
     assert.deepEqual([body.health.diagnosis, body.stale], ["unreachable", true]);
+    // And how old, so a browser with a wrong clock need not work it out.
+    assert.ok(body.ageMs >= 600_000 && body.ageMs < 660_000, String(body.ageMs));
+  });
+});
+
+describe("what is left of a tenant that is gone", () => {
+  const recorded = () =>
+    Object.keys(
+      JSON.parse(fs.readFileSync(path.join(TEST_DATA_DIR, "connection-health.json"), "utf8")).tenants
+    );
+
+  it("nothing of its last connection check", async () => {
+    const tenant = getTenants().find((t) => t.name === "Sandbox");
+    assert.ok(tenant);
+    assert.ok(recorded().includes(tenant.id));
+    assert.equal((await remove(tenant.id)).status, 200);
+    assert.ok(!recorded().includes(tenant.id));
+  });
+
+  it("but never a key another tenant reaches by another path", async () => {
+    const upload = await post({
+      ...valid,
+      name: "Upload",
+      keyFile: { name: "k.json", content: keyText({ private_key_id: "shared" }) },
+    });
+    assert.equal(upload.status, 201);
+    const uploaded = (await upload.json()).tenant;
+    const file: string = uploaded.credentialsFile;
+    const link = path.join(TEST_DATA_DIR, "by-link");
+    fs.symlinkSync(path.dirname(file), link);
+    const linked = await post({
+      ...valid,
+      name: "By link",
+      credentialsFile: path.join(link, path.basename(file)),
+    });
+    assert.equal(linked.status, 201);
+    const other = (await linked.json()).tenant;
+    assert.notEqual(other.credentialsFile, file);
+
+    assert.equal((await remove(uploaded.id)).status, 200);
+    assert.ok(fs.existsSync(file), "still used through the link");
+    assert.equal((await remove(other.id)).status, 200);
+    assert.ok(!fs.existsSync(file), "deleted with the last tenant that used it");
+  });
+});
+
+describe("POST /api/config/import over tenants with uploaded keys", () => {
+  const bundle = (tenants: unknown[]) => ({
+    kind: CONFIG_BUNDLE_KIND, version: CONFIG_BUNDLE_VERSION, includesSecrets: true, confirm: "REPLACE",
+    tenants: { activeTenantId: null, tenants }, app: {},
+  });
+
+  it("names the key files it leaves unused, and deletes none", async () => {
+    for (const t of getTenants()) await remove(t.id);
+    const made = await post({
+      ...valid,
+      keyFile: { name: "k.json", content: keyText({ private_key_id: "before" }) },
+    });
+    assert.equal(made.status, 201);
+    const file: string = (await made.json()).tenant.credentialsFile;
+    const res = await importConfig(request("/api/config/import", "POST", bundle([])));
+    const body = await res.json();
+    assert.equal(res.status, 200, body.error);
+    assert.equal(getTenants().length, 0);
+    assert.ok(fs.existsSync(file));
+    const said = JSON.stringify(body);
+    assert.ok(said.includes("still on the server") && said.includes(path.basename(file)), said);
   });
 });

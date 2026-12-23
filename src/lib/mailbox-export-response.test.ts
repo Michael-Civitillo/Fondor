@@ -3,7 +3,7 @@
  * would be, and lets go of each message as it is written.
  */
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import type { MailboxExportPage } from "./admin-sdk";
 import { exportPagePieces, exportPageResponse } from "./mailbox-export-response";
 
@@ -89,5 +89,48 @@ describe("the mailbox export page response", () => {
   it("writes a page with no messages as valid JSON", async () => {
     const pieces = [...exportPagePieces(page([]))].join("");
     assert.deepEqual(JSON.parse(pieces), { success: true, data: copy(page([])) });
+  });
+});
+
+describe("what a page holds is given up once", () => {
+  const big = () =>
+    ({ messages: [{ id: "m", raw: "A".repeat(3 * 1024 * 1024) }], nextPageToken: null }) as unknown as Parameters<typeof exportPageResponse>[0];
+
+  it("only when the last piece has been taken", async () => {
+    let given = 0;
+    const res = exportPageResponse(big(), () => given++);
+    const reader = res.body!.getReader();
+    await reader.read();
+    assert.equal(given, 0, "the page is still being sent");
+    while (!(await reader.read()).done);
+    assert.equal(given, 1);
+  });
+
+  it("at once for a small page, and when the reader leaves", async () => {
+    let given = 0;
+    exportPageResponse({ messages: [] } as unknown as Parameters<typeof exportPageResponse>[0], () => given++);
+    assert.equal(given, 1);
+    const reader = exportPageResponse(big(), () => given++).body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    assert.equal(given, 2);
+  });
+
+  it("when the reader has stopped reading for two minutes", async () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      let given = 0;
+      const reader = exportPageResponse(big(), () => given++).body!.getReader();
+      await reader.read();
+      mock.timers.tick(119_000);
+      assert.equal(given, 0);
+      mock.timers.tick(2_000);
+      assert.equal(given, 1);
+      await assert.rejects(async () => {
+        while (!(await reader.read()).done);
+      }, /not read in time/);
+    } finally {
+      mock.timers.reset();
+    }
   });
 });

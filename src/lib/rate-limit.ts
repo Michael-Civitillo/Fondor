@@ -1,3 +1,5 @@
+import { isIPv6 } from "node:net";
+
 /**
  * Tiny in-process rate limiter for the login endpoint.
  *
@@ -143,28 +145,46 @@ export function clearRateLimit(key: string): void {
  * Behind that proxy the RIGHTMOST `X-Forwarded-For` entry is used: proxies
  * (Cloudflare, nginx's `$proxy_add_x_forwarded_for`, most load balancers)
  * APPEND the address they saw rather than replace the header, so anything to
- * the left of it was supplied by the client. `CF-Connecting-IP` is preferred
- * when present because Cloudflare always sets it to the real client.
+ * the left of it was supplied by the client.
+ *
+ * `CF-Connecting-IP` is not read. It used to win when present, but only
+ * Cloudflare sets it; nginx and the rest pass on whatever the client sent, so
+ * behind any of them a made-up value per guess took the limit off entirely.
+ * Behind Cloudflare the rightmost entry is that same address.
  *
  * When direct clients reach the app, this returns a fixed string so the
  * limiter degrades to a single global bucket. That throttles everyone in
  * aggregate rather than nobody — the safer failure mode.
  */
-const TRUSTED_PROXY = process.env.TRUSTED_PROXY === "true";
-
 export function clientKey(req: Request): string {
-  if (!TRUSTED_PROXY) return "anon";
-  const cf = req.headers.get("cf-connecting-ip");
-  if (cf && cf.trim()) return cf.trim();
-  const xff = req.headers.get("x-forwarded-for");
-  if (xff) {
-    const hops = xff
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (hops.length > 0) return hops[hops.length - 1];
+  if (process.env.TRUSTED_PROXY !== "true") return "anon";
+  const hops = (req.headers.get("x-forwarded-for") ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const address = hops.at(-1) ?? req.headers.get("x-real-ip")?.trim();
+  return address ? callerOf(address) : "anon";
+}
+
+/**
+ * The caller behind an address: the address itself, or for IPv6 the network
+ * (/64) it is in. One line gets at least that many addresses, so a limit per
+ * address is no limit at all.
+ */
+function callerOf(raw: string): string {
+  // With a port, as some proxies write it: "192.0.2.1:5678", "[2001:db8::1]:443".
+  const address = raw.replace(/^\[([^\]]+)\](:\d+)?$/, "$1").replace(/^([\d.]+):\d+$/, "$1");
+  if (!isIPv6(address)) return address.slice(0, 100);
+  // The URL parser writes every address one way; then its eight groups.
+  const [head, tail] = new URL(`http://[${address.split("%")[0]}]`).hostname
+    .slice(1, -1)
+    .split("::")
+    .map((half) => (half ? half.split(":") : []));
+  const groups = tail ? [...head, ...Array(8 - head.length - tail.length).fill("0"), ...tail] : head;
+  if (groups.slice(0, 5).every((g) => g === "0") && groups[5] === "ffff") {
+    // An IPv4 address written as IPv6.
+    const n = [parseInt(groups[6], 16), parseInt(groups[7], 16)];
+    return n.flatMap((x) => [x >> 8, x & 255]).join(".");
   }
-  const realIp = req.headers.get("x-real-ip");
-  if (realIp) return realIp.trim();
-  return "anon";
+  return `${groups.slice(0, 4).join(":")}::/64`;
 }

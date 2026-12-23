@@ -56,6 +56,11 @@ const settle = async () => {
 const reads = () => asked.filter((a) => a === "connection-health").length;
 
 describe("reading the status", () => {
+  it("dates a check by its age, whatever this browser's clock says", async () => {
+    answers["connection-health"] = [status("ok", { ageMs: 120_000 })];
+    await loadConnection("t1");
+    assert.equal(currentConnection().health?.checkedAt, "2026-12-23T11:58:00.000Z");
+  });
 
   it("tries once more by itself after a failure, and again on the next page", async () => {
     answers["connection-health"] = [down, down, status("ok")];

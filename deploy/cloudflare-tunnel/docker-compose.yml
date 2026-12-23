@@ -22,6 +22,10 @@ services:
       # Only cloudflared can reach this container, so X-Forwarded-For is honest
       # and per-address login rate limiting works.
       TRUSTED_PROXY: "true"
+      # Only when an error message or the guide tells you to: see .env.example.
+      APP_SSO_DISABLED: ${APP_SSO_DISABLED:-}
+      APP_SSO_TRUST_UNVERIFIED_EMAIL: ${APP_SSO_TRUST_UNVERIFIED_EMAIL:-}
+      APP_SSO_ALLOW_PRIVATE_ISSUER: ${APP_SSO_ALLOW_PRIVATE_ISSUER:-}
       GOOGLE_GENERATIVE_AI_API_KEY: ${GOOGLE_GENERATIVE_AI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-}
     volumes:

@@ -9,6 +9,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { before, beforeEach, describe, it, mock } from "node:test";
 import { listExternallySharedFiles, listUsers } from "./admin-sdk";
+import { errorStatusFor } from "./api-errors";
+import { GoogleTimeoutError, isAbortError } from "./google-errors";
 import type { Tenant } from "./tenant-types";
 import { installFakeGoogle, json } from "./test-support/fake-google";
 
@@ -104,8 +106,14 @@ describe("the timeout on a call to Google", () => {
       await settle();
       assert.equal(signals[0].aborted, true, "at the timeout");
       assert.equal((signals[0].reason as Error).name, "TimeoutError");
-      // The same failure the library's own timer produced: an aborted request.
-      assert.match(await call, /aborted/i);
+      // Said as what it is. The client's own word for it is "aborted", as if
+      // somebody had cancelled the call.
+      for (let i = 0; i < 5; i++) {
+        mock.timers.tick(10_000);
+        await settle();
+      }
+      assert.equal(await call, "answered", "and a read is tried again");
+      assert.equal(signals.length, 2);
     } finally {
       mock.timers.reset();
     }
@@ -134,6 +142,29 @@ describe("the timeout on a call to Google", () => {
     await settle();
     assert.equal(signals[0].aborted, true);
     assert.ok(removed.includes("abort"), "the listener on the caller's signal was removed");
+  });
+});
+
+describe("a call that got no answer in time", () => {
+  it("says so, is not taken for a cancellation, and gives up after two tries", async () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      unanswered = 100;
+      let failure: unknown = null;
+      const call = listUsers(tenant).catch((e) => (failure = e));
+      for (let i = 0; i < 40 && failure === null; i++) {
+        await settle();
+        mock.timers.tick(5_000);
+      }
+      await call;
+      assert.ok(failure instanceof GoogleTimeoutError, String(failure));
+      assert.match(failure.message, /did not answer within 30 seconds/);
+      assert.equal(isAbortError(failure), false);
+      assert.equal(errorStatusFor(failure), 504);
+      assert.equal(signals.length, 2);
+    } finally {
+      mock.timers.reset();
+    }
   });
 });
 
@@ -172,10 +203,12 @@ describe("the timeout on the request for an access token", () => {
       mock.timers.tick(1);
       await settle();
       assert.equal(tokenSignals[0]?.aborted, true, "at the limit");
-      assert.match(await first, /aborted/i);
-      assert.match(await second, /aborted/i);
-
-      // And the connection is not poisoned: the next call simply asks again.
+      // Both simply ask again, together: the stall is not handed on.
+      for (let i = 0; i < 5; i++) {
+        mock.timers.tick(10_000);
+        await settle();
+      }
+      assert.deepEqual([await first, await second], ["answered", "answered"]);
       assert.equal((await listUsers(fresh)).users.length, 1);
       assert.equal(tokenSignals.length, 2);
     } finally {

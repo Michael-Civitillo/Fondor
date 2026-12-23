@@ -53,9 +53,10 @@ export class OidcFlowError extends Error {
     super(message);
     this.name = "OidcFlowError";
     // Details can carry text the caller chose (an error_description on the
-    // callback URL) and end up in the audit log and the server log.
-    this.detail =
-      detail === undefined ? undefined : detail.length > 300 ? `${detail.slice(0, 300)}…` : detail;
+    // callback URL) and end up in the audit log and the server log: on one
+    // line, and without the codes a terminal acts on.
+    const plain = detail?.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ");
+    this.detail = plain && plain.length > 300 ? `${plain.slice(0, 300)}…` : plain;
   }
 }
 
@@ -386,8 +387,13 @@ export async function beginOidcAuthorization(
     nonce,
   };
   // When testing, let the admin choose the account explicitly instead of the
-  // provider silently reusing whatever session the browser already has.
-  if (mode === "test") params.prompt = "select_account";
+  // provider silently reusing whatever session the browser already has. Only
+  // Google and Entra are known to offer the choice as such; the others are
+  // asked for a fresh sign-in, which every provider knows (Okta lists the
+  // values it takes, and select_account is not one of them).
+  if (mode === "test") {
+    params.prompt = issuerFamily(cfg.issuer) === "other" ? "login" : "select_account";
+  }
   // Google honours `hd` as a hint to preselect the Workspace domain; the
   // allowlist (and the hd claim) are still enforced server-side.
   if (issuerFamily(cfg.issuer) === "google" && cfg.allowedDomains.length === 1) {
@@ -628,61 +634,45 @@ export async function completeOidcAuthorization(
       "The identity provider did not return an ID token"
     );
   }
-  return {
-    identity: extractIdentity(claims, issuerFamily(cfg.issuer)),
-    claimNames: Object.keys(claims),
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Access policy
-// ---------------------------------------------------------------------------
-
-export interface SsoAccessDecision {
-  allowed: boolean;
-  /** Plain-language explanation shown in the test popup and the audit log. */
-  reason: string;
+  const family = issuerFamily(cfg.issuer);
+  const known = await withUserInfo(config, claims, tokens.access_token, family);
+  return { identity: extractIdentity(known, family), claimNames: Object.keys(known) };
 }
 
 /**
- * Who may sign in.
+ * The ID token's claims, with the address and whether it is verified taken
+ * from the provider's userinfo endpoint when the token doesn't say.
  *
- * An address on the explicit list always may. A domain match is enough for
- * most providers, but not for Google: anyone can create a personal Google
- * account on a company address (a group's address, an alias, a shared
- * mailbox), and Google will vouch for that email. Such an account carries no
- * `hd` claim; an account in a Google Workspace or Cloud Identity organisation
- * does. Since a domain can belong to only one such organisation, "has an hd
- * claim and an allowed email domain" means "is in the organisation that owns
- * the domain". Google's own guidance is to check hd for exactly this.
+ * A provider may keep an ID token short when an access token comes with it.
+ * Okta's own does: the address is in there, email_verified is not, and every
+ * sign-in was refused as unverified although Okta would have confirmed it.
+ *
+ * Both are taken together or not at all: "verified" says something about the
+ * address beside it and nothing about another one.
  */
-export function evaluateSsoAccess(
-  cfg: Pick<SsoConfig, "issuer" | "allowedDomains" | "allowedEmails" | "allowAnyIdpUser">,
-  identity: Pick<OidcIdentity, "email" | "hostedDomain">
-): SsoAccessDecision {
-  const normalized = identity.email.toLowerCase();
-  const domain = normalized.slice(normalized.indexOf("@") + 1);
-  const google = issuerFamily(cfg.issuer) === "google";
-  if (cfg.allowedEmails.includes(normalized)) {
-    return { allowed: true, reason: `${normalized} is on the allowed email list` };
+async function withUserInfo(
+  config: client.Configuration,
+  claims: client.IDToken,
+  accessToken: string | undefined,
+  family: IssuerFamily
+): Promise<client.IDToken> {
+  const told = typeof claims.email === "string" && parseVerified(claims.email_verified) !== null;
+  // Entra has nothing to add: it never says, and is trusted without.
+  if (told || family === "entra" || !accessToken || !config.serverMetadata().userinfo_endpoint) {
+    return claims;
   }
-  if (cfg.allowedDomains.includes(domain)) {
-    if (google && !identity.hostedDomain) {
-      return {
-        allowed: false,
-        reason: `${normalized} is a personal Google account, not one in your Google Workspace. Only accounts in the organisation that owns ${domain} may sign in by domain; add the address to the allowed email list to let this one in.`,
-      };
-    }
-    return { allowed: true, reason: `the domain ${domain} is allowed` };
-  }
-  if (cfg.allowAnyIdpUser && !google) {
+  try {
+    const info = await client.fetchUserInfo(config, accessToken, claims.sub);
+    if (typeof info.email !== "string") return claims;
     return {
-      allowed: true,
-      reason: "any account the identity provider authenticates is allowed",
-    };
+      ...claims,
+      email: info.email,
+      email_verified: info.email_verified,
+      ...(pickName(claims) === null && typeof info.name === "string" ? { name: info.name } : {}),
+    } as client.IDToken;
+  } catch (e) {
+    // What the token itself says stands, and the refusal names what is missing.
+    console.warn("[sso] could not read the provider's userinfo:", errorDetail(e));
+    return claims;
   }
-  return {
-    allowed: false,
-    reason: `${normalized} is not an allowed email and ${domain} is not an allowed domain`,
-  };
 }

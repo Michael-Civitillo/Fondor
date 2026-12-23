@@ -4,6 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
+    "prebuild": "node scripts/check-build-output.mjs",
     "build": "next build",
     "postbuild": "node scripts/prune-standalone.mjs",
     "start": "next start",

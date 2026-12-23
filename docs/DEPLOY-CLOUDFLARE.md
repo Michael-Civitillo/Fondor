@@ -127,11 +127,14 @@ npm ci && npm run build
 APP_PASSWORD='…' APP_SESSION_SECRET='…' \
 APP_ALLOWED_ORIGINS=https://admin.example.com TRUSTED_PROXY=true \
 OPEN_ADMIN_DATA_DIR=/var/lib/open-admin \
-npm start
+npm start -- -H 127.0.0.1
 ```
 
-Wrap that in systemd, pm2 or a Windows service so it restarts. `npm start`
-binds `localhost`, which is what you want with `cloudflared` on the same host.
+Wrap that in systemd, pm2 or a Windows service so it restarts. **Keep
+`-H 127.0.0.1`.** Without it `npm start` answers on every network address of
+the machine, and anyone who can reach port 3000 directly goes around
+Cloudflare Access; with `TRUSTED_PROXY=true` they could also claim any client
+address, which takes the limit off password guesses.
 
 ### The one setting that matters
 

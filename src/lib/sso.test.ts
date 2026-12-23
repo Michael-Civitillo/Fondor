@@ -5,10 +5,18 @@
 import { TEST_DATA_DIR } from "./test-support/isolated-env";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { generateKeyPairSync, sign } from "node:crypto";
 import dnsPromises from "node:dns/promises";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import type * as client from "openid-client";
-import { checkIssuer, evaluateSsoAccess, extractIdentity, loadOidcClient, OidcFlowError } from "./oidc";
+import {
+  checkIssuer,
+  completeOidcAuthorization,
+  extractIdentity,
+  loadOidcClient,
+  OidcFlowError,
+} from "./oidc";
+import { evaluateSsoAccess } from "./sso-access";
 import { consumeHandshake } from "./oidc-handshake";
 import {
   hostResolvesPrivate,
@@ -315,5 +323,83 @@ describe("the sign-in callback", () => {
     for (let i = 0; i < 500; i++) if (auditThrottled("sso-callback:anon", entry, 20, 60_000)) written++;
     assert.equal(written, 20);
     assert.equal(fs.readFileSync(AUDIT_LOG_PATH, "utf-8").trim().split("\n").length, 20);
+  });
+});
+
+describe("an ID token that doesn't say whether the address is verified", () => {
+  const issuer = "https://example.okta.com";
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const part = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  const jwt = (claims: object) => {
+    const body = `${part({ alg: "RS256", kid: "k" })}.${part(claims)}`;
+    return `${body}.${sign("RSA-SHA256", Buffer.from(body), privateKey).toString("base64url")}`;
+  };
+  afterEach(() => mock.restoreAll());
+
+  /** Sign in against a provider that sends these claims and this userinfo. */
+  let client = 0;
+  async function signIn(claims: Record<string, unknown>, userinfo: Record<string, unknown> | null) {
+    const now = Math.floor(Date.now() / 1000);
+    let asked = 0;
+    const reply = (body: object, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+      const path = new URL(String(input instanceof Request ? input.url : input)).pathname;
+      if (path === "/token") {
+        return reply({
+          access_token: "at", token_type: "Bearer", expires_in: 60,
+          id_token: jwt({ iss: issuer, aud: "c", sub: "u1", iat: now, exp: now + 60, nonce: "n", ...claims }),
+        });
+      }
+      if (path === "/keys") return reply({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "k", alg: "RS256", use: "sig" }] });
+      if (path === "/userinfo") {
+        asked++;
+        return userinfo ? reply({ sub: "u1", ...userinfo }) : reply({ error: "server_error" }, 500);
+      }
+      return reply({
+        issuer, authorization_endpoint: `${issuer}/auth`, token_endpoint: `${issuer}/token`, jwks_uri: `${issuer}/keys`,
+        userinfo_endpoint: `${issuer}/userinfo`, response_types_supported: ["code"],
+        id_token_signing_alg_values_supported: ["RS256"], subject_types_supported: ["public"],
+      });
+    });
+    mock.method(console, "warn", () => {});
+    const outcome = await completeOidcAuthorization(
+      {
+        issuer, clientId: "c", clientSecret: "s", updatedAt: `t${client++}`,
+        redirectUri: "http://localhost:3000/api/auth/oidc/callback",
+      } as SsoConfig,
+      "?code=x&state=st",
+      { v: 1, state: "st", nonce: "n", verifier: "v".repeat(43), mode: "login", next: "/" }
+    ).then(
+      ({ identity }) => identity,
+      (e) => (e as OidcFlowError).code
+    );
+    return { outcome, asked };
+  }
+
+  it("is completed from the provider's userinfo, as Okta needs", async () => {
+    const { outcome, asked } = await signIn({ email: "jane@example.com" }, { email: "jane@example.com", email_verified: true, name: "Jane" });
+    assert.equal(asked, 1);
+    assert.ok(typeof outcome === "object", String(outcome));
+    assert.deepEqual([outcome.email, outcome.emailVerified, outcome.name], ["jane@example.com", true, "Jane"]);
+  });
+
+  it("is not vouched for by a userinfo that says no, says nothing, or fails", async () => {
+    assert.equal((await signIn({ email: "jane@example.com" }, { email: "jane@example.com", email_verified: false })).outcome, "email_unverified");
+    assert.equal((await signIn({ email: "jane@example.com" }, { email: "jane@example.com" })).outcome, "email_unverified");
+    assert.equal((await signIn({ email: "jane@example.com" }, { email_verified: true })).outcome, "email_unverified");
+    assert.equal((await signIn({ email: "jane@example.com" }, null)).outcome, "email_unverified");
+  });
+
+  it("never lends one address's confirmation to another", async () => {
+    const { outcome } = await signIn({ email: "ceo@example.com" }, { email: "me@elsewhere.example", email_verified: true });
+    assert.ok(typeof outcome === "object");
+    assert.equal(outcome.email, "me@elsewhere.example");
+  });
+
+  it("isn't looked up when the token already says", async () => {
+    assert.equal((await signIn({ email: "jane@example.com", email_verified: true }, null)).asked, 0);
+    const refused = await signIn({ email: "jane@example.com", email_verified: false }, { email: "jane@example.com", email_verified: true });
+    assert.deepEqual([refused.outcome, refused.asked], ["email_unverified", 0]);
   });
 });

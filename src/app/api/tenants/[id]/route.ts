@@ -9,6 +9,7 @@ import {
   TenantNotFoundError,
 } from "@/lib/tenants-server";
 import { removeUnusedUploadedKey, withKeysLocked } from "@/lib/credential-files";
+import { forgetConnectionHealth } from "@/lib/connection-health";
 import { TENANT_COLORS, type TenantColor } from "@/lib/tenant-types";
 import {
   isValidEmail,
@@ -153,6 +154,9 @@ export async function PUT(
           ? { previousKeyDeleted: oldKeyDeleted }
           : {}),
         permissionSet: tenant.permissionSet ?? "full",
+        ...(before.geminiApiKey !== tenant.geminiApiKey
+          ? { aiKeyChange: !tenant.geminiApiKey ? "removed" : before.geminiApiKey ? "replaced" : "added" }
+          : {}),
       },
       outcome: "success",
       actor,
@@ -212,6 +216,7 @@ export async function DELETE(
       // uses it. The dialog that asks for this says which it will be.
       return keyFile ? removeUnusedUploadedKey(keyFile, getTenants()) : false;
     });
+    await forgetConnectionHealth(id);
     audit({
       action: "tenant.delete",
       tenantId: id,

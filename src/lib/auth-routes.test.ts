@@ -3,10 +3,12 @@
  */
 import { TEST_PASSWORD } from "./test-support/isolated-env";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { beforeEach, describe, it } from "node:test";
 import { NextRequest } from "next/server";
 import { POST as login } from "@/app/api/auth/login/route";
 import { POST as logout } from "@/app/api/auth/logout/route";
+import { AUDIT_LOG_PATH, resetAuditWriterState } from "./audit";
 import { resetRateLimits } from "./rate-limit";
 import { verifySessionToken } from "./auth";
 
@@ -58,5 +60,24 @@ describe("POST /api/auth/logout", () => {
     );
     assert.equal(res.status, 200);
     assert.equal(await verifySessionToken(cookie.split("=")[1]), false);
+  });
+});
+
+describe("the audit log", () => {
+  it("has a line for a sign-in and for each wrong guess, and never the password", async () => {
+    fs.rmSync(AUDIT_LOG_PATH, { force: true });
+    resetAuditWriterState();
+    await login(loginRequest("a wrong guess"));
+    await login(loginRequest(TEST_PASSWORD));
+    const text = fs.readFileSync(AUDIT_LOG_PATH, "utf-8");
+    const entries = text.trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(
+      entries.map((e) => [e.action, e.outcome, e.actor ?? null]),
+      [
+        ["auth.password_login", "error", null],
+        ["auth.password_login", "success", "password-session"],
+      ]
+    );
+    assert.ok(!text.includes("a wrong guess") && !text.includes(TEST_PASSWORD));
   });
 });

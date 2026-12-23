@@ -150,6 +150,11 @@ describe("listLicenseAssignments", () => {
   it("doesn't mistake an ordinary refusal for a setup problem", () => {
     assert.equal(licensingSetupProblem(new Error("Backend Error")), null);
     assert.equal(licensingSetupProblem(null), null);
+    // Google's two other words for "not authorised".
+    for (const code of ["access_denied", "admin_policy_enforced"]) {
+      const refusal = Object.assign(new Error(code), { response: { status: 403, data: { error: code } } });
+      assert.equal(licensingSetupProblem(refusal), "scope_missing", code);
+    }
   });
 });
 

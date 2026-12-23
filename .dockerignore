@@ -21,6 +21,7 @@ app-config.json*
 delegation-sightings.json*
 security-check-history.json*
 connection-health.json*
-audit.log
+signed-out.json*
+audit.log*
 session-secret
 credentials

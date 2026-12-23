@@ -4,6 +4,7 @@ import { TenantNotFoundError } from "./tenants-server";
 // From google-errors, not admin-sdk: this file is imported by every route,
 // and admin-sdk brings the whole Google client stack with it.
 import {
+  GoogleTimeoutError,
   googleHttpStatus,
   isAbortError,
   LicenseChangedError,
@@ -21,6 +22,7 @@ import {
  *     already exists) and is otherwise reported as 502: the failure happened
  *     upstream, and monitors keying on 5xx should be able to tell an
  *     application bug (500) from Google saying no.
+ *   - no answer from Google in time → 504.
  *   - a cancelled request → 499 (nginx's "client closed request"): the caller
  *     hung up, so this is not a failure of ours and should not page anyone.
  *   - anything else       → 500
@@ -34,6 +36,7 @@ export function errorStatusFor(e: unknown): number {
   if (e instanceof LicenseChangedError) return 409;
   if (e instanceof NoSuchAccountError) return 404;
   if (isAbortError(e)) return 499;
+  if (e instanceof GoogleTimeoutError) return 504;
   const upstream = googleHttpStatus(e);
   if (upstream !== null) {
     return upstream === 404 || upstream === 409 ? upstream : 502;

@@ -167,3 +167,21 @@ describe("rotation", () => {
     );
   });
 });
+
+describe("after a line that was cut short", () => {
+  beforeEach(() => {
+    clearLogs();
+    resetAuditWriterState();
+  });
+
+  it("the next entry starts on a line of its own", () => {
+    // What a full disk or a crash leaves behind.
+    fs.writeFileSync(AUDIT_LOG_PATH, '{"ts":"T","action":"whole"}\n{"ts":"T","acti');
+    audit(entry({ n: 1 }));
+    audit(entry({ n: 2 }));
+    const read = lines();
+    assert.equal(read.length, 4);
+    assert.deepEqual([2, 3].map((i) => JSON.parse(read[i]).params.n), [1, 2]);
+    assert.ok(!fs.readFileSync(AUDIT_LOG_PATH, "utf-8").includes("\n\n"));
+  });
+});

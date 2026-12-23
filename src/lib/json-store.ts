@@ -28,13 +28,22 @@ import path from "path";
  * can't silently overwrite it. Used only when the file is genuinely unusable
  * (empty or unparseable) — never for a transient read error.
  */
-function quarantineFile(storePath: string): void {
+function quarantineFile(storePath: string, what: string): void {
+  const aside = `${storePath}.corrupt-${Date.now()}`;
+  let moved = true;
   try {
-    renameSync(storePath, `${storePath}.corrupt-${Date.now()}`);
+    renameSync(storePath, aside);
   } catch {
     // If we can't even move it, fall through — we still avoid throwing into the
     // request handler for the corruption case.
+    moved = false;
   }
+  // Said out loud: from here on the app behaves as if the file had never been
+  // there, and tenants that vanish without a word look like lost data.
+  console.error(
+    `[store] ${storePath} ${what}, so it is not used.` +
+      (moved ? ` It is kept as ${aside}: repair that file and put it back to restore it.` : "")
+  );
 }
 
 /**
@@ -55,7 +64,9 @@ export function readJsonObjectFile(
 
   let raw: string;
   try {
-    raw = readFileSync(storePath, "utf-8");
+    // Without the byte order mark some editors put in front (Windows
+    // PowerShell among them), which JSON.parse takes for a mistake.
+    raw = readFileSync(storePath, "utf-8").replace(/^\uFEFF/, "");
   } catch (e) {
     // The existsSync above raced a delete (external cleanup or a concurrent
     // quarantine rename): a missing file is the same benign "no store yet"
@@ -72,7 +83,7 @@ export function readJsonObjectFile(
     // Existing-but-empty file: preserve it before returning an empty store so a
     // subsequent write can't overwrite a (possibly externally truncated) config
     // with no trace. After the rename the path is gone, so this happens once.
-    quarantineFile(storePath);
+    quarantineFile(storePath, "is empty");
     return null;
   }
 
@@ -82,12 +93,12 @@ export function readJsonObjectFile(
     // corrupt as unparseable content — quarantine it too, or the next write
     // would silently overwrite the evidence with an empty store.
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      quarantineFile(storePath);
+      quarantineFile(storePath, "does not hold what it should");
       return null;
     }
     return parsed as Record<string, unknown>;
-  } catch {
-    quarantineFile(storePath);
+  } catch (e) {
+    quarantineFile(storePath, `is not valid JSON (${e instanceof Error ? e.message : String(e)})`);
     return null;
   }
 }

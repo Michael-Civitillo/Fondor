@@ -3,14 +3,19 @@ import { sessionRefusal } from "@/lib/route-guard";
 import { NextRequest, NextResponse } from "next/server";
 import { updateAppConfig } from "@/lib/app-config";
 import {
+  getTenants,
   getTenantStoreSnapshot,
   replaceTenantStore,
+  withTenantStoreRollback,
 } from "@/lib/tenants-server";
 import { importSsoConfig, readSsoConfig } from "@/lib/sso-server";
 import {
   placeCredentialFile,
   MAX_CREDENTIAL_FILE_BYTES,
   type CredentialPlacement,
+  discardPlacedKey,
+  unusedUploadedKeys,
+  withKeysLocked,
 } from "@/lib/credential-files";
 import { audit } from "@/lib/audit";
 import { actorFromRequest } from "@/lib/session";
@@ -318,55 +323,70 @@ export async function POST(req: NextRequest) {
         ? appPart.onboardingCompletedAt
         : null;
 
-    // ---- Restore embedded key files (validation is done — safe to write) --
-    const placements = new Map<string, CredentialPlacement>();
-    for (const p of pending) {
-      const content = credFiles.get(p.rawPath);
-      if (content === undefined || placements.has(p.rawPath)) continue;
-      const placement = await placeCredentialFile(p.rawPath, p.credPath, content);
-      placements.set(p.rawPath, placement);
-      if (placement.note) notes.push(placement.note);
-      if (placement.warning) warnings.push(placement.warning);
-    }
-    const filesRestored = [...placements.values()].filter(
-      (p) => p.restored
-    ).length;
-
-    // ---- Build final tenants --------------------------------------------
-    const tenants: Tenant[] = pending.map((p) => {
-      const placement = placements.get(p.rawPath);
-      // credPath is always set when there's no placement — a tenant with an
-      // invalid path and no embedded content was rejected above.
-      const finalPath = placement ? placement.path : p.credPath!;
-      if (!placement && !existsSync(finalPath)) {
-        warnings.push(
-          `Tenant "${p.name}": credentials file ${finalPath} does not exist on this server yet — copy the service-account JSON there before running operations.`
-        );
-      }
-      const { rawPath: _raw, credPath: _cred, ...tenant } = p;
-      void _raw;
-      void _cred;
-      return { ...tenant, credentialsFile: finalPath };
-    });
-
-    // ---- Persist --------------------------------------------------------
-    // The tenant list first, then single sign-on, so a failure in between
-    // never leaves one bundle's sign-in settings beside another's tenants: if
-    // single sign-on can't be written, the tenant list goes back as it was.
-    await replaceTenantStore(tenants, activeTenantId);
-    let ssoResult: Awaited<ReturnType<typeof importSsoConfig>>;
-    try {
-      ssoResult = await importSsoConfig(appPart.sso ?? null);
-    } catch (e) {
+    // Under the lock tenant edits and deletes take: a key file put in place
+    // here must not be tidied away before the tenant that uses it is saved.
+    // If anything in here fails, everything it changed is put back.
+    const { tenants, filesRestored, ssoResult, leftBehind } = await withKeysLocked(async () => {
+      // Read again: somebody may have saved a tenant while this waited.
+      const replaced = getTenants();
+      const placements = new Map<string, CredentialPlacement>();
       try {
-        await replaceTenantStore(previous.tenants, previous.activeTenantId);
-      } catch (rollbackError) {
-        console.error("[config.import] could not restore the previous tenant list:", rollbackError);
-        throw new Error(
-          `Restoring single sign-on failed (${e instanceof Error ? e.message : String(e)}), and the previous tenant list could not be put back either. The tenant list is the bundle's; single sign-on is unchanged.`
-        );
+        // ---- Restore embedded key files (validation is done — safe to write)
+        for (const p of pending) {
+          const content = credFiles.get(p.rawPath);
+          if (content === undefined || placements.has(p.rawPath)) continue;
+          placements.set(p.rawPath, await placeCredentialFile(p.rawPath, p.credPath, content));
+        }
+
+        // ---- Build final tenants ------------------------------------------
+        const missing: string[] = [];
+        const tenants: Tenant[] = pending.map((p) => {
+          const placement = placements.get(p.rawPath);
+          // credPath is always set when there's no placement — a tenant with an
+          // invalid path and no embedded content was rejected above.
+          const finalPath = placement ? placement.path : p.credPath!;
+          if (!placement && !existsSync(finalPath)) {
+            missing.push(
+              `Tenant "${p.name}": credentials file ${finalPath} does not exist on this server yet — copy the service-account JSON there before running operations.`
+            );
+          }
+          const { rawPath: _raw, credPath: _cred, ...tenant } = p;
+          void _raw;
+          void _cred;
+          return { ...tenant, credentialsFile: finalPath };
+        });
+
+        // ---- Persist ------------------------------------------------------
+        // The tenant list first, then single sign-on, so a failure in between
+        // never leaves one bundle's sign-in settings beside another's tenants.
+        const ssoResult = await withTenantStoreRollback(async () => {
+          await replaceTenantStore(tenants, activeTenantId);
+          return importSsoConfig(appPart.sso ?? null);
+        });
+        for (const { note, warning } of placements.values()) {
+          if (note) notes.push(note);
+          if (warning) warnings.push(warning);
+        }
+        warnings.push(...missing);
+        return {
+          tenants,
+          filesRestored: [...placements.values()].filter((p) => p.restored).length,
+          ssoResult,
+          leftBehind: unusedUploadedKeys(replaced, tenants),
+        };
+      } catch (e) {
+        for (const placement of placements.values()) discardPlacedKey(placement, getTenants());
+        throw e;
       }
-      throw e;
+    });
+    if (leftBehind.length > 0) {
+      warnings.push(
+        `${leftBehind.length === 1 ? "A key file" : `${leftBehind.length} key files`} of the tenants this replaced ${
+          leftBehind.length === 1 ? "is" : "are"
+        } still on the server and used by no tenant now: ${leftBehind.slice(0, 5).join(", ")}${
+          leftBehind.length > 5 ? ` and ${leftBehind.length - 5} more` : ""
+        }. Delete ${leftBehind.length === 1 ? "it" : "them"} once you are sure this was the right bundle.`
+      );
     }
     warnings.push(...ssoResult.warnings);
     await updateAppConfig((config) => {
@@ -405,7 +425,7 @@ export async function POST(req: NextRequest) {
           activeTenantId && tenants.some((t) => t.id === activeTenantId)
             ? activeTenantId
             : tenants[0]?.id ?? null,
-        sso: Boolean(ssoResult.config),
+        sso: ssoResult.restored,
         ssoEnabled: Boolean(ssoResult.config?.enabled),
         credentialFiles: filesRestored,
       },

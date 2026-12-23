@@ -45,6 +45,9 @@ export async function GET(request: NextRequest) {
         // Old enough that the dashboard should run a new check, and that a
         // fault of the moment (no connection, say) should no longer be shown.
         stale: health ? healthIsStale(health) : false,
+        // How old it is by this server's clock, which wrote the time on it.
+        // The browser's own clock can be hours out.
+        ageMs: health ? Math.max(0, Date.now() - Date.parse(health.checkedAt)) || 0 : null,
         // Whether a Gemini key exists, never the key.
         ai: Boolean(tenant?.geminiApiKey || process.env.GOOGLE_GENERATIVE_AI_API_KEY),
         // Whether any Security Check has ever finished on this install: the

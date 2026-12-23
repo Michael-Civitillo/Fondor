@@ -433,7 +433,7 @@ export default function SsoPage() {
         open={confirm === "remove"}
         onOpenChange={closeConfirm}
         title="Remove single sign-on"
-        summary="Deletes the identity provider configuration from this server. Nothing changes at the provider, and password sign-in stays available."
+        summary="Deletes the identity provider configuration from this server. Nothing changes at the provider. Everyone who signed in this way is signed out, and signs in with the Open Admin password from then on."
         tenant={null}
         severity="medium"
         confirmLabel={dialogError ? "Try again" : "Remove configuration"}

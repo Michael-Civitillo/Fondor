@@ -53,8 +53,8 @@ It began as a wrapper around Google's [Workspace CLI](https://github.com/googlew
 
 ### Safety & ops
 
-- 🔐 **Password gate + signed sessions** — App refuses to serve any route without `APP_PASSWORD` set. HMAC-signed session cookies, 12h TTL, rate-limited login, and signing out revokes the token server-side rather than only clearing the cookie.
-- 🔑 **Single sign-on (OIDC)** — Sign in with Google, Microsoft Entra ID, Okta, or any OpenID Connect provider instead of (or alongside) the shared password. A pop-up wizard registers the app, checks the issuer, runs a real test sign-in, and only then enables it. Allowlist by domain or email; sessions and audit entries record who signed in.
+- 🔐 **Password gate + signed sessions** — App refuses to serve any route without `APP_PASSWORD` set. HMAC-signed session cookies, 12h TTL, rate-limited login, and signing out revokes the token server-side rather than only clearing the cookie. Changing `APP_PASSWORD` signs out everyone who used it.
+- 🔑 **Single sign-on (OIDC)** — Sign in with Google, Microsoft Entra ID, Okta, or any OpenID Connect provider instead of (or alongside) the shared password. A pop-up wizard registers the app, checks the issuer, runs a real test sign-in, and only then enables it. Allowlist by domain or email; sessions and audit entries record who signed in. Taking someone off the allowed list, or switching single sign-on off, ends their session at once.
 - 🧭 **First-launch onboarding** — A fresh install takes you straight to the guided setup on first login. Hand it your service account key and it fills in the Google side for you: one link switches on the APIs in the right project, another opens the Admin console with the client ID and scopes already entered. Saving the tenant checks the connection with Google there and then, and names the one thing that is wrong (a typo in the admin address, a missing approval, an API that is off) instead of failing later. Skip it or come back to it any time from **Setup** in the sidebar.
 - 🚦 **Connection status, everywhere** — The dashboard shows who Open Admin is connected as and how many permissions Google has authorised. A page that needs a permission the tenant doesn't have says so at the top, before you fill in the form. Opening the dashboard checks again when the last result is a day old, or only minutes old if nothing worked, so an outage doesn't leave warnings behind.
 - 🔎 **Audits-only mode** — Not ready to grant everything? Start a tenant on six permissions (four of them read-only by Google's own definition) and run Security Check, Sharing Audit and Activity Reports. Move to the full set when you want the rest.
@@ -62,7 +62,7 @@ It began as a wrapper around Google's [Workspace CLI](https://github.com/googlew
 - 🔔 **Update notice (opt-in)** — Off by default. Tick one box in **App Settings** and Open Admin asks GitHub about twice a day which release is the newest, then shows a one-line note in the menu when yours is older. It downloads and installs nothing, and the request says nothing about your organisation. Until you tick the box it contacts nobody.
 - 🛡️ **CSRF protection** — Same-origin Origin/Referer check on every mutating API route, validated against the canonical request host.
 - ⚠️ **Confirmation dialogs, enforced server-side** — Every destructive action (domain change, calendar transfer, external email transfer, offboarding, account suspension, account creation, password reset, licence changes, signature replacement, Drive transfer, mailbox import, bulk un-share) shows a before→after diff and requires you to type the target email or identifier. The API re-checks that typed value, so the guard holds for anything calling the routes directly, not just the browser.
-- 📜 **Audit log** — Append-only JSON-lines log of every mutation — tenant edits included — recording which operator ran it (their single sign-on address, or `password-session`), with secrets redacted and rejected payloads bounded (`AUDIT_LOG_PATH` env var to control location). Rotates at 8 MB keeping three older files, so a long-running install stays bounded at ~32 MB. The **Audit Log** page reads it in the app: filter by action, outcome, tenant and date, and export what you see as CSV.
+- 📜 **Audit log** — Append-only JSON-lines log of every mutation and every sign-in — tenant edits and wrong passwords included — recording which operator ran it (their single sign-on address, or `password-session`), with secrets redacted and rejected payloads bounded (`AUDIT_LOG_PATH` env var to control location). Rotates at 8 MB keeping three older files, so a long-running install stays bounded at ~32 MB. The **Audit Log** page reads it in the app: filter by action, outcome, tenant and date, and export what you see as CSV.
 - 🧪 **Atomic config writes** — `tenants.json`, `sso.json` and `app-config.json` share one store implementation: tmp-file + fsync + rename with an in-process mutex, so a crash mid-write can't corrupt your config.
 
 ### Polish
@@ -261,7 +261,7 @@ docker run -d --name open-admin -p 3000:3000 -v open-admin-data:/data \
   -e APP_PASSWORD='something-long-and-random' open-admin
 ```
 
-Open [http://localhost:3000](http://localhost:3000). State lives in the `open-admin-data` volume. To serve it under a real hostname, set `APP_ALLOWED_ORIGINS=https://admin.example.com` and put a proxy in front — the [Cloudflare guide](docs/DEPLOY-CLOUDFLARE.md) ships a ready-made Compose file with `cloudflared` alongside.
+Open [http://localhost:3000](http://localhost:3000). State lives in the `open-admin-data` volume. On another port (`-p 3001:3000`), or to reach it from other machines, also name the address you type, or every sign-in is refused as cross-origin: `-e APP_ALLOWED_ORIGINS=http://localhost:3001`. To serve it under a real hostname, set `APP_ALLOWED_ORIGINS=https://admin.example.com` and put a proxy in front — the [Cloudflare guide](docs/DEPLOY-CLOUDFLARE.md) ships a ready-made Compose file with `cloudflared` alongside.
 
 ### From source
 
@@ -379,7 +379,7 @@ For the AI features, you'll also need a [Gemini API key](https://aistudio.google
 export GOOGLE_GENERATIVE_AI_API_KEY=your-key-here
 ```
 
-Without one, everything but AI Command and User Audit works, and the dashboard says where to add it.
+Without one, everything but AI Command, User Audit and the Activity Reports digest works, and the dashboard says where to add it.
 
 ## 🔒 Production deployment
 
@@ -393,8 +393,8 @@ Open Admin is designed to be safe to run against a real tenant, but a few env va
 | `GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE` | ⚠️ if not using per-tenant config | Path to service account JSON. |
 | `GOOGLE_GENERATIVE_AI_API_KEY` | ⚠️ for AI features | Gemini API key. |
 | `APP_ALLOWED_ORIGINS` | ✅ behind a proxy | Comma-separated public origin(s) browsers use, e.g. `https://admin.example.com`. Behind Cloudflare Tunnel, nginx or Docker with a hostname the browser's `Origin` is the public URL while the server only knows the address it bound — without this every mutating request is refused (403). |
-| `TRUSTED_PROXY` | optional | Set to `true` when nothing but a trusted proxy can reach the app; per-address login rate limiting then reads `X-Forwarded-For`. |
-| `OPEN_ADMIN_DATA_DIR` | optional | Where `tenants.json`, `app-config.json`, `sso.json`, `delegation-sightings.json`, `connection-health.json`, `audit.log` and uploaded or imported keys (`credentials/`) are kept (defaults to the working directory). An uploaded key is deleted once no tenant uses it. The packaged Windows build sets this to your user profile. |
+| `TRUSTED_PROXY` | optional | Set to `true` when nothing but a trusted proxy can reach the app. The limit on password guesses is then kept per address, taken from the last entry of `X-Forwarded-For`, so the proxy has to add it. Cloudflare does; for nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. |
+| `OPEN_ADMIN_DATA_DIR` | optional | Where `tenants.json`, `app-config.json`, `sso.json`, `delegation-sightings.json`, `connection-health.json`, `signed-out.json`, `audit.log` and uploaded or imported keys (`credentials/`) are kept (defaults to the working directory). Move the folder as a whole and its uploaded keys are found where it is now. An uploaded key is deleted with the last tenant that uses it, or when that tenant gets another key; restoring a configuration deletes none and lists the ones it leaves unused. The packaged Windows build sets this to your user profile. |
 | `AUDIT_LOG_PATH` | optional | Override location of the append-only audit log (defaults to `./audit.log`). At 8 MB it rotates to `audit.log.1`, shifting older files up to `.3` and dropping the rest — about 32 MB of history, all mode 0600. The in-app viewer reads the current file; the rotated ones are there for your own archive or log shipper. |
 | `GWS_CREDENTIALS_DIR` | optional | Allowlist a directory; tenant credential paths must live underneath it, and uploaded keys are stored there. Open Admin only ever deletes its own copies from it, never a file you put there. |
 | `SSO_CONFIG_PATH` | optional | Override location of the single sign-on config (defaults to `./sso.json`). |
@@ -417,14 +417,19 @@ self-contained server, which is what the Docker image runs:
 npm run build
 cp -r public .next/standalone/                # static assets the server serves
 cp -r .next/static .next/standalone/.next/
-node .next/standalone/server.js              # one process, ~97 MB idle
+OPEN_ADMIN_DATA_DIR="$PWD" node .next/standalone/server.js   # one process, ~97 MB idle
 ```
+
+**Keep `OPEN_ADMIN_DATA_DIR`, and never point it inside `.next`.** It is where
+your tenants, their keys and the audit log are kept, and every build empties
+`.next`. The server answers on every network address of the machine; add
+`HOSTNAME=127.0.0.1` when only a proxy on the same machine should reach it.
 
 To keep V8 from sizing its heap to the whole machine, start it the way the
 Docker image does:
 
 ```bash
-NODE_OPTIONS="--max-old-space-size=768 --max-semi-space-size=4" \
+OPEN_ADMIN_DATA_DIR="$PWD" NODE_OPTIONS="--max-old-space-size=768 --max-semi-space-size=4" \
   node --heap-growing-percent=20 .next/standalone/server.js
 ```
 
@@ -458,7 +463,7 @@ The configuration — including the client secret — lives in `sso.json` (gitig
 **App Settings → Configuration backup** exports the whole setup as one JSON bundle, and restores it on any other instance. Back up: click **Review & export** and type the confirmation it asks for. Restore: install the app, log in, pick the file, click **Review & import**. That's it.
 
 - The bundle contains everything: single sign-on settings (client secret included), every tenant with its Gemini key, and the **service-account JSON key files themselves** — so the restore needs no side-channel key copying. Treat the file like a password.
-- On import, key files land in the credentials directory — `GWS_CREDENTIALS_DIR` if set, else `./credentials/`. A bundle's original path is reused only when it already sits inside that directory; anything else (a Windows export restored onto Linux, a path from someone else's home directory, an absolute path chosen by whoever wrote the bundle) is relocated there and the tenant re-pointed automatically, so restoring a file cannot write outside the one directory the app owns. An existing different file at a target path is kept as a `.bak`, never destroyed.
+- On import, key files land in the credentials directory — `GWS_CREDENTIALS_DIR` if set, else `./credentials/`. A bundle's original path is reused only when it already sits inside that directory; anything else (a Windows export restored onto Linux, a path from someone else's home directory, an absolute path chosen by whoever wrote the bundle) is relocated there and the tenant re-pointed automatically, so restoring a file cannot write outside the one directory the app owns. A file already there that holds another key is left alone, and the bundle's key gets a name of its own. A restore that fails puts everything back as it was.
 - Import **replaces** the target server's single sign-on settings and tenant list (it's a restore, not a merge) and previews what's inside first. On a fresh server it's a single click; overwriting an already-configured server asks you to type `REPLACE`.
 - A restored single sign-on configuration keeps the password form on until it passes a test sign-in on the new server, so a bundle can never lock you out. A bundle exported without secrets can't restore single sign-on at all (the settings are skipped with a warning) unless the server already holds the same client's secret.
 - The **Include secrets and key files** checkbox picks which download you get. Ticked (the default), **Review & export** asks you to type `EXPORT SECRETS` first — the file it then hands over carries every service-account private key and the single sign-on client secret, so the server refuses to produce it on a bare link a stray click or an embedded image could follow. Unticked, **Export without secrets** is a plain download with the secrets and key files stripped, fine for sharing a config layout.

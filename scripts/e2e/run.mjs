@@ -1252,7 +1252,7 @@ try {
   // -------------------------------------------- Faults that come and go
   console.log("\nConnection: faults that come and go");
   const recheck = () => api("GET", `/api/admin/preflight-scopes?tenantId=${firstTenant.id}&fresh=1`);
-  const outOfReach = page.locator("[data-out-of-reach]");
+  const outOfReach = page.locator("[data-out-of-reach='permission']");
 
   // One request lost on the way.
   await control("/__delegation?dropToken=https://www.googleapis.com/auth/drive");
@@ -1260,6 +1260,11 @@ try {
   await page.goto(`${BASE}/`);
   await pill.filter({ hasText: /14 of 15 permissions · no clear answer for 1/ }).waitFor({ timeout: 15_000 });
   eq("and locks no page on the dashboard", await outOfReach.count(), 0);
+  eq(
+    "without a Gemini key, User Audit alone is marked as needing one",
+    await page.locator("[data-out-of-reach='ai']").evaluateAll((cards) => cards.map((c) => c.getAttribute("href")).join()),
+    "/audit"
+  );
   await page.goto(`${BASE}/drive-transfer`);
   await page.waitForLoadState("networkidle");
   eq("Drive Transfer, whose request it was, says nothing", await pageNotice.count(), 0);

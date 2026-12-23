@@ -75,9 +75,10 @@ export async function readCappedBody(
   } catch {
     return "";
   } finally {
-    // Discard anything unread (the too-large path) and release the lock. On the
-    // normal path the stream is already closed, so this is a no-op.
-    reader.cancel().catch(() => {});
+    // Let go of it, but don't cancel it: cancelling a body that is still
+    // arriving closes the connection, and the sender would see that and not
+    // the answer that says the body was too large.
+    reader.releaseLock();
   }
   return text;
 }

@@ -213,6 +213,9 @@ export const PAGE_NEEDS: Readonly<Record<string, PageNeeds>> = {
   },
 };
 
+/** Pages that can't do anything without a Gemini key for the AI features. */
+export const PAGES_NEEDING_AI: ReadonlySet<string> = new Set(["/audit"]);
+
 /** Pages that work with no Google connection at all. */
 export const PAGES_WITHOUT_GOOGLE: ReadonlySet<string> = new Set([
   "/",

@@ -1,7 +1,11 @@
 import {
   appendFileSync,
   chmodSync,
+  closeSync,
   existsSync,
+  fstatSync,
+  openSync,
+  readSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -166,11 +170,13 @@ function rotateIfAtCap(): void {
   trackedLogSize = 0;
 }
 
-/** Forget the cached log size and any rotation back-off. For tests. */
+/** Forget the cached log size, any rotation back-off and what was held back. For tests. */
 export function resetAuditWriterState(): void {
   trackedLogSize = null;
   appendsSinceStat = 0;
   rotationRetryAfter = 0;
+  mayEndMidLine = true;
+  throttles.clear();
 }
 
 /**
@@ -260,11 +266,39 @@ export function preparedEntry(entry: AuditEntry, ts: string): Record<string, unk
   };
 }
 
+/**
+ * Whether the log may end in the middle of a line: a full disk or a crash cut
+ * an entry short. Not known until this process has looked, or has written.
+ */
+let mayEndMidLine = true;
+
+/** The log's last byte is something other than the end of a line. */
+function endsMidLine(): boolean {
+  let fd: number;
+  try {
+    fd = openSync(AUDIT_LOG_PATH, "r");
+  } catch {
+    return false;
+  }
+  try {
+    const { size } = fstatSync(fd);
+    const last = Buffer.alloc(1);
+    return size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function audit(entry: AuditEntry): void {
   try {
-    const line = JSON.stringify(preparedEntry(entry, new Date().toISOString())) + "\n";
+    const written = JSON.stringify(preparedEntry(entry, new Date().toISOString())) + "\n";
     rotateIfAtCap();
+    // On a line of its own, whatever is before it: added to the end of a
+    // cut-off entry, this one could not be read either.
+    const line = mayEndMidLine && endsMidLine() ? `\n${written}` : written;
+    mayEndMidLine = true;
     appendFileSync(AUDIT_LOG_PATH, line, { encoding: "utf-8", mode: 0o600 });
+    mayEndMidLine = false;
     if (trackedLogSize !== null) trackedLogSize += Buffer.byteLength(line);
     appendsSinceStat++;
   } catch (e) {

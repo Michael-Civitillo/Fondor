@@ -99,7 +99,7 @@ function findServerJs(dir, depth) {
  * a crashed write can leave behind.
  */
 export const LOCAL_STATE_RE =
-  /^(tenants\.json|sso\.json|app-config\.json|delegation-sightings\.json|security-check-history\.json|connection-health\.json|session-secret|audit\.log)(\..*)?$/;
+  /^(tenants\.json|sso\.json|app-config\.json|delegation-sightings\.json|security-check-history\.json|connection-health\.json|signed-out\.json|session-secret|audit\.log)(\..*)?$/;
 
 /** Environment files, which carry the password and the session secret. */
 export const ENV_FILE_RE = /^\.env(\..*)?$/;
@@ -126,6 +126,33 @@ export function pruneLocalState(dir) {
     }
   }
   return removed;
+}
+
+/**
+ * State files in a build output that exist nowhere else: what a server
+ * started from inside it has written. A copy of a file in the project folder
+ * is not one of them (the file tracer makes those), so losing it loses nothing.
+ */
+export function onlyCopies(outputDir, projectDir) {
+  if (!fs.existsSync(outputDir)) return [];
+  const found = [];
+  for (const entry of fs.readdirSync(outputDir, { withFileTypes: true })) {
+    if (entry.isFile()) found.push(entry.name);
+    else if (entry.name === CREDENTIALS_DIR) {
+      found.push(
+        ...collectFiles(path.join(outputDir, entry.name)).map((f) => `${CREDENTIALS_DIR}/${f}`)
+      );
+    }
+  }
+  return findLocalState(found).filter((name) => {
+    if (name === ".env.example") return false;
+    try {
+      const copy = fs.readFileSync(path.join(outputDir, name));
+      return !copy.equals(fs.readFileSync(path.join(projectDir, name)));
+    } catch {
+      return true;
+    }
+  });
 }
 
 /** Every file under `dir`, as POSIX paths relative to it. */

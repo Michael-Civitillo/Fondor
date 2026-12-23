@@ -93,10 +93,25 @@ export class RequestAbortedError extends Error {
 }
 
 /**
+ * Google did not answer within the time a call was given. The HTTP client
+ * reports that in the same words as a cancellation ("The operation was
+ * aborted."), which told the operator somebody had stopped it and kept a read
+ * from being tried again. The code is the one a connection that timed out
+ * lower down carries, so the retry rules treat the two alike.
+ */
+export class GoogleTimeoutError extends Error {
+  readonly code = "ETIMEDOUT";
+  constructor(ms: number, cause?: unknown) {
+    super(`Google did not answer within ${Math.round(ms / 1000)} seconds.`, { cause });
+    this.name = "GoogleTimeoutError";
+  }
+}
+
+/**
  * True for our own cancellation and for the shapes an aborted fetch reaches us
  * as through gaxios (which copies the DOMException name into `code`).
- * Deliberately does NOT match "TimeoutError": that is our own per-call timeout
- * firing, which is a real upstream failure and stays retriable.
+ * Deliberately does NOT match GoogleTimeoutError: that is our own per-call
+ * timeout firing, which is a real upstream failure and stays retriable.
  */
 export function isAbortError(e: unknown): boolean {
   if (e instanceof RequestAbortedError) return true;

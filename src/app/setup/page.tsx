@@ -44,7 +44,8 @@ import {
   TENANT_COLOR_CLASSES,
   type TenantColor,
 } from "@/lib/tenants";
-import { notifyTenantsChanged } from "@/lib/tenant-client";
+import { notifyTenantsChanged, setCurrentTenantState } from "@/lib/tenant-client";
+import type { Tenant } from "@/lib/tenant-types";
 import { ScopePreflightPanel, type PreflightState } from "@/components/scope-preflight-panel";
 import { connectionIsHealthy } from "@/lib/connection-diagnosis";
 import {
@@ -309,8 +310,12 @@ export default function SetupPage() {
         typeof data?.tenant?.name === "string" ? data.tenant.name : tenantForm.name.trim();
       if (!created) {
         // The first tenant is activated by the server on add. Activate
-        // explicitly anyway, so the check and what follows use this one.
-        await fetch(`/api/tenants/${id}/activate`, { method: "POST" }).catch(() => null);
+        // explicitly anyway, and move this tab to it, so the check and what
+        // follows use this one.
+        const activated = await fetch(`/api/tenants/${id}/activate`, { method: "POST" }).catch(
+          () => null
+        );
+        if (activated?.ok) setCurrentTenantState(id, data.tenant as Tenant);
       }
       setCreated({ id, name });
       // Saved with the tenant: neither secret stays in page state. The key
@@ -1178,8 +1183,9 @@ function TenantStep({
               placeholder={geminiSaved ? "Saved with the tenant" : "AIza…"}
             />
             <p>
-              Only AI Command and User Audit use it. Everything else works
-              without one, and you can add it later on the Tenants page. Get a
+              AI Command, User Audit and the digest on Activity Reports use
+              it. Everything else works without one, and you can add it later
+              on the Tenants page. Get a
               key at{" "}
               <a
                 href="https://aistudio.google.com/apikey"

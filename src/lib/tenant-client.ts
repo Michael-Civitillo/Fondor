@@ -93,11 +93,42 @@ function setList(next: TenantListSnapshot) {
 }
 
 /**
+ * Bring the current tenant up to date with a list the server just sent.
+ *
+ * A tab stays on the tenant it is on. The server keeps one active tenant for
+ * everybody, so taking that over moved an admin to another tenant because a
+ * colleague had switched on their own machine: a running scan or bulk job was
+ * stopped and its results cleared, and the next thing they did would have
+ * been for the wrong tenant. The server's is taken only by a tab that has
+ * none yet, or whose tenant is gone.
+ *
+ * `genBefore` is the generation from before the request: an answer that was
+ * overtaken by a switch says nothing about which tenant to be on.
+ */
+export function syncCurrentTenant(
+  tenants: readonly Tenant[],
+  serverActiveId: string | null,
+  genBefore: number
+): void {
+  const mine = tenants.find((t) => t.id === _currentTenantId);
+  if (mine) {
+    // Its latest details, such as a new name. Only when something changed: a
+    // write is news to everything that watches the tenant.
+    if (!sameTenantDetails(mine, _currentTenant)) setCurrentTenantState(mine.id, mine);
+    return;
+  }
+  if (_generation !== genBefore) return;
+  const next = tenants.find((t) => t.id === serverActiveId) ?? null;
+  // The first answer is always written: it is what marks the state as known.
+  if (_generation === 0 || (next?.id ?? null) !== _currentTenantId) {
+    setCurrentTenantState(next?.id ?? null, next);
+  }
+}
+
+/**
  * Fetch the tenant list. Callers at the same moment share one request (the
- * sidebar, the bootstrap and a page used to make three). When the server's
- * answer arrives it also sets the active tenant, unless the operator switched
- * while it was on its way: an answer from before a switch must not undo it.
- * A failed request keeps the last good list.
+ * sidebar, the bootstrap and a page used to make three). A failed request
+ * keeps the last good list.
  */
 export function loadTenantList(): Promise<void> {
   if (_listInflight) return _listInflight;
@@ -117,21 +148,7 @@ async function fetchTenantList(genBefore: number): Promise<void> {
     const activeId: string | null =
       typeof data?.activeTenantId === "string" ? data.activeTenantId : null;
     setList({ tenants, status: "loaded" });
-    if (_generation === genBefore) {
-      const next = activeId ? tenants.find((t) => t.id === activeId) ?? null : null;
-      // Only when something changed (or on the first load, which is what
-      // marks the state as known): a write bumps the generation, which other
-      // flows read as "the tenant moved under me".
-      const changed =
-        _generation === 0 ||
-        activeId !== _currentTenantId ||
-        (next ? !sameTenantDetails(next, _currentTenant) : _currentTenant !== null);
-      if (changed) setCurrentTenantState(activeId, next);
-    } else if (_currentTenantId) {
-      // Keep the operator's pick, with its latest details (a rename).
-      const mine = tenants.find((t) => t.id === _currentTenantId);
-      if (mine && !sameTenantDetails(mine, _currentTenant)) setCurrentTenantState(mine.id, mine);
-    }
+    syncCurrentTenant(tenants, activeId, genBefore);
   } catch {
     // Stale beats wrong-tenant: keep what was there.
     setList({ tenants: _list.tenants, status: _list.status === "loaded" ? "loaded" : "error" });

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { sessionRefusal } from "@/lib/route-guard";
 import { tenantFromRequest } from "@/lib/gws";
 import { preflightTenantScopesCached } from "@/lib/preflight";
-import { describeDiagnosis } from "@/lib/connection-diagnosis";
+import { connectionProblem } from "@/lib/connection-diagnosis";
 import { audit } from "@/lib/audit";
 import { actorFromRequest } from "@/lib/session";
 import { errorStatusFor } from "@/lib/api-errors";
@@ -67,28 +67,23 @@ export async function GET(request: NextRequest) {
       // first says anything about what is authorised.
       const refused = result.results.filter((r) => r.answer === "refused");
       const unclear = result.results.filter((r) => !r.authorized && r.answer !== "refused");
-      const failing = refused.length + unclear.length;
+      const problem = connectionProblem(result);
       audit({
         action: "tenant.preflight_scopes",
         tenantId: tenant.id,
         tenantName: tenant.name,
         params: {
           scopeCount: result.results.length,
-          failingScopes: failing,
+          failingScopes: refused.length + unclear.length,
           missingScopes: refused.map((r) => r.scope),
           unclearScopes: unclear.map((r) => r.scope),
           diagnosis: result.diagnosis,
+          adminRole: result.adminRole,
+          disabledApis: result.apis.filter((a) => a.state === "disabled").map((a) => a.id),
         },
-        outcome: failing > 0 ? "error" : "success",
-        error:
-          failing > 0
-            ? describeDiagnosis(result.diagnosis, {
-                total: result.results.length,
-                missing: refused.length,
-                unclear: unclear.length,
-                adminEmail: result.adminEmail,
-              }).title
-            : undefined,
+        // Everything the page would call a problem, not only the permissions.
+        outcome: problem ? "error" : "success",
+        error: problem ?? undefined,
         actor,
       });
     }

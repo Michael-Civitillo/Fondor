@@ -14,7 +14,12 @@ import {
   type ConnectionSnapshot,
 } from "@/lib/connection-client";
 import { connectionIsHealthy, describeDiagnosis } from "@/lib/connection-diagnosis";
-import { checkFacts, pageVerdict, unmetLabels } from "@/lib/page-permissions";
+import {
+  checkFacts,
+  PAGES_NEEDING_AI,
+  pageVerdict,
+  unmetLabels,
+} from "@/lib/page-permissions";
 import {
   Mail,
   CalendarDays,
@@ -372,8 +377,18 @@ export default function Dashboard() {
    * fix, said once in the status at the top. A card stays a link either way;
    * the page itself explains.
    */
-  function outOfReach(href: string): string | null {
-    if (!known || connection.source !== "tenant") return null;
+  function outOfReach(
+    href: string
+  ): { needs: "ai" | "permission"; label: string; why: string } | null {
+    if (!known || connection.source === "none") return null;
+    if (PAGES_NEEDING_AI.has(href) && !connection.ai) {
+      return {
+        needs: "ai",
+        label: "Needs a Gemini API key",
+        why: "It has the AI write its report, and no key is set.",
+      };
+    }
+    if (connection.source !== "tenant") return null;
     const verdict = pageVerdict(
       href,
       connection.permissionSet,
@@ -384,9 +399,13 @@ export default function Dashboard() {
     );
     if (unmet.length === 0) return null;
     const names = unmetLabels(unmet).join(", ");
-    return unmet.some((need) => need.why === "set")
-      ? `Not part of the audits-only permissions (needs ${names})`
-      : `Google has not authorised: ${names}`;
+    return {
+      needs: "permission",
+      label: "Needs more permissions",
+      why: unmet.some((need) => need.why === "set")
+        ? `Not part of the audits-only permissions (needs ${names})`
+        : `Google has not authorised: ${names}`,
+    };
   }
 
   return (
@@ -465,12 +484,17 @@ export default function Dashboard() {
             AI Command (type a request in plain English) is off: it needs a
             Gemini API key.
           </span>
-          <Link
-            href="/tenants"
-            className="rounded-sm font-medium text-foreground underline underline-offset-2 outline-none focus-visible:ring-3 focus-visible:ring-ring/40"
-          >
-            Add one on the Tenants page
-          </Link>
+          {connection.source === "environment" ? (
+            // No tenant to add one to.
+            <span>Set GOOGLE_GENERATIVE_AI_API_KEY on the server and restart it.</span>
+          ) : (
+            <Link
+              href="/tenants"
+              className="rounded-sm font-medium text-foreground underline underline-offset-2 outline-none focus-visible:ring-3 focus-visible:ring-ring/40"
+            >
+              Add one on the Tenants page
+            </Link>
+          )}
         </p>
       ) : (
         <section className="mb-8">
@@ -492,8 +516,8 @@ export default function Dashboard() {
                   <Link
                     key={task.href}
                     href={task.href}
-                    title={blocked ?? undefined}
-                    data-out-of-reach={blocked ? "true" : undefined}
+                    title={blocked?.why}
+                    data-out-of-reach={blocked?.needs}
                     className={cn(
                       "group flex items-center gap-3 rounded-lg border border-border bg-card p-2.5 outline-none transition-colors hover:border-foreground/20 hover:bg-muted/40 focus-visible:ring-3 focus-visible:ring-ring/40",
                       blocked && "border-dashed bg-transparent"
@@ -520,7 +544,7 @@ export default function Dashboard() {
                         className="block truncate text-xs text-muted-foreground"
                         title={blocked ? undefined : task.description}
                       >
-                        {blocked ? "Needs more permissions" : task.description}
+                        {blocked ? blocked.label : task.description}
                       </span>
                     </span>
                     {blocked && (

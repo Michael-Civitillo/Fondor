@@ -6,8 +6,8 @@
  * can't take a small host down together.
  *
  * Slots are counted on globalThis so every server bundle in the process
- * shares one table. A slot that is never released (a handler that threw
- * before its `finally`) is not a concern: callers release in `finally`.
+ * shares one table. Callers release in `finally`, or, where the response
+ * itself holds the memory, when it has been sent or its reader is gone.
  */
 const SLOTS_KEY = "__openAdminBusySlots";
 

@@ -814,11 +814,16 @@ export async function importSsoConfig(
      */
     dryRun?: boolean;
   } = {}
-): Promise<{ config: SsoConfig | null; warnings: string[] }> {
+): Promise<{
+  config: SsoConfig | null;
+  /** The bundle's own settings are what `config` is now. */
+  restored: boolean;
+  warnings: string[];
+}> {
   const warnings: string[] = [];
   if (raw === null || raw === undefined) {
     if (!opts.dryRun) await deleteSsoConfig();
-    return { config: null, warnings };
+    return { config: null, restored: false, warnings };
   }
   if (typeof raw !== "object" || Array.isArray(raw)) {
     throw new ValidationError("app.sso must be an object or null");
@@ -845,7 +850,7 @@ export async function importSsoConfig(
           existing ? " and the existing configuration was kept" : ""
         } — set up single sign-on again from the SSO page.`
       );
-      return { config: existing, warnings };
+      return { config: existing, restored: false, warnings };
     }
     const alreadySsoOnly =
       existing !== null &&
@@ -864,6 +869,6 @@ export async function importSsoConfig(
     }
     const next = validateSsoUpdate(body, sameClient ? existing : null);
     if (!opts.dryRun) await writeStoreAtomic(next);
-    return { config: next, warnings };
+    return { config: next, restored: true, warnings };
   });
 }

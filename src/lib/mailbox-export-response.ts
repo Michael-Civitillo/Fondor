@@ -21,6 +21,13 @@ const STREAM_FROM_CHARS = 256 * 1024;
 const SLICE_CHARS = 1024 * 1024;
 
 /**
+ * How long a reader may leave a page lying before it is dropped. A laptop put
+ * to sleep in the middle of an export keeps its connection for hours, and the
+ * page with it.
+ */
+const STALLED_AFTER_MS = 120_000;
+
+/**
  * Anything outside the base64 and base64url alphabets. Raw message data is
  * base64url, which needs no escaping inside a JSON string, so it can be
  * written between quotes as it stands; anything else is escaped the usual way.
@@ -70,29 +77,61 @@ export function* exportPagePieces(page: MailboxExportPage): Generator<string, vo
 /**
  * Answer with `{ success: true, data: page }`. A small page is sent whole; a
  * large one is streamed, and `page.messages` is emptied as it is written.
+ *
+ * `done` is called once, when nothing of the page is held any more: it has
+ * all been handed to the socket, or the reader went away. It is called before
+ * the reader can have the last piece, so somebody walking page after page has
+ * always given one up by the time they ask for the next.
  */
-export function exportPageResponse(page: MailboxExportPage): Response {
+export function exportPageResponse(
+  page: MailboxExportPage,
+  done: () => void = () => {}
+): Response {
   let rawChars = 0;
   for (const message of page.messages) rawChars += message.raw?.length ?? 0;
   if (rawChars < STREAM_FROM_CHARS) {
-    return Response.json({ success: true, data: page });
+    const whole = Response.json({ success: true, data: page });
+    done();
+    return whole;
   }
 
   const pieces = exportPagePieces(page);
   const encoder = new TextEncoder();
+  // One ahead, to know which piece is the last before it is sent.
+  let next = pieces.next();
+  let stalled: ReturnType<typeof setTimeout> | undefined;
+  /** Drop what was not sent, and say that nothing is held any more. */
+  const end = () => {
+    clearTimeout(stalled);
+    pieces.return();
+    page.messages.length = 0;
+    done();
+  };
   const body = new ReadableStream<Uint8Array>({
     // One piece per pull: the stream asks only when the socket has taken what
     // was queued, so a slow reader never makes the whole page pile up encoded.
     pull(controller) {
-      const next = pieces.next();
-      if (next.done) controller.close();
-      else controller.enqueue(encoder.encode(next.value));
+      clearTimeout(stalled);
+      try {
+        if (!next.done) controller.enqueue(encoder.encode(next.value));
+        next = pieces.next();
+      } catch (e) {
+        end();
+        throw e;
+      }
+      if (next.done) {
+        end();
+        controller.close();
+        return;
+      }
+      stalled = setTimeout(() => {
+        end();
+        controller.error(new Error("The export page was not read in time"));
+      }, STALLED_AFTER_MS);
+      stalled.unref?.();
     },
-    cancel() {
-      // The reader went away: drop what was not sent.
-      pieces.return();
-      page.messages.length = 0;
-    },
+    // The reader went away.
+    cancel: end,
   });
   return new Response(body, {
     headers: { "Content-Type": "application/json" },

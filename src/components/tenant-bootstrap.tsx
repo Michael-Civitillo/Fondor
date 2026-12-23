@@ -12,10 +12,9 @@ import { loadTenantList, tenantListStatus } from "@/lib/tenant-client";
  *
  * Asked again on every page until it has worked: the first ask happens on
  * the sign-in page, before there is a session, and the move to the app after
- * signing in doesn't reload the page. Also re-synced whenever the page
- * becomes visible again, in case the active tenant changed in another tab.
- * An answer from before a switch made in this tab never undoes it (see
- * loadTenantList).
+ * signing in doesn't reload the page. And again whenever the page becomes
+ * visible, for what changed in the meantime: a tenant added, renamed or
+ * deleted. Which tenant this tab is on stays as it is (syncCurrentTenant).
  */
 export function TenantBootstrap() {
   const pathname = usePathname();
