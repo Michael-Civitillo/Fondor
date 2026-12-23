@@ -1,9 +1,10 @@
 "use client";
 
-import type {
-  IssuerCheckResult,
-  PublicSsoConfig,
-  SsoTestResult,
+import {
+  SSO_TEST_CHANNEL,
+  type IssuerCheckResult,
+  type PublicSsoConfig,
+  type SsoTestResult,
 } from "./sso-types";
 
 /**
@@ -72,13 +73,28 @@ export async function discoverIssuer(issuer: string): Promise<IssuerCheckResult>
   return data as unknown as IssuerCheckResult;
 }
 
+/** How long a test sign-in may take: what the server allows for one. */
+const TEST_GIVE_UP_MS = 10 * 60_000;
+
 /**
- * Open the test sign-in popup and hand its result to `onResult`. The popup
- * posts a message back when the provider round-trip finishes; closing it
- * early or having it blocked is reported as a failure. Returns a function
- * that abandons the test (used on unmount).
+ * Open the test sign-in window and hand its result to `onResult`. Returns a
+ * function that abandons the test (used on unmount).
+ *
+ * `onWindowGone` is called when the window can no longer be seen from here.
+ * It may have been closed. It may also be showing the sign-in page of a
+ * provider that isolates it from the page that opened it, in which case the
+ * result still comes, so the test goes on until it is abandoned.
  */
-export function runSsoTest(onResult: (result: SsoTestResult) => void): () => void {
+export function runSsoTest(
+  onResult: (result: SsoTestResult) => void,
+  onWindowGone: () => void
+): () => void {
+  const failed = (code: string, message: string): SsoTestResult => ({
+    type: "gws-sso-test",
+    ok: false,
+    code,
+    message,
+  });
   const width = 520;
   const height = 720;
   const left = window.screenX + Math.max(0, (window.outerWidth - width) / 2);
@@ -88,59 +104,43 @@ export function runSsoTest(onResult: (result: SsoTestResult) => void): () => voi
     "gws-sso-test",
     `popup=yes,width=${width},height=${height},left=${Math.round(left)},top=${Math.round(top)}`
   );
-
-  let settled = false;
-  let poll: number | undefined;
-
-  function cleanup() {
-    window.removeEventListener("message", onMessage);
-    if (poll !== undefined) window.clearInterval(poll);
-  }
-
-  function finish(result: SsoTestResult) {
-    if (settled) return;
-    settled = true;
-    cleanup();
-    onResult(result);
-  }
-
-  function onMessage(event: MessageEvent) {
-    if (event.origin !== window.location.origin) return;
-    const data = event.data as Partial<SsoTestResult> | null;
-    if (!data || data.type !== "gws-sso-test") return;
-    finish(data as SsoTestResult);
-  }
-
   if (!popup) {
-    finish({
-      type: "gws-sso-test",
-      ok: false,
-      code: "popup_blocked",
-      message:
-        "The browser blocked the test window. Allow pop-ups for this site and try again.",
-    });
+    onResult(
+      failed(
+        "popup_blocked",
+        "The browser blocked the test window. Allow pop-ups for this site and try again."
+      )
+    );
     return () => {};
   }
 
-  window.addEventListener("message", onMessage);
-  poll = window.setInterval(() => {
+  // Only pages of this site can send anything on it.
+  const channel = new BroadcastChannel(SSO_TEST_CHANNEL);
+  const stop = () => {
+    channel.close();
+    window.clearInterval(watch);
+    window.clearTimeout(giveUp);
+  };
+  const finish = (result: SsoTestResult) => {
+    stop();
+    onResult(result);
+  };
+  channel.onmessage = (event: MessageEvent) => {
+    const data = event.data as Partial<SsoTestResult> | null;
+    if (data?.type === "gws-sso-test") finish(data as SsoTestResult);
+  };
+  const watch = window.setInterval(() => {
     if (!popup.closed) return;
-    window.clearInterval(poll);
-    poll = undefined;
-    // Give a result message that raced the close a moment to land.
-    window.setTimeout(() => {
-      finish({
-        type: "gws-sso-test",
-        ok: false,
-        code: "popup_closed",
-        message: "The test window was closed before sign-in finished.",
-      });
-    }, 400);
+    window.clearInterval(watch);
+    onWindowGone();
   }, 500);
+  const giveUp = window.setTimeout(
+    () => finish(failed("timed_out", "The test sign-in was not finished in time. Run it again.")),
+    TEST_GIVE_UP_MS
+  );
 
   return () => {
-    settled = true;
-    cleanup();
+    stop();
     try {
       popup.close();
     } catch {}

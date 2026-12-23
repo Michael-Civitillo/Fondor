@@ -22,6 +22,8 @@ export interface SettingsInputs {
   setPassword: boolean;
   /** APP_PASSWORD from the environment (launcher.env included). */
   envPassword: string | undefined;
+  /** Where that one is set, for saying so. */
+  envPasswordFrom: string;
   stored: Partial<LauncherConfig>;
   /** The port to remember. */
   port: number;
@@ -45,6 +47,9 @@ export interface ResolvedSettings {
   toSave: StoredConfig | null;
 }
 
+/** The person stopped at the password question: nothing starts, nothing changes. */
+export const CANCELLED = Symbol("cancelled");
+
 /**
  * Merge, lowest priority first: stored config, launcher.env, the real
  * environment, then command-line flags. Prompt only when that leaves no
@@ -54,11 +59,13 @@ export interface ResolvedSettings {
  * APP_PASSWORD set for one start (or in launcher.env, which is read on every
  * start anyway) should not end up written into launcher.json for good.
  * --password, --set-password and a generated password are saved.
+ *
+ * A saved password is only ever replaced by one somebody chose.
  */
 export async function resolveSettings(
   input: SettingsInputs,
   io: SettingsIO
-): Promise<ResolvedSettings> {
+): Promise<ResolvedSettings | typeof CANCELLED> {
   const { stored } = input;
   let dirty = input.portFlag !== null && input.portFlag !== stored.port;
 
@@ -99,25 +106,46 @@ export async function resolveSettings(
         ? "Choose the password you'll use to sign in to the web interface."
         : "First run. Choose the password you'll use to sign in (12+ characters)."
     );
-    const result = await io.prompt().catch(() => ({
-      password: generatePassword(),
-      generated: true,
-    }));
-    password = result.password;
-    if (result.generated) {
-      source = "generated";
-      // Never on the console: output may be going to a file or a service log.
-      io.plain("");
-      io.warn(
-        `No terminal to ask on, so a password was generated and saved in ` +
-          `${input.configFile}. Read it there when you need it, or run with ` +
-          `--set-password in a terminal to choose your own.`
-      );
-      io.plain("");
-    } else {
+    const result = await io.prompt();
+    if (result.kind === "cancelled") return CANCELLED;
+    if (result.kind === "chosen") {
+      password = result.password;
       source = "chosen";
       io.plain("Saved. Change it any time with --set-password.");
+    } else {
+      const why =
+        result.kind === "no-terminal"
+          ? "There is no terminal to ask for a password on"
+          : "None of the three tries was a password that can be used";
+      io.plain("");
+      if (password) {
+        // --set-password, with one that works already.
+        io.warn(`${why}, so the password was not changed.`);
+      } else {
+        password = generatePassword();
+        source = "generated";
+        // Never on the console: output may be going to a file or a service log.
+        io.warn(
+          `${why}, so one was generated and saved in ${input.configFile}. Read it ` +
+            `there when you need it, or run with --set-password in a terminal to ` +
+            `choose your own.`
+        );
+      }
+      io.plain("");
     }
+  }
+
+  // The new password is good for this run. The next start reads the old one
+  // from the environment again, and that wins over the saved one.
+  if (
+    (source === "flag" || source === "chosen") &&
+    input.envPassword &&
+    input.envPassword !== password
+  ) {
+    io.warn(
+      `APP_PASSWORD is also set in ${input.envPasswordFrom}, and the next start will use ` +
+        `that one again. Change it there too, or remove it.`
+    );
   }
 
   const config: LauncherConfig = {

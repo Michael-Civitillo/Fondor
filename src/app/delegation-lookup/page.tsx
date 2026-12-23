@@ -31,7 +31,7 @@ import {
   UserSearch,
   X,
 } from "lucide-react";
-import { askForStep, sentence } from "@/lib/job-request";
+import { askForStep, MAY_BE_DONE, sentence } from "@/lib/job-request";
 import { useLeaveGuard } from "@/lib/use-leave-guard";
 import { tenantPinProblem, tfetch, useCurrentTenant } from "@/lib/tenant-client";
 import { cn } from "@/lib/utils";
@@ -416,6 +416,10 @@ export default function DelegationLookup() {
     const key = matchKey(m);
     const pinnedTenantId = tenantId;
     const delegateName = delegateInfo.primaryEmail;
+    // It stays so when the rest fails, and may have to be suspended again.
+    const wasReactivated = reactivated
+      ? `${reactivated} was re-enabled, and is active now. `
+      : "";
     setRemoving(key);
     setMessage(null);
     setRemoveError(null);
@@ -447,7 +451,7 @@ export default function DelegationLookup() {
       } else {
         // Stay in the dialog: that is where the operator is looking.
         setRemoveError({
-          message: result.error || "Failed to remove delegate",
+          message: `${wasReactivated}${result.error || "Failed to remove delegate"}`,
           suspendedUser:
             typeof result.suspendedUser === "string" && result.suspendedUser
               ? result.suspendedUser
@@ -456,7 +460,7 @@ export default function DelegationLookup() {
       }
     } catch {
       if (tenantIdRef.current !== pinnedTenantId) return;
-      setRemoveError({ message: "Could not reach the server." });
+      setRemoveError({ message: `${wasReactivated}${MAY_BE_DONE}` });
     } finally {
       if (tenantIdRef.current === pinnedTenantId) setRemoving(null);
     }

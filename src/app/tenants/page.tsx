@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, useCallback } from "react";
+import { MAY_BE_DONE } from "@/lib/job-request";
 import {
   setCurrentTenantState,
   syncCurrentTenant,
@@ -191,7 +192,7 @@ export default function TenantsPage() {
       // missing approval shows now and not on the first real operation.
       if (typeof data?.tenant?.id === "string") void runPreflight(data.tenant.id);
     } catch {
-      setError("Could not reach the server.");
+      setError(MAY_BE_DONE);
     } finally {
       setSaving(false);
     }
@@ -234,7 +235,7 @@ export default function TenantsPage() {
       // Anything that changes how Open Admin reaches Google is checked again.
       if (connectionChanged) void runPreflight(id);
     } catch {
-      setError("Could not reach the server.");
+      setError(MAY_BE_DONE);
     } finally {
       setSaving(false);
     }
@@ -257,7 +258,7 @@ export default function TenantsPage() {
       notifyTenantsChanged();
       void runPreflight(id);
     } catch {
-      setError("Could not reach the server.");
+      setError(MAY_BE_DONE);
     }
   }
 
@@ -281,7 +282,7 @@ export default function TenantsPage() {
         setDeleteError(data.error ?? "Failed to delete tenant");
       }
     } catch {
-      setDeleteError("Could not reach the server.");
+      setDeleteError(MAY_BE_DONE);
     } finally {
       setSaving(false);
     }

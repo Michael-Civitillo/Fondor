@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
-import { writeFileAtomicSync } from "./fsutil.ts";
+import { errorCode, retrySync, writeFileAtomicSync } from "./fsutil.ts";
 
 /**
  * The launcher's own settings: the admin password for the web UI, the session
@@ -35,29 +35,60 @@ export function isValidPort(port: unknown): port is number {
   return typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535;
 }
 
+/** launcher.json is there and can't be used. The message says why. */
+export class ConfigFileError extends Error {}
+
+/**
+ * Read launcher.json. No file, or one a power cut left empty, is a first run.
+ *
+ * Anything else that can't be read is an error, not a reason to start afresh:
+ * that would replace the password everybody signs in with by a new one, over
+ * a missing comma.
+ */
 export function readConfigFile(file: string): Partial<LauncherConfig> {
+  let text: string;
   try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf-8"));
-    if (!parsed || typeof parsed !== "object") return {};
-    const raw = parsed as Record<string, unknown>;
-    const out: Partial<LauncherConfig> = {};
-    if (typeof raw.version === "number" && Number.isInteger(raw.version)) {
-      out.version = raw.version;
-    }
-    // A port nothing can listen on (0, 70000, -1) would stop every start, or
-    // in the case of 0 have Next pick its own while the launcher waits on
-    // another: dropped like any other bad field, so the default applies.
-    if (isValidPort(raw.port)) out.port = raw.port;
-    if (typeof raw.password === "string" && raw.password) out.password = raw.password;
-    if (typeof raw.sessionSecret === "string" && raw.sessionSecret) {
-      out.sessionSecret = raw.sessionSecret;
-    }
-    if (typeof raw.openBrowser === "boolean") out.openBrowser = raw.openBrowser;
-    return out;
-  } catch {
-    // Missing or hand-mangled: start from defaults rather than refusing to run.
-    return {};
+    // Antivirus and backup programs hold a file for a moment now and then.
+    text = retrySync(() => fs.readFileSync(file, "utf-8"), { totalMs: 1500 });
+  } catch (e) {
+    if (errorCode(e) === "ENOENT") return {};
+    throw new ConfigFileError(e instanceof Error ? e.message : String(e));
   }
+  // The mark some editors put at the start of a file is not part of it.
+  text = text.replace(/^\uFEFF/, "");
+  if (!text.replaceAll("\0", "").trim()) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {
+    // Only where: the message itself can quote what is there, which may be the
+    // password, and this goes into the log people attach to a bug report.
+    const at = /\(line (\d+) column (\d+)\)/.exec((e as Error).message);
+    throw new ConfigFileError(
+      `it is not valid JSON${at ? ` (line ${at[1]}, character ${at[2]})` : ""}`
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ConfigFileError("it does not hold a list of settings");
+  }
+  const raw = parsed as Record<string, unknown>;
+  const out: Partial<LauncherConfig> = {};
+  if (typeof raw.version === "number" && Number.isInteger(raw.version)) {
+    out.version = raw.version;
+  }
+  // A port nothing can listen on (0, 70000, -1) would stop every start, or
+  // in the case of 0 have Next pick its own while the launcher waits on
+  // another: dropped like any other bad field, so the default applies.
+  if (isValidPort(raw.port)) out.port = raw.port;
+  if (raw.password !== undefined && raw.password !== null && typeof raw.password !== "string") {
+    throw new ConfigFileError('the password in it has to be text, in "quotes"');
+  }
+  if (raw.password) out.password = raw.password;
+  if (typeof raw.sessionSecret === "string" && raw.sessionSecret) {
+    out.sessionSecret = raw.sessionSecret;
+  }
+  if (typeof raw.openBrowser === "boolean") out.openBrowser = raw.openBrowser;
+  return out;
 }
 
 /**
@@ -149,7 +180,7 @@ export interface EnvFileResult {
 export function applyEnvFile(file: string, env: NodeJS.ProcessEnv = process.env): EnvFileResult {
   let text: string;
   try {
-    text = fs.readFileSync(file, "utf-8");
+    text = fs.readFileSync(file, "utf-8").replace(/^\uFEFF/, "");
   } catch {
     return { applied: [], refused: [] };
   }
@@ -194,6 +225,9 @@ export function warnPasswordOnCommandLine(): void {
   );
 }
 
+/** Ctrl+C while a password was being typed. */
+export class PromptCancelled extends Error {}
+
 const CTRL_C = "\u0003";
 const DELETE = "\u007f";
 
@@ -227,7 +261,7 @@ export function readSecret(promptText: string): Promise<string> {
         if (ch === CTRL_C) {
           cleanup();
           process.stdout.write("\n");
-          reject(new Error("cancelled"));
+          reject(new PromptCancelled("cancelled"));
           return;
         }
         if (ch === DELETE || ch === "\b") {
@@ -250,36 +284,39 @@ export function readSecret(promptText: string): Promise<string> {
   });
 }
 
-export interface PasswordPromptResult {
-  password: string;
-  /** True when the password was generated rather than chosen by a person. */
-  generated: boolean;
-}
+/** What came of asking for a password. */
+export type PasswordPromptResult =
+  | { kind: "chosen"; password: string }
+  /** Three tries, none of them usable. */
+  | { kind: "gave-up" }
+  /** Ctrl+C at the prompt. */
+  | { kind: "cancelled" }
+  /** Nobody to ask: a scheduled task, a service, output piped to a file. */
+  | { kind: "no-terminal" };
 
-/**
- * Ask for a password twice, or generate one when there is no terminal to ask
- * on (a scheduled task, a service wrapper, output piped to a file).
- */
+/** Ask for a password twice, up to three times over. */
 export async function promptForPassword(
   writeLine: (s: string) => void,
   askSecret: (p: string) => Promise<string> = readSecret,
   interactive: boolean = Boolean(process.stdin.isTTY)
 ): Promise<PasswordPromptResult> {
-  if (!interactive) return { password: generatePassword(), generated: true };
-
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const first = await askSecret("Password: ");
-    if (first.length < MIN_PASSWORD_LENGTH) {
-      writeLine(`  Too short - use at least ${MIN_PASSWORD_LENGTH} characters.`);
-      continue;
+  if (!interactive) return { kind: "no-terminal" };
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const first = await askSecret("Password: ");
+      if (first.length < MIN_PASSWORD_LENGTH) {
+        writeLine(`  Too short - use at least ${MIN_PASSWORD_LENGTH} characters.`);
+        continue;
+      }
+      const second = await askSecret("Confirm:  ");
+      if (first !== second) {
+        writeLine("  Those don't match. Try again.");
+        continue;
+      }
+      return { kind: "chosen", password: first };
     }
-    const second = await askSecret("Confirm:  ");
-    if (first !== second) {
-      writeLine("  Those don't match. Try again.");
-      continue;
-    }
-    return { password: first, generated: false };
+  } catch (e) {
+    return { kind: e instanceof PromptCancelled ? "cancelled" : "no-terminal" };
   }
-
-  return { password: generatePassword(), generated: true };
+  return { kind: "gave-up" };
 }

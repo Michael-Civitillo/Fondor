@@ -35,6 +35,10 @@ export type JobReply<T> =
 /** `text` with exactly one full stop at the end, however it arrived. */
 export const sentence = (text: string) => `${text.replace(/[.\s]+$/, "")}.`;
 
+/** For a change that was sent off and never answered. */
+export const MAY_BE_DONE =
+  "No answer came back from the server, so this may or may not have been done. Check before trying again.";
+
 export const SIGNED_OUT =
   "Your session has ended. Sign in again in another tab, then come back here and carry on.";
 

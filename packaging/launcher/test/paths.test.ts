@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { appDirFor, defaultRoot, isPortableLayout, resolvePaths } from "../src/paths.ts";
+import {
+  anchorPathSettings,
+  appDirFor,
+  defaultRoot,
+  isPortableLayout,
+  resolvePaths,
+} from "../src/paths.ts";
 
 const NOTHING_EXISTS = () => false;
 
@@ -133,6 +139,37 @@ describe("resolvePaths", () => {
       resolvePaths({ ...base, env, dataDirFlag: "/from/flag" }).dataDir,
       "/from/flag"
     );
+  });
+
+  it("goes by --root rather than a data folder set for every run, and says so", () => {
+    const env = { OPEN_ADMIN_DATA_DIR: "/the/real/data" } as NodeJS.ProcessEnv;
+    const tried = resolvePaths({ ...base, env, rootFlag: "/tmp/try" });
+    assert.equal(tried.dataDir, "/tmp/try/data");
+    assert.equal(tried.overruledDataDir, "/the/real/data");
+    assert.equal(resolvePaths({ ...base, env }).overruledDataDir, null);
+    const same = resolvePaths({ ...base, env, rootFlag: "/x", dataDirFlag: "/the/real/data" });
+    assert.equal(same.overruledDataDir, null);
+  });
+});
+
+describe("anchorPathSettings", () => {
+  it("takes a relative path from the data folder, or from where the program was started", () => {
+    const env: NodeJS.ProcessEnv = {
+      AUDIT_LOG_PATH: "./audit.log",
+      SSO_CONFIG_PATH: "conf/sso.json",
+      GWS_CREDENTIALS_DIR: "/srv/keys",
+      GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE: " ",
+      APP_PASSWORD: "./not-a-path",
+    };
+    const anchored = anchorPathSettings(env, ["AUDIT_LOG_PATH", "GWS_CREDENTIALS_DIR"], "/data", "/home/me");
+    assert.equal(env.AUDIT_LOG_PATH, "/data/audit.log");
+    assert.equal(env.SSO_CONFIG_PATH, "/home/me/conf/sso.json");
+    assert.equal(env.GWS_CREDENTIALS_DIR, "/srv/keys");
+    assert.equal(env.APP_PASSWORD, "./not-a-path");
+    assert.deepEqual(anchored, [
+      { name: "AUDIT_LOG_PATH", relative: "./audit.log", target: "/data/audit.log" },
+      { name: "SSO_CONFIG_PATH", relative: "conf/sso.json", target: "/home/me/conf/sso.json" },
+    ]);
   });
 });
 

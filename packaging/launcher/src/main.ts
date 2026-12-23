@@ -1,10 +1,12 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { browsableUrl, normalizeHost, reachableHost } from "./address.ts";
 import { parseArgs, usage, type ParsedArgs } from "./args.ts";
 import {
   applyEnvFile,
+  ConfigFileError,
   DEFAULT_PORT,
   promptForPassword,
   readConfigFile,
@@ -12,12 +14,14 @@ import {
   type LauncherConfig,
 } from "./config.ts";
 import { prepareDataDir } from "./datadir.ts";
-import { resolveSettings, type PasswordSource } from "./settings.ts";
+import { rescueFromOldCopies } from "./rescue.ts";
+import { CANCELLED, resolveSettings, type PasswordSource } from "./settings.ts";
 import {
   discardDir,
   DISCARD_RETRY_MS,
   ensureExtracted,
   isExtracted,
+  markInUse,
   payloadHash,
   pruneOtherVersions,
   resetAppCache,
@@ -27,14 +31,25 @@ import {
   findFreePort,
   findRunningInstance,
   generateInstanceToken,
+  hopelessBind,
+  isOlderVersion,
   isPortAvailable,
+  LOCK_REFRESH_MS,
   PORT_FALLBACK_SPAN,
+  refreshLock,
   removeOwnLock,
   writeLock,
+  type LockRecord,
   type RunningInstance,
 } from "./instance.ts";
 import { acquireLock, LockTimeoutError, type HeldLock, type LockOptions } from "./lock.ts";
-import { appDirFor, resolvePathsForProcess, type ResolvedPaths } from "./paths.ts";
+import {
+  anchorPathSettings,
+  appDirFor,
+  resolvePathsForProcess,
+  type AnchoredPath,
+  type ResolvedPaths,
+} from "./paths.ts";
 import { isSea, loadPayload } from "./payload.ts";
 import { openBrowser, openerEnvironment, sweepSignInPages } from "./browser.ts";
 import {
@@ -113,6 +128,10 @@ const EXIT_EXTRACT_FAILED = 4;
 const EXIT_NOT_READY = 5;
 const EXIT_STARTING_ELSEWHERE = 6;
 const EXIT_OLDER_COPY_RUNNING = 7;
+const EXIT_BAD_SETTINGS = 8;
+const EXIT_NOT_APPLIED = 9;
+/** Ctrl+C, by custom. */
+const EXIT_CANCELLED = 130;
 
 /** How the browser is started: see browser.ts. */
 interface BrowserContext {
@@ -186,6 +205,10 @@ async function withAppLock<T>(
 function unpackFresh(appDir: string): string {
   const result = extractVerifiedPayload(appDir);
   if (result.extracted) {
+    // Its files may not have reached the disk yet, and a power cut now leaves
+    // some with the right size and nothing in them, which the check made
+    // before every start does not see. The next start reads them all, once.
+    requestFullCheck(result.appDir);
     info(
       `Unpacked ${result.fileCount.toLocaleString("en-US")} application files ` +
         `in ${(result.elapsedMs / 1000).toFixed(1)}s.`
@@ -239,6 +262,24 @@ function prepareAppDir(appDir: string, appRoot: string, reset: boolean, mode: Ch
   return unpackFresh(appDir);
 }
 
+/**
+ * What the command line asked for that a copy already running does not have.
+ * It was started before, with the settings of then.
+ */
+function notApplied(
+  args: ParsedArgs,
+  running: { host: string; port: number },
+  password: string | undefined
+): string[] {
+  return [
+    ...(args.setPassword ? ["--set-password"] : []),
+    ...(args.password !== null && args.password !== password ? ["--password"] : []),
+    ...(args.port !== null && args.port !== running.port ? ["--port"] : []),
+    ...(args.host !== null && normalizeHost(args.host) !== running.host ? ["--host"] : []),
+    ...(args.resetAppCache ? ["--reset-app-cache"] : []),
+  ];
+}
+
 interface StartedServer {
   host: string;
   port: number;
@@ -259,38 +300,90 @@ async function startUnderLock(
   paths: ResolvedPaths,
   host: string,
   autoSignIn: boolean,
-  browser: BrowserContext
+  browser: BrowserContext,
+  settingsFrom: { envPassword: string; anchored: readonly AnchoredPath[] }
 ): Promise<StartedServer | number> {
   const configFile = path.join(paths.dataDir, "launcher.json");
   const lockFile = path.join(paths.dataDir, "launcher.lock");
-  const stored = readConfigFile(configFile);
+  let stored: Partial<LauncherConfig>;
+  try {
+    stored = readConfigFile(configFile);
+  } catch (e) {
+    if (!(e instanceof ConfigFileError)) throw e;
+    error(`The settings in ${configFile} can't be read: ${e.message}.`);
+    plain(
+      "Put that right and start again. If you would rather start afresh, delete the " +
+        "file: a new password is then made, and the one in it no longer works."
+    );
+    return EXIT_BAD_SETTINGS;
+  }
 
   // Someone already started it: hand them the window rather than a port clash.
   // "Ours" means the server proved it knows the token in the lock file; only
   // then is the saved password sent anywhere.
-  const running = await findRunningInstance(lockFile, { reach: reachableHost });
-  if (running.kind === "ours") {
+  const running = await findRunningInstance(lockFile, {
+    reach: reachableHost,
+    onSilent: () => info("Open Admin is running already, and busy; waiting for it to answer ..."),
+  });
+  const olderVersion =
+    running.kind === "ours" && isOlderVersion(running.version, __APP_VERSION__);
+  if (running.kind === "ours" && !olderVersion) {
     const url = browsableUrl(running.host, running.port);
-    info(`Already running at ${url} - opening it.`);
+    info(`Already running at ${url}${args.noBrowser ? "." : " - opening it."}`);
+    const password = process.env.APP_PASSWORD ?? stored.password ?? args.password ?? "";
+    if (running.version !== __APP_VERSION__) {
+      info(`It is version ${running.version}, newer than this one (${__APP_VERSION__}).`);
+    }
+    const dropped = notApplied(args, running, password);
+    if (dropped.length > 0) {
+      warn(
+        `It was started before, so ${dropped.join(" and ")} had no effect. Close its ` +
+          `window first, then start it again with ${dropped.length === 1 ? "that" : "those"}.`
+      );
+    }
     if (!args.noBrowser) {
       // The other copy is the server; this one can still vouch for the person
       // with the saved password, so a second double-click also lands signed in.
       await openSignedIn(
         running.host,
         running.port,
-        args.password ?? process.env.APP_PASSWORD ?? stored.password ?? "",
+        password,
         autoSignIn && isLoopbackHost(running.host),
         browser
       );
     }
-    return EXIT_OK;
+    return dropped.length > 0 ? EXIT_NOT_APPLIED : EXIT_OK;
   }
-  if (running.kind === "older") {
-    // Not a second server beside it: both would read and write the same
-    // settings, sign-in configuration and audit log, and the old copy removes
-    // the lock file when it closes, whoever's it is by then.
+  if (running.kind === "elsewhere") {
     error(
-      `An older version of ${APP_TITLE} is still running (process ${running.pid}, at ` +
+      `Open Admin is running on another computer, ${running.computer}, with this same ` +
+        `data folder (${paths.dataDir}). Two at once would write over each other's settings.`
+    );
+    plain(
+      `Close it there first. If it is not running there any more, this will work again ` +
+        `in a few minutes.`
+    );
+    return EXIT_STARTING_ELSEWHERE;
+  }
+  if (running.kind === "silent") {
+    error(
+      `Open Admin is running already (process ${running.pid}, on port ${running.port}), ` +
+        `but does not answer.`
+    );
+    plain(
+      `Give it a moment and try again, or close its window. If process ${running.pid} is ` +
+        `some other program, delete ${lockFile} and start again.`
+    );
+    return EXIT_STARTING_ELSEWHERE;
+  }
+  if (running.kind === "older" || (running.kind === "ours" && olderVersion)) {
+    // Not a second server beside it: both would read and write the same
+    // settings, sign-in configuration and audit log. And not its window
+    // either: whoever started the new version would take it for that.
+    error(
+      `An older version of ${APP_TITLE}${
+        running.kind === "ours" && running.version ? ` (${running.version})` : ""
+      } is still running (process ${running.pid}, at ` +
         `${browsableUrl(running.host, running.port)}).`
     );
     plain("Close its window, then start this one again.");
@@ -314,6 +407,11 @@ async function startUnderLock(
   // The move is not saved, so the usual address comes back once it is free.
   const preferredPort = args.port ?? stored.port ?? DEFAULT_PORT;
   let port = preferredPort;
+  const hopeless = await hopelessBind(host, preferredPort);
+  if (hopeless) {
+    error(hopeless);
+    return EXIT_PORT_BUSY;
+  }
   if (!(await isPortAvailable(host, preferredPort))) {
     if (args.port !== null) {
       error(
@@ -350,6 +448,7 @@ async function startUnderLock(
       passwordFlag: args.password,
       setPassword: args.setPassword,
       envPassword: process.env.APP_PASSWORD,
+      envPasswordFrom: settingsFrom.envPassword,
       stored,
       port: preferredPort,
       autoSignIn,
@@ -357,6 +456,10 @@ async function startUnderLock(
     },
     { info, warn, plain, prompt: () => promptForPassword(plain) }
   );
+  if (settings === CANCELLED) {
+    plain("Cancelled. Nothing was started, and nothing was changed.");
+    return EXIT_CANCELLED;
+  }
   const { config } = settings;
   if (settings.toSave) {
     try {
@@ -376,10 +479,17 @@ async function startUnderLock(
   // able to write where the application is unpacked: check every file.
   const checkMode: CheckMode = paths.defaultRoot ? "quick" : "full";
   let appDir: string;
+  let noLongerInUse = (): void => {};
   try {
-    appDir = await withAppLock(paths.appRoot, () =>
-      prepareAppDir(wantedAppDir, paths.appRoot, args.resetAppCache, checkMode)
-    );
+    appDir = await withAppLock(paths.appRoot, () => {
+      // Before anything there is deleted.
+      for (const { name, target } of rescueFromOldCopies(paths.appRoot, settingsFrom.anchored)) {
+        info(`${name}: brought what the previous version kept in its own folder to ${target}.`);
+      }
+      const ready = prepareAppDir(wantedAppDir, paths.appRoot, args.resetAppCache, checkMode);
+      noLongerInUse = markInUse(ready);
+      return ready;
+    });
   } catch (e) {
     if (e instanceof LockTimeoutError) {
       error(
@@ -402,7 +512,10 @@ async function startUnderLock(
   const instanceToken = generateInstanceToken();
 
   // Register cleanup before the server can install handlers of its own.
-  installShutdown(() => removeOwnLock(lockFile, instanceToken));
+  installShutdown(() => {
+    removeOwnLock(lockFile, instanceToken);
+    noLongerInUse();
+  });
 
   applyServerEnv({
     appDir,
@@ -462,13 +575,17 @@ async function startUnderLock(
   }
   ready = true;
 
-  writeLock(lockFile, {
+  const lock: LockRecord = {
     pid: process.pid,
     port,
     host,
     startedAt: new Date().toISOString(),
     token: instanceToken,
-  });
+    computer: os.hostname(),
+    version: __APP_VERSION__,
+  };
+  writeLock(lockFile, lock);
+  setInterval(() => void refreshLock(lockFile, lock), LOCK_REFRESH_MS).unref();
 
   return {
     host,
@@ -525,6 +642,15 @@ async function run(userArgs: string[]): Promise<number | null> {
     );
   }
 
+  if (paths.overruledDataDir) {
+    warn(
+      `OPEN_ADMIN_DATA_DIR (${paths.overruledDataDir}) is not used, because ` +
+        `${args.dataDir ? "--data-dir" : "--root"} says otherwise.${
+          args.dataDir ? "" : " Add --data-dir to keep the data there."
+        }`
+    );
+  }
+
   const envFile = path.join(paths.dataDir, "launcher.env");
   const fromEnvFile = applyEnvFile(envFile);
   if (fromEnvFile.applied.length > 0) {
@@ -536,6 +662,16 @@ async function run(userArgs: string[]): Promise<number | null> {
         `certificate checks or choose code to load or run are not accepted from that ` +
         `file; set them in the environment instead if you really need them.`
     );
+  }
+
+  const anchored = anchorPathSettings(
+    process.env,
+    fromEnvFile.applied,
+    paths.dataDir,
+    process.cwd()
+  );
+  for (const { name, relative, target } of anchored) {
+    info(`${name}: "${relative}" is taken as ${target}`);
   }
 
   const host = normalizeHost(args.host ?? DEFAULT_HOST);
@@ -566,7 +702,14 @@ async function run(userArgs: string[]): Promise<number | null> {
         ),
     });
   } catch (e) {
-    if (!(e instanceof LockTimeoutError)) throw e;
+    if (!(e instanceof LockTimeoutError)) {
+      error(`Nothing can be saved in the data folder ${paths.dataDir}: ${describe(e)}`);
+      plain(
+        "Make that folder one you can write to, or choose another with --data-dir, and " +
+          "start again."
+      );
+      return EXIT_BAD_SETTINGS;
+    }
     error(
       `Another copy of Open Admin${e.owner ? ` (process ${e.owner.pid})` : ""} has been ` +
         `starting for more than ${STARTUP_WAIT_MS / 60_000} minutes. Let it finish, or ` +
@@ -576,7 +719,10 @@ async function run(userArgs: string[]): Promise<number | null> {
   }
   let started: StartedServer | number;
   try {
-    started = await startUnderLock(args, paths, host, autoSignIn, browser);
+    started = await startUnderLock(args, paths, host, autoSignIn, browser, {
+      envPassword: fromEnvFile.applied.includes("APP_PASSWORD") ? envFile : "the environment",
+      anchored,
+    });
   } finally {
     startup.release();
   }

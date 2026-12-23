@@ -91,7 +91,9 @@ per-user folder every file must be present at its size (about 10 ms for the
 read and hashed, nothing extra may be present and links are refused (about
 70 ms warm, 220 ms from a cold disk). A copy that fails is replaced from the
 embedded archive, whose hash is checked when it is unpacked; so is one whose
-code fails to load. A check cannot stop a file being swapped after it, while
+code fails to load. The first start after unpacking reads every file too,
+because a power cut soon after can leave files at their full size with
+nothing in them. A check cannot stop a file being swapped after it, while
 the server runs, so a folder other people can write to is still no place to
 run the program from.
 
@@ -102,7 +104,29 @@ clean-up under another in the application folder. A second double-click
 while the first is still unpacking waits for it, then opens it. Clean-up and
 `--reset-app-cache` only ever delete the launcher's own folders
 (`<version>-<hash12>` with its completion marker, and its temporary
-`.tmp-<pid>` and `.del-` folders), never anything else that sits there.
+`.tmp-<pid>` and `.del-` folders), never anything else that sits there, and
+never a version another copy of the program is running from: each running copy
+leaves a `<version>-<hash12>.run-<pid>` note beside its folder.
+
+**One server per data folder.** `launcher.lock` names the process, the port,
+the version and the computer, and is written again every minute. A launch that
+finds a lock from another computer, less than three and a half minutes old,
+stops and names that computer: on a shared drive, two servers would write over
+each other's settings. One whose server holds its port but gives no answer is
+waited for (20 seconds) and then reported, not started beside.
+
+**A saved password is only replaced by one somebody chose.** `launcher.json`
+with a mistake in it, or that can't be read, stops the start with the reason
+instead of being taken for a first run; `--set-password` that is cancelled, or
+comes to nothing, leaves the old one. Settings on the command line of a launch
+that finds a copy already running have no effect, and it says so.
+
+**Relative paths** in `AUDIT_LOG_PATH`, `SSO_CONFIG_PATH`,
+`GWS_CREDENTIALS_DIR` and `GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE` are taken
+from the data folder when they are set in `launcher.env`, and from the folder
+the program was started in when they come from the environment. Versions up to
+1.0.0 took them from the unpacked copy, which the next version deletes; what
+is still there is copied over before that happens (`rescue.ts`).
 
 **Signing in is automatic.** The launcher holds the sign-in password, so making
 the person type it into the browser window the launcher just opened protects
@@ -119,10 +143,12 @@ copy, which is also how someone gets back in after a session expires.
   and sends the password only if the answer is the HMAC of that challenge
   under the token. Anything else listening on the lock's port (a lock left
   behind by a closed window, a reused process id) gets nothing, and the
-  launch starts a copy of its own on the next free port instead. The one
-  exception is a copy from 0.2.0 or earlier that is still open (its lock has
-  no token, and its port answers with Open Admin's sign-in page): the launch
-  says so and stops, because two servers must not share one data folder.
+  launch starts a copy of its own on the next free port instead. Two
+  exceptions: a copy from 0.2.0 or earlier that is still open (its lock has no
+  token, and its port answers with Open Admin's sign-in page), and one that
+  proved itself but is an older version than this. The launch says so and
+  stops, because two servers must not share one data folder, and opening the
+  old one would look like having upgraded.
 - The ticket is 32 random bytes, works once, and dies after a minute, so the
   URL left in the browser's history is worthless.
 - On macOS and Linux, where any local user can read other processes' command
@@ -235,7 +261,8 @@ against a real single-executable build. Don't "fix" `slice(2)` to `slice(1)`.
 |---|---|
 | `main.ts` | Start-up sequence and the console output the user reads |
 | `args.ts` | Flag parsing and `--help` |
-| `paths.ts` | Application-data vs portable layout, per-version app directory |
+| `paths.ts` | Application-data vs portable layout, per-version app directory, relative paths in settings |
+| `rescue.ts` | Bringing along files an earlier version kept inside its own folder |
 | `datadir.ts` | Creating the data folder privately, and warning when others can read it |
 | `config.ts` | `launcher.json`, `launcher.env` (and what it may not set), the password prompt |
 | `settings.ts` | Merging stored, environment and command-line settings; what gets saved |
@@ -254,8 +281,10 @@ against a real single-executable build. Don't "fix" `slice(2)` to `slice(1)`.
 
 Exit codes: 2 bad arguments, 3 port taken, 4 unpacking failed, 5 the server
 did not start, 6 another copy has been starting for more than three minutes,
-7 an older version (0.2.0 or earlier) is still running on the same data
-folder: close its window first.
+does not answer, or runs on another computer with the same data folder, 7 an
+older version is still running on the same data folder: close its window first, 8 `launcher.json` can't be read or the data folder
+can't be written to, 9 already running, so settings on the command line had no
+effect, 130 cancelled at the password prompt.
 
 ## Code signing
 

@@ -18,7 +18,7 @@ import { MoreInfo } from "@/components/more-info";
 import { CopyButton } from "@/components/copy-button";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 import { SsoSetupWizard } from "@/components/sso-setup-wizard";
-import { SsoTestResultPanel } from "@/components/sso-test-result";
+import { SsoTestResultPanel, SsoTestWindowGone } from "@/components/sso-test-result";
 import {
   loadSsoConfig,
   removeSsoConfig,
@@ -47,7 +47,7 @@ import { cn } from "@/lib/utils";
 
 type TestState =
   | { kind: "idle" }
-  | { kind: "running" }
+  | { kind: "running"; windowGone?: true }
   | { kind: "done"; result: SsoTestResult };
 
 /** What to say about a request that failed. */
@@ -63,8 +63,8 @@ export default function SsoPage() {
   const [error, setError] = useState<string | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [busy, setBusy] = useState<"enable" | "disable" | "remove" | null>(null);
-  const [confirm, setConfirm] = useState<"enable" | "remove" | null>(null);
-  // A failed enable or remove is shown in the dialog that started it.
+  const [confirm, setConfirm] = useState<"enable" | "disable" | "remove" | null>(null);
+  // A failed change is shown in the dialog that started it.
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [test, setTest] = useState<TestState>({ kind: "idle" });
   const cancelTestRef = useRef<() => void>(() => {});
@@ -94,9 +94,8 @@ export default function SsoPage() {
   }
 
   async function setEnabled(enabled: boolean, confirmPhrase?: string) {
-    // Enabling with the password form off goes through the dialog, so that
-    // is where its failure belongs.
-    const fromDialog = confirmPhrase !== undefined;
+    // Its failure belongs where it was asked for.
+    const fromDialog = confirm !== null;
     setBusy(enabled ? "enable" : "disable");
     setError(null);
     setDialogError(null);
@@ -130,7 +129,7 @@ export default function SsoPage() {
     }
   }
 
-  function openConfirm(which: "enable" | "remove") {
+  function openConfirm(which: "enable" | "disable" | "remove") {
     setError(null);
     setDialogError(null);
     setConfirm(which);
@@ -145,11 +144,19 @@ export default function SsoPage() {
   function startTest() {
     cancelTestRef.current();
     setTest({ kind: "running" });
-    cancelTestRef.current = runSsoTest((result) => {
-      setTest({ kind: "done", result });
-      // The callback records the outcome on the config — refresh "last test".
-      void load();
-    });
+    cancelTestRef.current = runSsoTest(
+      (result) => {
+        setTest({ kind: "done", result });
+        // The callback records the outcome on the config — refresh "last test".
+        void load();
+      },
+      () => setTest({ kind: "running", windowGone: true })
+    );
+  }
+
+  function stopTest() {
+    cancelTestRef.current();
+    setTest({ kind: "idle" });
   }
 
   const preset = config ? SSO_PROVIDER_PRESETS[config.provider] : null;
@@ -285,7 +292,7 @@ export default function SsoPage() {
                     {config.enabled ? (
                       <Button
                         variant="outline"
-                        onClick={() => void setEnabled(false)}
+                        onClick={() => openConfirm("disable")}
                         disabled={busy !== null}
                         data-testid="sso-disable"
                       >
@@ -294,7 +301,7 @@ export default function SsoPage() {
                         ) : (
                           <PowerOff />
                         )}
-                        Disable
+                        Review &amp; disable
                       </Button>
                     ) : (
                       <Button
@@ -360,6 +367,9 @@ export default function SsoPage() {
                     form back.
                   </p>
 
+                  {test.kind === "running" && test.windowGone && (
+                    <SsoTestWindowGone onStop={stopTest} />
+                  )}
                   {test.kind === "done" && <SsoTestResultPanel result={test.result} />}
                 </>
               )}
@@ -402,6 +412,7 @@ export default function SsoPage() {
           applySaved(cfg);
           void load();
         }}
+        onTested={() => void load()}
       />
 
       <ConfirmActionDialog
@@ -427,6 +438,24 @@ export default function SsoPage() {
           { label: "Recovery", after: "APP_SSO_DISABLED=true on the server" },
         ]}
         onConfirm={() => void setEnabled(true, SSO_ONLY_CONFIRM_PHRASE)}
+      />
+
+      <ConfirmActionDialog
+        open={confirm === "disable"}
+        onOpenChange={closeConfirm}
+        title="Disable single sign-on"
+        summary="The login page goes back to the password form. The configuration is kept, and can be enabled again."
+        tenant={null}
+        severity="medium"
+        confirmLabel={dialogError ? "Try again" : "Disable single sign-on"}
+        busy={busy === "disable"}
+        error={confirm === "disable" ? dialogError : null}
+        changes={[
+          { label: "Login page", before: `Continue with ${config?.displayName ?? "…"}`, after: "password form", emphasis: true },
+          { label: "Password sign-in", after: "on" },
+          { label: "Signed in this way", after: "Signed out at once, you included if you are" },
+        ]}
+        onConfirm={() => void setEnabled(false)}
       />
 
       <ConfirmActionDialog

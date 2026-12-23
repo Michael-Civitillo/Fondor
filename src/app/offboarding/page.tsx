@@ -26,6 +26,7 @@ import {
   Circle,
   AlertTriangle,
 } from "lucide-react";
+import { MAY_BE_DONE } from "@/lib/job-request";
 import {
   tfetch,
   useCurrentTenant,
@@ -535,7 +536,7 @@ export default function Offboarding() {
         };
       } catch {
         hadFailure = true;
-        newResults[id] = { status: "error", message: "Could not reach the server." };
+        newResults[id] = { status: "error", message: MAY_BE_DONE };
       }
       if (!alive.current) return;
       setResults({ ...newResults });

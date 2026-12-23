@@ -37,8 +37,9 @@ WORKDIR /app
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
     # Listen on every interface inside the container. The app treats a loopback
-    # browser Origin as local when bound this way, so plain port-mapping works;
-    # a public hostname additionally needs APP_ALLOWED_ORIGINS.
+    # browser Origin on the same port as local when bound this way, so
+    # "-p 3000:3000" works as it is; another port, or a hostname, additionally
+    # needs APP_ALLOWED_ORIGINS.
     HOSTNAME=0.0.0.0 \
     PORT=3000 \
     OPEN_ADMIN_DATA_DIR=/data \

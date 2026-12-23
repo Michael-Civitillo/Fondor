@@ -18,7 +18,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Separator } from "@/components/ui/separator";
 import { MoreInfo } from "@/components/more-info";
 import { CopyButton } from "@/components/copy-button";
-import { SsoTestResultPanel } from "@/components/sso-test-result";
+import { SsoTestResultPanel, SsoTestWindowGone } from "@/components/sso-test-result";
 import { cn } from "@/lib/utils";
 import {
   SSO_CALLBACK_PATH,
@@ -97,7 +97,7 @@ type DiscoveryState =
 
 type TestState =
   | { kind: "idle" }
-  | { kind: "running" }
+  | { kind: "running"; windowGone?: true }
   | { kind: "done"; result: SsoTestResult };
 
 /** What to say about a request that failed. */
@@ -178,6 +178,8 @@ export interface SsoSetupWizardProps {
   existing: PublicSsoConfig | null;
   /** Called after every successful save or enable with the stored config. */
   onSaved: (config: PublicSsoConfig) => void;
+  /** Called after every test: the server keeps the outcome with the config. */
+  onTested?: () => void;
 }
 
 export function SsoSetupWizard({
@@ -185,6 +187,7 @@ export function SsoSetupWizard({
   onOpenChange,
   existing,
   onSaved,
+  onTested,
 }: SsoSetupWizardProps) {
   const [step, setStep] = useState<StepId>("provider");
   const [form, setForm] = useState<WizardForm>(() => formFromExisting(existing, ""));
@@ -373,9 +376,18 @@ export function SsoSetupWizard({
   function startTest() {
     cancelTestRef.current();
     setTest({ kind: "running" });
-    cancelTestRef.current = runSsoTest((result) => {
-      setTest({ kind: "done", result });
-    });
+    cancelTestRef.current = runSsoTest(
+      (result) => {
+        setTest({ kind: "done", result });
+        onTested?.();
+      },
+      () => setTest({ kind: "running", windowGone: true })
+    );
+  }
+
+  function stopTest() {
+    cancelTestRef.current();
+    setTest({ kind: "idle" });
   }
 
   async function applySwitch(
@@ -415,15 +427,16 @@ export function SsoSetupWizard({
   const needsTestBeforeEnable = saved
     ? !saved.passwordLoginEnabled
     : !form.passwordLoginEnabled;
-  // Everything a save sends, minus the secret's value (only whether one was
-  // typed). Changed since the last save means the finish step's actions
-  // would act on settings the person isn't looking at.
+  // Everything a save sends. Changed since the last save means the finish
+  // step's actions would act on settings the person isn't looking at. The
+  // secret counts by what it is, not by being there: a mistyped one that was
+  // corrected after the save looked saved, and the test went on failing.
   const currentKey = JSON.stringify([
     form.provider,
     form.displayName.trim(),
     issuerTrimmed,
     form.clientId.trim(),
-    form.clientSecret.trim() !== "",
+    form.clientSecret.trim(),
     redirect.uri,
     domains,
     emails,
@@ -469,7 +482,8 @@ export function SsoSetupWizard({
           {step === "credentials" && (
             <CredentialsStep
               form={form}
-              existing={existing}
+              keepsSecret={!!existing?.hasClientSecret && !clientChanged}
+              secretOutdated={!!existing?.hasClientSecret && clientChanged}
               discovery={discovery}
               discoveryOk={discoveryOk}
               onChange={(key, value) => {
@@ -495,6 +509,7 @@ export function SsoSetupWizard({
               onSave={save}
               test={test}
               onTest={startTest}
+              onStopTest={stopTest}
               enabling={enabling}
               enableError={enableError}
               onEnable={enable}
@@ -785,14 +800,18 @@ function RegisterStep({
 
 function CredentialsStep({
   form,
-  existing,
+  keepsSecret,
+  secretOutdated,
   discovery,
   discoveryOk,
   onChange,
   onCheck,
 }: {
   form: WizardForm;
-  existing: PublicSsoConfig | null;
+  /** The stored secret stays in use when none is typed. */
+  keepsSecret: boolean;
+  /** There is a stored secret, for another client ID or issuer. */
+  secretOutdated: boolean;
   discovery: DiscoveryState;
   discoveryOk: boolean;
   onChange: <K extends keyof WizardForm>(key: K, value: WizardForm[K]) => void;
@@ -859,7 +878,7 @@ function CredentialsStep({
       <div className="space-y-2">
         <Label htmlFor="sso-client-secret">
           Client secret{" "}
-          {existing?.hasClientSecret ? (
+          {keepsSecret ? (
             <span className="font-normal text-muted-foreground">(stored)</span>
           ) : (
             <span className="text-danger">*</span>
@@ -870,13 +889,15 @@ function CredentialsStep({
           type="password"
           value={form.clientSecret}
           onChange={(e) => onChange("clientSecret", e.target.value)}
-          placeholder={
-            existing?.hasClientSecret ? "Leave blank to keep the current secret" : ""
-          }
+          placeholder={keepsSecret ? "Leave blank to keep the current secret" : ""}
           className="font-mono"
           autoComplete="new-password"
         />
-        <Hint>Kept on the server and never shown again.</Hint>
+        <Hint>
+          {secretOutdated && !form.clientSecret.trim()
+            ? "The issuer or client ID has changed, and the stored secret belongs to the old one. Enter the secret for this client to continue."
+            : "Kept on the server and never shown again."}
+        </Hint>
       </div>
     </div>
   );
@@ -1053,6 +1074,7 @@ function FinishStep({
   onSave,
   test,
   onTest,
+  onStopTest,
   enabling,
   enableError,
   onEnable,
@@ -1076,6 +1098,7 @@ function FinishStep({
   onSave: () => void;
   test: TestState;
   onTest: () => void;
+  onStopTest: () => void;
   enabling: boolean;
   enableError: string | null;
   onEnable: () => void;
@@ -1214,6 +1237,7 @@ function FinishStep({
           {test.kind === "running" ? <Loader2 className="animate-spin" /> : <KeyRound />}
           {test.kind === "running" ? "Waiting for the pop-up…" : "Test sign-in"}
         </Button>
+        {test.kind === "running" && test.windowGone && <SsoTestWindowGone onStop={onStopTest} />}
         {test.kind === "done" && !unsavedChanges && <SsoTestResultPanel result={test.result} />}
       </div>
 

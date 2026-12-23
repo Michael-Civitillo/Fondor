@@ -136,7 +136,8 @@ Usage: ${exeName} [options]
                        without this flag a busy port moves to the next free one)
   --host <addr>        bind address (default 127.0.0.1 — this machine only)
   --data-dir <path>    where tenants, sign-on config, audit log and keys live
-  --root <path>        override the whole application folder (app cache + data)
+  --root <path>        override the whole application folder (app cache + data);
+                       wins over OPEN_ADMIN_DATA_DIR
   --set-password       choose the sign-in password yourself
   --password <pw>      set the sign-in password (saved; visible in the process list)
   --no-auto-sign-in    open the sign-in page instead of signing in automatically

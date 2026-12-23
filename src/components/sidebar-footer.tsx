@@ -14,7 +14,7 @@ export function SidebarFooter() {
   return (
     <>
       <UpdateNotice />
-      <div className="border-t border-sidebar-border p-3">
+      <div className="relative border-t border-sidebar-border p-3">
         <div className="flex items-center gap-1">
           <SessionIdentity />
           <ThemeToggle />

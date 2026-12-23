@@ -35,6 +35,7 @@ import {
   UserPlus,
   ChevronRight,
 } from "lucide-react";
+import { MAY_BE_DONE } from "@/lib/job-request";
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
 import { cn } from "@/lib/utils";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
@@ -359,7 +360,7 @@ export default function Groups() {
       }
     } catch {
       if (tenantIdRef.current !== pinnedTenantId) return;
-      setAddError("Could not reach the server.");
+      setAddError(MAY_BE_DONE);
     } finally {
       setAdding(false);
     }
@@ -403,7 +404,7 @@ export default function Groups() {
         setRemoveError(result.error || "Failed to remove group member");
       }
     } catch {
-      setRemoveError("Could not reach the server.");
+      setRemoveError(MAY_BE_DONE);
     } finally {
       setRemoving(null);
     }

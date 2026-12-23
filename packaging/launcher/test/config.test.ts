@@ -5,15 +5,17 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 import {
   applyEnvFile,
-  isRefusedEnvName,
+  ConfigFileError,
   generatePassword,
   generateSessionSecret,
+  isRefusedEnvName,
+  type LauncherConfig,
   MIN_PASSWORD_LENGTH,
   parseEnvFile,
+  PromptCancelled,
   promptForPassword,
   readConfigFile,
   writeConfigFile,
-  type LauncherConfig,
 } from "../src/config.ts";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "launcher-config-test-"));
@@ -50,21 +52,48 @@ describe("launcher.json", () => {
     assert.deepEqual(strays, []);
   });
 
-  it("treats a missing or corrupt file as no settings at all", () => {
+  it("takes no file, or one a power cut emptied, for a first run", () => {
     assert.deepEqual(readConfigFile(tmpFile("absent.json")), {});
-    const broken = tmpFile("broken.json");
-    fs.writeFileSync(broken, "{not json");
-    assert.deepEqual(readConfigFile(broken), {});
-    const wrongShape = tmpFile("array.json");
-    fs.writeFileSync(wrongShape, "[1,2,3]");
-    assert.deepEqual(readConfigFile(wrongShape), {});
+    const lost = tmpFile("lost.json");
+    for (const left of ["", " \n", "\0".repeat(180)]) {
+      fs.writeFileSync(lost, left);
+      assert.deepEqual(readConfigFile(lost), {});
+    }
   });
 
-  it("drops fields of the wrong type instead of trusting them", () => {
+  it("says what is wrong with a file it can't read, instead of starting afresh", () => {
+    const file = tmpFile("broken.json");
+    for (const [text, why] of [
+      ['{"port": 3000 "password": "the-one-the-team-knows"}', /not valid JSON/],
+      ["[1,2,3]", /list of settings/],
+      ['{"password": 123456789012}', /password in it has to be text/],
+    ] as const) {
+      fs.writeFileSync(file, text);
+      assert.throws(() => readConfigFile(file), (e) => e instanceof ConfigFileError && why.test(e.message));
+      assert.equal(fs.readFileSync(file, "utf-8"), text, "left as it was");
+    }
+    fs.writeFileSync(file, '{"port": 3000, "password": hunter2-hunter2}');
+    assert.throws(() => readConfigFile(file), (e: Error) => !/hunter/.test(e.message));
+    // Neither a file nor missing: stands in for one with no permission to read.
+    const folder = tmpFile("folder.json");
+    fs.mkdirSync(folder);
+    assert.throws(() => readConfigFile(folder), ConfigFileError);
+  });
+
+  it("reads one saved with the mark some editors start a file with", () => {
+    const file = tmpFile("marked.json");
+    fs.writeFileSync(file, '\uFEFF{"password": "the-one-the-team-knows", "port": 3010}');
+    assert.deepEqual(readConfigFile(file), { password: "the-one-the-team-knows", port: 3010 });
+    const env: NodeJS.ProcessEnv = {};
+    fs.writeFileSync(file, "\uFEFFAPP_PASSWORD=from-the-file\n");
+    assert.deepEqual(applyEnvFile(file, env).applied, ["APP_PASSWORD"]);
+  });
+
+  it("drops other fields of the wrong type instead of trusting them", () => {
     const file = tmpFile("typed.json");
     fs.writeFileSync(
       file,
-      JSON.stringify({ port: "3000", password: 42, sessionSecret: "", openBrowser: "yes" })
+      JSON.stringify({ port: "3000", password: "", sessionSecret: 7, openBrowser: "yes" })
     );
     assert.deepEqual(readConfigFile(file), {});
   });
@@ -226,21 +255,24 @@ describe("secrets", () => {
 });
 
 describe("promptForPassword", () => {
-  it("generates one when there is no terminal to ask on", async () => {
-    const result = await promptForPassword(
-      () => {},
-      async () => {
-        throw new Error("should not prompt");
-      },
-      false
-    );
-    assert.equal(result.generated, true);
-    assert.ok(result.password.length >= MIN_PASSWORD_LENGTH);
+  it("doesn't ask when there is no terminal to ask on", async () => {
+    const never = async () => {
+      throw new Error("should not prompt");
+    };
+    assert.deepEqual(await promptForPassword(() => {}, never, false), { kind: "no-terminal" });
   });
 
   it("accepts a confirmed password", async () => {
     const result = await promptForPassword(() => {}, async () => "correct horse battery", true);
-    assert.deepEqual(result, { password: "correct horse battery", generated: false });
+    assert.deepEqual(result, { kind: "chosen", password: "correct horse battery" });
+  });
+
+  it("tells Ctrl+C from three tries that didn't work", async () => {
+    const stop = async () => {
+      throw new PromptCancelled("cancelled");
+    };
+    assert.deepEqual(await promptForPassword(() => {}, stop, true), { kind: "cancelled" });
+    assert.deepEqual(await promptForPassword(() => {}, async () => "tiny", true), { kind: "gave-up" });
   });
 
   it("re-asks when the two entries differ", async () => {
@@ -251,7 +283,7 @@ describe("promptForPassword", () => {
       async () => answers.shift() ?? "",
       true
     );
-    assert.equal(result.password, "second-attempt");
+    assert.deepEqual(result, { kind: "chosen", password: "second-attempt" });
     assert.match(messages.join("\n"), /don't match/);
   });
 
@@ -263,12 +295,7 @@ describe("promptForPassword", () => {
       async () => answers.shift() ?? "",
       true
     );
-    assert.equal(result.password, "long-enough-password");
+    assert.deepEqual(result, { kind: "chosen", password: "long-enough-password" });
     assert.match(messages.join("\n"), /at least 12 characters/);
-  });
-
-  it("gives up and generates one after three failed attempts", async () => {
-    const result = await promptForPassword(() => {}, async () => "tiny", true);
-    assert.equal(result.generated, true);
   });
 });

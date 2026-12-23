@@ -32,6 +32,7 @@ import {
   UserPlus,
   Search,
 } from "lucide-react";
+import { MAY_BE_DONE } from "@/lib/job-request";
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 
@@ -266,7 +267,7 @@ export default function CalendarDelegation() {
       }
     } catch {
       if (tenantIdRef.current !== pinnedTenantId) return;
-      setAddError("Could not reach the server.");
+      setAddError(MAY_BE_DONE);
     } finally {
       setAdding(false);
     }
@@ -314,7 +315,7 @@ export default function CalendarDelegation() {
       }
     } catch {
       if (tenantIdRef.current !== pinnedTenantId) return;
-      setRemoveError("Could not reach the server.");
+      setRemoveError(MAY_BE_DONE);
     } finally {
       setRemoving(null);
     }

@@ -1,4 +1,4 @@
-import type { SsoTestResult } from "./sso-types";
+import { SSO_TEST_CHANNEL, type SsoTestResult } from "./sso-types";
 
 /**
  * Tiny self-contained HTML pages served by the single sign-on callback.
@@ -8,7 +8,7 @@ import type { SsoTestResult } from "./sso-types";
  * another site (the identity provider). Landing on a same-origin page first
  * and letting it navigate on makes the next request same-site, so the cookie
  * just set is sent and the user arrives signed in. The test popup uses the
- * same mechanism to hand its result back to the wizard via postMessage.
+ * same mechanism to hand its result back to the wizard.
  *
  * Everything interpolated is escaped: claims come from the provider and must
  * be treated as untrusted text.
@@ -76,7 +76,7 @@ const STYLE = `
  * `nonce` comes from the proxy's Content-Security-Policy for this request: the
  * policy allows script by nonce only, so an interstitial whose script is not
  * stamped with it would be blocked — and the test popup's whole job is to
- * postMessage its result back to the wizard.
+ * send its result back to the wizard.
  */
 function page(
   title: string,
@@ -127,8 +127,8 @@ export function renderRedirectPage(next: string, nonce?: string): string {
 }
 
 /**
- * Test-mode result: shows the outcome in the popup and posts it to the
- * window that opened us (the setup wizard), then closes itself.
+ * Test-mode result: shows the outcome in the popup and hands it to the page
+ * that opened it (the setup wizard), then closes itself.
  */
 export function renderTestResultPage(
   result: SsoTestResult,
@@ -167,12 +167,12 @@ export function renderTestResultPage(
   ${dl}
   <p class="foot">Sending the result back to the setup wizard… you can close this window.</p>`;
 
+  // A channel between this site's own windows. Not window.opener: a provider
+  // that isolates its sign-in page (Microsoft does) cuts the tie between the
+  // two windows for good, and the result went nowhere.
   const script = `(function(){
-  var result = ${jsonForScript(result)};
   try {
-    if (window.opener && !window.opener.closed) {
-      window.opener.postMessage(result, window.location.origin);
-    }
+    new BroadcastChannel(${jsonForScript(SSO_TEST_CHANNEL)}).postMessage(${jsonForScript(result)});
   } catch (e) {}
   setTimeout(function(){ try { window.close(); } catch (e) {} }, 2500);
 })();`;

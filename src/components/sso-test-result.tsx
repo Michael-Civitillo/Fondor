@@ -2,6 +2,7 @@
 
 import { CheckCircle2, XCircle } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 import type { SsoTestResult } from "@/lib/sso-types";
 
 /** Next-step advice keyed by the failure codes the callback and popup emit. */
@@ -21,12 +22,32 @@ const HINTS: Record<string, string> = {
   idp_error:
     "The provider reported an error. The details above usually name the setting that is wrong.",
   popup_blocked: "Allow pop-ups for this site, then run the test again.",
-  popup_closed: "Run the test again and complete the sign-in in the pop-up window.",
   unauthorized:
     "Your session expired while the wizard was open. Reload the page, sign in, and run the test again.",
   start_failed:
     "The server couldn't begin the sign-in. Check the server log for the full error.",
 };
+
+/**
+ * While a test runs whose window can no longer be seen from this page: it was
+ * closed, or the provider keeps its sign-in page apart from ours.
+ */
+export function SsoTestWindowGone({ onStop }: { onStop: () => void }) {
+  return (
+    <div
+      className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"
+      data-testid="sso-test-window-gone"
+    >
+      <span className="min-w-0 flex-1">
+        Finish signing in in the test window: the result comes here by itself. If
+        you closed that window, stop and run the test again.
+      </span>
+      <Button size="xs" variant="outline" onClick={onStop}>
+        Stop waiting
+      </Button>
+    </div>
+  );
+}
 
 export function SsoTestResultPanel({ result }: { result: SsoTestResult }) {
   if (result.ok) {

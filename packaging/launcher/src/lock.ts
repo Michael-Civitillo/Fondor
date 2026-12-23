@@ -26,6 +26,8 @@ export interface LockOptions {
   /** Stop waiting after this long and throw LockTimeoutError. */
   waitMs?: number;
   pollMs?: number;
+  /** How long a folder that refuses the lock file is asked again. */
+  refusedMs?: number;
   /** Called once, the first time the lock turns out to be held by someone else. */
   onWait?: (owner: LockOwner | null) => void;
   /** Injectable for tests. */
@@ -57,6 +59,9 @@ const DEFAULTS = {
   staleAfterMs: 10 * 60_000,
   waitMs: 3 * 60_000,
   pollMs: 200,
+  // Antivirus and indexing let go within a second or two. A folder that is
+  // not ours to write in never will, and this is all that is said about it.
+  refusedMs: 5_000,
 };
 
 interface Observed {
@@ -209,6 +214,7 @@ export async function acquireLock(file: string, options: LockOptions = {}): Prom
     startedAt: now(),
   };
   const giveUpAt = now() + waitMs;
+  const refusedUntil = now() + (options.refusedMs ?? DEFAULTS.refusedMs);
   const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   let announced = false;
 
@@ -220,8 +226,10 @@ export async function acquireLock(file: string, options: LockOptions = {}): Prom
     const seen = observe(file, now());
     if (seen === null) {
       // No lock, yet it could not be created: a folder that refuses new
-      // files for now (or for good). Retry until the deadline, then say why.
-      if (created.error !== null && now() >= giveUpAt) throw created.error;
+      // files for now (or for good). Retry for a little, then say why.
+      if (created.error !== null && now() >= Math.min(giveUpAt, refusedUntil)) {
+        throw created.error;
+      }
       await pause(created.error !== null ? pollMs : 1);
       continue;
     }

@@ -17,6 +17,7 @@ import { EmptyState } from "@/components/empty-state";
 import { FeedbackAlert } from "@/components/feedback-alert";
 import { Badge } from "@/components/ui/badge";
 import { Mail, Loader2, Trash2, UserPlus, Search, UserCheck } from "lucide-react";
+import { MAY_BE_DONE } from "@/lib/job-request";
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 import { ReactivateAccountDialog } from "@/components/reactivate-account-dialog";
@@ -34,6 +35,16 @@ interface Delegate {
 interface DialogError {
   message: string;
   suspendedUser?: string;
+}
+
+/**
+ * An account that was re-enabled for this stays so when the rest fails, and
+ * may well have to be suspended again: say it with the failure.
+ */
+function afterReactivating(account: string | undefined, err: DialogError): DialogError {
+  return account
+    ? { ...err, message: `${account} was re-enabled, and is active now. ${err.message}` }
+    : err;
 }
 
 function dialogErrorFrom(result: {
@@ -197,11 +208,11 @@ export default function EmailDelegation() {
             : `Added ${p.delegate} as a delegate for ${p.owner}`,
         });
       } else {
-        setAddError(dialogErrorFrom(result, "Failed to add delegate"));
+        setAddError(afterReactivating(reactivated, dialogErrorFrom(result, "Failed to add delegate")));
       }
     } catch {
       if (tenantIdRef.current !== pinnedTenantId) return;
-      setAddError({ message: "Could not reach the server." });
+      setAddError(afterReactivating(reactivated, { message: MAY_BE_DONE }));
     } finally {
       setAdding(false);
     }
@@ -242,11 +253,13 @@ export default function EmailDelegation() {
             : `Removed ${p.delegate} as a delegate from ${p.owner}`,
         });
       } else {
-        setRemoveError(dialogErrorFrom(result, "Failed to remove delegate"));
+        setRemoveError(
+          afterReactivating(reactivated, dialogErrorFrom(result, "Failed to remove delegate"))
+        );
       }
     } catch {
       if (tenantIdRef.current !== pinnedTenantId) return;
-      setRemoveError({ message: "Could not reach the server." });
+      setRemoveError(afterReactivating(reactivated, { message: MAY_BE_DONE }));
     } finally {
       setRemoving(null);
     }

@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
+import { MAY_BE_DONE } from "@/lib/job-request";
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
 
 /**
@@ -50,7 +51,7 @@ export function ReactivateAccountDialog({
         setError(result.error || "Failed to re-enable the account");
       }
     } catch {
-      setError("Failed to connect to the API");
+      setError(MAY_BE_DONE);
     } finally {
       setBusy(false);
     }

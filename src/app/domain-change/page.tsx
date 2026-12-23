@@ -31,6 +31,7 @@ import {
   ArrowRight,
   AlertTriangle,
 } from "lucide-react";
+import { MAY_BE_DONE } from "@/lib/job-request";
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 
@@ -222,7 +223,7 @@ export default function DomainChange() {
       }
     } catch {
       if (!isCurrent()) return;
-      setChangeError("Could not reach the server.");
+      setChangeError(MAY_BE_DONE);
     } finally {
       if (isCurrent()) setChanging(false);
     }

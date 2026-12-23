@@ -10,6 +10,7 @@ import {
   discardDir,
   ensureExtracted,
   isExtracted,
+  markInUse,
   payloadHash,
   pruneOtherVersions,
   resetAppCache,
@@ -33,6 +34,18 @@ function freshDir(name: string): string {
   const dir = path.join(tmpRoot, name);
   fs.rmSync(dir, { recursive: true, force: true });
   return dir;
+}
+
+/** An application folder holding complete copies of these versions; the last is current. */
+function versions(name: string, all: string[]) {
+  const appRoot = freshDir(name);
+  const make = (version: string) => {
+    const dir = path.join(appRoot, `${version}-${"a".repeat(12)}`);
+    if (!isExtracted(dir)) ensureExtracted(samplePayload(version), dir);
+    return dir;
+  };
+  all.forEach(make);
+  return { appRoot, keep: make(all[all.length - 1]), make };
 }
 
 describe("payloadHash", () => {
@@ -277,6 +290,31 @@ describe("pruneOtherVersions", () => {
     fs.symlinkSync(elsewhere, path.join(appRoot, "0.1.0-ffffffffffff"));
     assert.deepEqual(pruneOtherVersions(appRoot, keep, nobodyAlive), []);
     assert.ok(fs.existsSync(path.join(elsewhere, "nested", "file.js")));
+  });
+
+  it("leaves a version another copy of the program runs from", () => {
+    const { appRoot, keep, make } = versions("in-use", ["1.0.0", "1.1.0", "1.2.0"]);
+    const [older, crashed] = [make("1.0.0"), make("1.1.0")];
+    fs.writeFileSync(`${older}.run-4242`, "");
+    fs.writeFileSync(`${crashed}.run-4343`, "");
+    const removed = pruneOtherVersions(appRoot, keep, { isAlive: (pid) => pid === 4242 });
+    assert.deepEqual(removed, [path.basename(crashed)]);
+    assert.ok(isExtracted(older));
+    assert.ok(!fs.existsSync(`${crashed}.run-4343`), "the note of a process that is gone stays behind");
+    assert.deepEqual(resetAppCache(appRoot, { isAlive: (pid) => pid === 4242 }), [path.basename(keep)]);
+    fs.rmSync(`${older}.run-4242`);
+    assert.deepEqual(pruneOtherVersions(appRoot, keep, { isAlive: () => true }), [path.basename(older)]);
+  });
+
+  it("notes the version this process runs from, and takes the note back", () => {
+    const { appRoot, keep } = versions("noted", ["1.2.0"]);
+    const release = markInUse(keep);
+    assert.ok(fs.existsSync(`${keep}.run-${process.pid}`));
+    // Its own note is no reason to keep a copy it was told to replace.
+    assert.deepEqual(resetAppCache(appRoot), [path.basename(keep)]);
+    release();
+    release();
+    assert.deepEqual(fs.readdirSync(appRoot), []);
   });
 
   it("is a no-op when the app folder does not exist yet", () => {

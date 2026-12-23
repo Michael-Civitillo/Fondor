@@ -233,7 +233,8 @@ open-admin [options]
                        without this flag a busy port moves to the next free one)
   --host <addr>        bind address (default 127.0.0.1 — this machine only)
   --data-dir <path>    where tenants, sign-on config, audit log and keys live
-  --root <path>        override the whole application folder (app cache + data)
+  --root <path>        override the whole application folder (app cache + data);
+                       wins over OPEN_ADMIN_DATA_DIR
   --set-password       choose the sign-in password yourself
   --password <pw>      set the sign-in password (saved; visible in the process list)
   --no-auto-sign-in    open the sign-in page instead of signing in automatically
@@ -245,7 +246,7 @@ open-admin [options]
 
 **Portable mode.** Create an empty file called `portable.txt` next to the executable and it keeps everything beside itself instead of in your user profile — handy for a USB stick or a locked-down machine. The console says when portable mode is on, and every start checks the application files beside the program against the program itself, unpacking a fresh copy if anything was changed or added. Keep that folder somewhere only you can write to.
 
-**Extra settings.** Optional keys like a Gemini API key can go in a `launcher.env` file in the data folder (`KEY=value`, one per line), so you never touch system environment variables. Real environment variables win over that file. This is also where `APP_ALLOWED_ORIGINS` goes if you put the single-file build behind a [Cloudflare Tunnel](docs/DEPLOY-CLOUDFLARE.md), and where proxy settings (`HTTPS_PROXY`, `NO_PROXY`) can go. Settings that would turn off certificate checks or load other code (`NODE_OPTIONS`, `NODE_TLS_REJECT_UNAUTHORIZED` and the like) are ignored there, with a warning.
+**Extra settings.** Optional keys like a Gemini API key can go in a `launcher.env` file in the data folder (`KEY=value`, one per line), so you never touch system environment variables. Real environment variables win over that file. This is also where `APP_ALLOWED_ORIGINS` goes if you put the single-file build behind a [Cloudflare Tunnel](docs/DEPLOY-CLOUDFLARE.md), and where proxy settings (`HTTPS_PROXY`, `NO_PROXY`) can go. Settings that would turn off certificate checks or load other code (`NODE_OPTIONS`, `NODE_TLS_REJECT_UNAUTHORIZED` and the like) are ignored there, with a warning. A relative path in that file is taken from the data folder.
 
 **Changing the port** changes the sign-in URL, so update the redirect URI in your identity provider if you use single sign-on.
 

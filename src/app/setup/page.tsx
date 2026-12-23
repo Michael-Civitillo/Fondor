@@ -36,6 +36,7 @@ import {
   Waypoints,
 } from "lucide-react";
 import { SsoSetupWizard } from "@/components/sso-setup-wizard";
+import { MAY_BE_DONE } from "@/lib/job-request";
 import { loadSsoConfig } from "@/lib/sso-client";
 import { SSO_PROVIDER_PRESETS, type PublicSsoConfig } from "@/lib/sso-types";
 import { cn } from "@/lib/utils";
@@ -332,7 +333,7 @@ export default function SetupPage() {
       void refreshTenants();
       await runCheck(id);
     } catch {
-      setTenantError("Could not reach the server. The tenant was not saved.");
+      setTenantError(MAY_BE_DONE);
     } finally {
       setSavingTenant(false);
     }

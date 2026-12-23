@@ -21,7 +21,10 @@ import { isProcessAlive } from "./instance.ts";
  *   - Only names this launcher creates are ever deleted: `<version>-<hash12>`
  *     folders that carry the completion marker, `<that>.tmp-<pid>` folders
  *     whose process is gone, and `<that>.del-<pid>-<hex>` folders, which are
- *     copies already on their way out. In portable mode, or with --root, the
+ *     copies already on their way out. A version with a `<that>.run-<pid>`
+ *     file beside it, whose process is there, is in use by another copy of
+ *     the program (one with a data folder of its own) and is left alone.
+ *     In portable mode, or with --root, the
  *     application folder can sit among the person's own files; nothing else
  *     there is touched.
  *   - A marked folder is replaced only when it has been found damaged, and
@@ -36,6 +39,7 @@ const VERSION_DIR = String.raw`\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.
 const VERSION_DIR_RE = new RegExp(`^${VERSION_DIR}$`);
 const TMP_DIR_RE = new RegExp(`^${VERSION_DIR}\\.tmp-(\\d+)$`);
 const DEL_DIR_RE = new RegExp(`^${VERSION_DIR}\\.del-\\d+-[0-9a-f]+$`);
+const RUN_FILE_RE = new RegExp(`^(${VERSION_DIR})\\.run-(\\d+)$`);
 
 /** How long the final rename may wait out Windows antivirus or indexing. */
 export const FINAL_RENAME_RETRY_MS = 30_000;
@@ -317,14 +321,51 @@ export interface PruneDeps {
 }
 
 /**
+ * Say that this process runs from `appDir`. The server loads parts of itself
+ * on first use, so a newer version that started beside it, and cleaned up,
+ * took the rest of the program away under it. Returns what takes the note
+ * back; it is only a file beside the folder, so older launchers ignore it.
+ */
+export function markInUse(appDir: string): () => void {
+  const note = `${appDir}.run-${process.pid}`;
+  try {
+    fs.writeFileSync(note, `${new Date().toISOString()}\n`);
+  } catch {
+    // A folder that can't be written to can't be cleaned up either.
+  }
+  return () => {
+    try {
+      fs.rmSync(note, { force: true });
+    } catch {
+      // Best effort on the way out: the next clean-up takes it.
+    }
+  };
+}
+
+/** The versions other processes run from. Notes whose process is gone are removed. */
+function versionsInUse(appRoot: string, isAlive: (pid: number) => boolean): Set<string> {
+  const inUse = new Set<string>();
+  for (const name of fs.readdirSync(appRoot)) {
+    const note = RUN_FILE_RE.exec(name);
+    if (!note || Number(note[2]) === process.pid) continue;
+    if (isAlive(Number(note[2]))) inUse.add(note[1]);
+    else fs.rmSync(path.join(appRoot, name), { force: true });
+  }
+  return inUse;
+}
+
+/**
  * The folders in `appRoot` that this launcher may delete, other than
- * `keepDir`: complete copies of other versions, temporary folders whose
- * process is gone, and folders already being discarded.
+ * `keepDir`: complete copies of other versions that nothing runs from,
+ * temporary folders whose process is gone, and folders already being
+ * discarded.
  */
 function deletable(appRoot: string, keepDir: string | null, deps: PruneDeps): string[] {
   const isAlive = deps.isAlive ?? isProcessAlive;
   let entries: fs.Dirent[];
+  let inUse: Set<string>;
   try {
+    inUse = versionsInUse(appRoot, isAlive);
     entries = fs.readdirSync(appRoot, { withFileTypes: true });
   } catch {
     return [];
@@ -337,7 +378,7 @@ function deletable(appRoot: string, keepDir: string | null, deps: PruneDeps): st
     if (keepDir !== null && full === keepDir) continue;
     const own = classifyName(entry.name);
     if (!own) continue;
-    if (own.kind === "version" && !isExtracted(full)) continue;
+    if (own.kind === "version" && (!isExtracted(full) || inUse.has(entry.name))) continue;
     if (own.kind === "tmp" && (own.pid === process.pid || isAlive(own.pid))) continue;
     out.push(entry.name);
   }

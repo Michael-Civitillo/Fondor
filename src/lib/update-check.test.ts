@@ -101,6 +101,8 @@ describe("fetchLatestRelease", () => {
       "https://github.com/someone-else/fork/releases/tag/v9.9.9",
       `https://github.com/${REPOSITORY}/releases/tag/v9" onclick="x`,
       "javascript:alert(1)",
+      `https://github.com/${REPOSITORY}/releases/../../../somebody/else/releases/tag/v9`,
+      `https://github.com/${REPOSITORY}/releases/%2e%2e/%2e%2e/%2e%2e/somebody/else`,
       42 as unknown as string,
     ]) {
       const { fetchImpl } = server(() => release("v9.9.9", html));

@@ -70,6 +70,21 @@ export function updateCheckUrl(
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
 /**
+ * The link from the answer, when it is one of this project's release pages.
+ * It is shown to an admin and clicked, so it is judged the way a browser reads
+ * it: "releases/../../../somebody/else" begins right and leads elsewhere.
+ */
+function releasePage(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.length >= 300 || /[\s"'<>\\]/.test(raw)) return null;
+  try {
+    const { href } = new URL(raw);
+    return href.startsWith(`https://github.com/${REPOSITORY}/releases/`) ? href : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Ask once. Never throws: a failure is a result with `error` set, because
  * "could not check" is something to show, not something to crash a page on.
  */
@@ -121,15 +136,7 @@ export async function fetchLatestRelease(opts: {
     const release = (body ?? {}) as { tag_name?: unknown; html_url?: unknown };
     const latest = parseVersion(release.tag_name);
     if (!latest) return fail("The newest release has no usable version number.");
-    // The link is shown to an admin and clicked. Only ever this project's
-    // release pages; anything else in the answer is replaced by the fixed one.
-    const page =
-      typeof release.html_url === "string" &&
-      release.html_url.startsWith(`https://github.com/${REPOSITORY}/releases/`) &&
-      !/[\s"'<>\\]/.test(release.html_url) &&
-      release.html_url.length < 300
-        ? release.html_url
-        : RELEASES_PAGE;
+    const page = releasePage(release.html_url) ?? RELEASES_PAGE;
     return {
       latest: latest.join("."),
       updateAvailable: isNewer(latest, current),

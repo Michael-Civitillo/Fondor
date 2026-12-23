@@ -103,6 +103,15 @@ describe("acquireLock", () => {
     assert.ok(fs.existsSync(file), "a live owner's lock was removed");
   });
 
+  it("doesn't keep asking a folder it can't write in", async () => {
+    const started = Date.now();
+    await assert.rejects(
+      acquireLock(path.join(tmpRoot, "a-file-not-a-folder", "x.lock"), { refusedMs: 300 }),
+      (e) => !(e instanceof LockTimeoutError)
+    );
+    assert.ok(Date.now() - started < 5_000);
+  });
+
   it("leaves a lock alone on release once someone else has replaced it", async () => {
     const file = lockPath();
     const held = await acquireLock(file);

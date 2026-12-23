@@ -167,7 +167,7 @@ export function TenantSwitcher() {
           role="menu"
           className="absolute top-full right-0 left-0 z-50 mt-1.5 overflow-hidden rounded-lg border border-border bg-popover shadow-lg shadow-black/10 dark:shadow-black/40"
         >
-          <div className="space-y-0.5 p-1">
+          <div className="max-h-[min(24rem,60vh)] space-y-0.5 overflow-y-auto p-1">
             {tenants.map((tenant) => {
               const tc = tenantColorClasses(tenant.color);
               const isActive = tenant.id === activeTenantId;

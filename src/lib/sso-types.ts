@@ -69,6 +69,9 @@ export interface SsoLoginStatus {
 }
 
 /** Result posted from the test-sign-in popup back to the opener window. */
+/** Where the test window leaves its result for the page that opened it. */
+export const SSO_TEST_CHANNEL = "open-admin-sso-test";
+
 export interface SsoTestResult {
   type: "gws-sso-test";
   ok: boolean;

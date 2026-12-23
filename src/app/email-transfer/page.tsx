@@ -25,6 +25,7 @@ import {
   ArrowRight,
   AlertTriangle,
 } from "lucide-react";
+import { MAY_BE_DONE } from "@/lib/job-request";
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 
@@ -133,7 +134,7 @@ export default function EmailTransfer() {
         setDialogError(result.error || "Forwarding could not be set up.");
       }
     } catch {
-      setDialogError("Could not reach the server.");
+      setDialogError(MAY_BE_DONE);
     } finally {
       setLoading(false);
     }

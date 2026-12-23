@@ -22,6 +22,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { withoutOwnSettings } from "../scripts/clean-env.mjs";
 
 const packagingDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -132,7 +133,7 @@ function launchWith(args, env = {}) {
     stdio: ["ignore", "pipe", "pipe"],
     // The launcher passes its environment through to the embedded server;
     // this is how a tunnel or proxy deployment names its public URL.
-    env: { ...process.env, APP_ALLOWED_ORIGINS: PUBLIC_ORIGIN, ...env },
+    env: { ...withoutOwnSettings(process.env), APP_ALLOWED_ORIGINS: PUBLIC_ORIGIN, ...env },
   });
   let output = "";
   child.stdout.on("data", (b) => (output += b.toString()));
@@ -652,13 +653,41 @@ async function main() {
       "the first is still serving afterwards",
       !hasExited(one.child) && (await statusOf(`http://127.0.0.1:${freshPort}/login`)) === 200
     );
-    const freshEntries = fs.existsSync(path.join(fresh, "app")) ? fs.readdirSync(path.join(fresh, "app")) : [];
+    // Beside the copy lies a note that this process runs from it.
+    const freshEntries = (
+      fs.existsSync(path.join(fresh, "app")) ? fs.readdirSync(path.join(fresh, "app")) : []
+    ).filter((name) => !/\.run-\d+$/.test(name));
     check(
       "one unpacked copy, nothing left half-done",
       freshEntries.length === 1 && VERSION_DIR.test(freshEntries[0]),
       freshEntries.join(", ")
     );
+
+    console.log("\nA saved password nobody chose to change");
+    const savedFile = path.join(fresh, "data", "launcher.json");
+    const other = launch(["--root", fresh, "--password", "another-smoke-password"]);
+    const otherExit = await exitOf(other, 60_000);
+    check(
+      "a start with another password, while it runs, says that it had no effect",
+      otherExit === 9 && /--password had no effect/.test(other.output()),
+      `exit ${otherExit}: ${lastLine(other)}`
+    );
+    check("and changes nothing", JSON.parse(fs.readFileSync(savedFile, "utf-8")).password === PASSWORD);
     await stop(one.child, 5000);
+    const rightOne = fs.readFileSync(savedFile, "utf-8");
+    const mistyped = rightOne.replace(",", "");
+    fs.writeFileSync(savedFile, mistyped);
+    const broken = launch(["--root", fresh]);
+    const brokenExit = await exitOf(broken, 60_000);
+    check(
+      "a mistake in launcher.json stops the start, and is not written over",
+      brokenExit === 8 &&
+        /can't be read: it is not valid JSON/.test(broken.output()) &&
+        !broken.output().includes(PASSWORD) &&
+        fs.readFileSync(savedFile, "utf-8") === mistyped,
+      `exit ${brokenExit}: ${lastLine(broken)}`
+    );
+    fs.writeFileSync(savedFile, rightOne);
 
     // Every start checks the unpacked copy against the program (all files, by
     // hash, outside the per-user folder - as here, with --root) and replaces

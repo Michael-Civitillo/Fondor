@@ -44,6 +44,8 @@ export interface ResolvedPaths {
    * user can write to. False in portable mode and with --root.
    */
   defaultRoot: boolean;
+  /** OPEN_ADMIN_DATA_DIR, when it was set and a flag said otherwise. */
+  overruledDataDir: string | null;
 }
 
 /** Per-user application-data folder for this OS. */
@@ -106,11 +108,16 @@ export function resolvePaths(input: PathInputs): ResolvedPaths {
     ? input.exeDir
     : defaultRoot(input.platform, input.env, input.homedir);
 
+  // What was typed for this run comes before what is set for every run:
+  // --root names the whole folder, data included.
+  const fromEnv = input.env.OPEN_ADMIN_DATA_DIR?.trim()
+    ? path.resolve(input.env.OPEN_ADMIN_DATA_DIR.trim())
+    : null;
   const dataDir = input.dataDirFlag
     ? path.resolve(input.dataDirFlag)
-    : input.env.OPEN_ADMIN_DATA_DIR?.trim()
-    ? path.resolve(input.env.OPEN_ADMIN_DATA_DIR.trim())
-    : path.join(root, "data");
+    : input.rootFlag || !fromEnv
+    ? path.join(root, "data")
+    : fromEnv;
 
   return {
     root,
@@ -119,7 +126,50 @@ export function resolvePaths(input: PathInputs): ResolvedPaths {
     portable,
     portableTrigger: trigger,
     defaultRoot: !input.rootFlag && !portable,
+    overruledDataDir: fromEnv && fromEnv !== dataDir ? fromEnv : null,
   };
+}
+
+/** Settings of the application that name a file or a folder. */
+export const PATH_SETTINGS = [
+  "AUDIT_LOG_PATH",
+  "SSO_CONFIG_PATH",
+  "GWS_CREDENTIALS_DIR",
+  "GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE",
+] as const;
+
+export interface AnchoredPath {
+  name: string;
+  /** As it was given. */
+  relative: string;
+  /** What it means now. */
+  target: string;
+}
+
+/**
+ * Make relative paths in the settings absolute, before the server starts.
+ *
+ * The server's first act is to make its own folder the working directory: an
+ * unpacked copy that is deleted when a newer version has started. An audit
+ * log at "./audit.log", or keys in "./credentials", went with it. A path in
+ * launcher.env is taken from the data folder, where that file is; one in the
+ * environment from where the program was started, as anywhere else.
+ */
+export function anchorPathSettings(
+  env: NodeJS.ProcessEnv,
+  fromEnvFile: readonly string[],
+  dataDir: string,
+  cwd: string
+): AnchoredPath[] {
+  const anchored: AnchoredPath[] = [];
+  for (const name of PATH_SETTINGS) {
+    const relative = env[name]?.trim();
+    if (!relative || path.isAbsolute(relative)) continue;
+    const target = path.resolve(fromEnvFile.includes(name) ? dataDir : cwd, relative);
+    env[name] = target;
+    anchored.push({ name, relative, target });
+  }
+  return anchored;
 }
 
 /** Directory name for one payload: version plus a short content hash. */

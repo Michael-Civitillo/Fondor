@@ -468,7 +468,7 @@ OpenAdmin-win-x64.exe [options]
   --help
 ```
 
-Exit codes: `0` ok or already running; `2` usage; `3` port in use by another program; `4` extraction failed; `5` server did not become ready; `6` another copy is still starting; `7` an older version is still running on the same data folder; `130` interrupted.
+Exit codes: `0` ok or already running; `2` usage; `3` port in use by another program; `4` extraction failed; `5` server did not become ready; `6` another copy is still starting, does not answer, or runs on another computer with the same data folder; `7` an older version is still running on the same data folder; `8` `launcher.json` or the data folder can't be used; `9` already running, so settings on the command line had no effect; `130` interrupted.
 
 ### 8.3 launcher.json
 

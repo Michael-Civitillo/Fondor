@@ -163,6 +163,8 @@ export function Sidebar() {
   // remembers which page it was opened on, so going anywhere else closes it.
   const [openOn, setOpenOn] = useState<string | null>(null);
   const drawerOpen = openOn === pathname;
+  // Once left, a page doesn't have it open again when Back returns to it.
+  if (openOn !== null && !drawerOpen) setOpenOn(null);
   const setDrawerOpen = (open: boolean) => setOpenOn(open ? pathname : null);
 
   useEffect(() => {

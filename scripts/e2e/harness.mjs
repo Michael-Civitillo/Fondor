@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { withoutOwnSettings } from "../clean-env.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const repoRoot = path.resolve(here, "..", "..");
@@ -207,7 +208,7 @@ export function writeServiceAccountKey(file, { clientId, clientEmail }) {
  * meant for Google to the stand-in. Resolves once the sign-in page answers.
  */
 export async function startApp({ binary, root, port, password, standIn }) {
-  const env = { ...process.env };
+  const env = withoutOwnSettings(process.env);
   // Whatever proxy this machine normally uses must not get between the app
   // and the stand-in.
   for (const name of ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY"]) {
