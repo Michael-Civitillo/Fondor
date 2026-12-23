@@ -145,7 +145,10 @@ function sameTenantDetails(a: Tenant, b: Tenant | null): boolean {
     a.name === b.name &&
     a.color === b.color &&
     a.adminEmail === b.adminEmail &&
-    a.credentialsFile === b.credentialsFile
+    a.credentialsFile === b.credentialsFile &&
+    // What pages say they can and can't do hangs on these two.
+    (a.permissionSet ?? "full") === (b.permissionSet ?? "full") &&
+    Boolean(a.hasGeminiApiKey) === Boolean(b.hasGeminiApiKey)
   );
 }
 

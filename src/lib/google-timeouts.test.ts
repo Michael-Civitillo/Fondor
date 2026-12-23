@@ -1,9 +1,12 @@
 /**
  * The per-call timeout on Google requests is a timer that is cleared when the
  * call ends. (The client library's own runs its full length after every call
- * and keeps the request that made it in memory until it fires.)
+ * and keeps the request that made it in memory until it fires.) The request
+ * for the access token behind a call, which the library sends with no limit
+ * at all, gets one too.
  */
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { before, beforeEach, describe, it, mock } from "node:test";
 import { listExternallySharedFiles, listUsers } from "./admin-sdk";
 import type { Tenant } from "./tenant-types";
@@ -18,6 +21,9 @@ let signals: AbortSignal[] = [];
 let unanswered = 0;
 /** Only requests to a path containing this are noted and left unanswered. */
 let watched = "";
+/** The same for requests for an access token. */
+let tokenSignals: Array<AbortSignal | null> = [];
+let tokensUnanswered = 0;
 
 before(() => {
   tenant = fake.tenant();
@@ -26,10 +32,12 @@ before(() => {
   const w = (globalThis as unknown as { window: { fetch: typeof fetch } }).window;
   const answer = w.fetch;
   w.fetch = ((input: RequestInfo | URL, init: RequestInit = {}) => {
-    const ours = !String(input).includes("/token") && String(input).includes(watched);
+    const forToken = String(input).includes("/token");
+    const ours = !forToken && String(input).includes(watched);
     if (ours && init.signal) signals.push(init.signal);
-    if (ours && unanswered > 0) {
-      unanswered--;
+    if (forToken) tokenSignals.push(init.signal ?? null);
+    const leave = forToken ? tokensUnanswered-- > 0 : ours && unanswered-- > 0;
+    if (leave) {
       return new Promise<Response>((_, reject) => {
         init.signal?.addEventListener("abort", () =>
           reject(Object.assign(new Error("The operation was aborted."), { name: "AbortError" }))
@@ -43,6 +51,8 @@ before(() => {
 beforeEach(() => {
   signals = [];
   unanswered = 0;
+  tokenSignals = [];
+  tokensUnanswered = 0;
   watched = "/users";
   fake.google.reset((call) => {
     if (call.url.pathname.endsWith("/users")) {
@@ -124,5 +134,65 @@ describe("the timeout on a call to Google", () => {
     await settle();
     assert.equal(signals[0].aborted, true);
     assert.ok(removed.includes("abort"), "the listener on the caller's signal was removed");
+  });
+});
+
+describe("the timeout on the request for an access token", () => {
+  /** A tenant whose key has been used for nothing yet, so a token has to be asked for. */
+  let made = 0;
+  const unused = (): Tenant => {
+    const file = `${tenant.credentialsFile}.${++made}.json`;
+    fs.copyFileSync(tenant.credentialsFile, file);
+    return { ...tenant, credentialsFile: file };
+  };
+
+  it("ends a stalled one after fifteen seconds, and later calls get a token of their own", async () => {
+    const fresh = unused();
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      tokensUnanswered = 1;
+      const first = listUsers(fresh).then(
+        () => "answered",
+        (e: Error) => e.message
+      );
+      for (let i = 0; i < 50 && tokenSignals.length === 0; i++) await settle();
+      assert.equal(tokenSignals.length, 1);
+      // Made while the first is waiting. The library hands both the same
+      // request, so the stall used to be everyone's, with no end to it.
+      const second = listUsers(fresh).then(
+        () => "answered",
+        (e: Error) => e.message
+      );
+      await settle();
+      assert.equal(tokenSignals.length, 1, "shared, not asked for twice");
+
+      mock.timers.tick(14_999);
+      await settle();
+      assert.equal(tokenSignals[0]?.aborted, false, "not before the limit");
+      mock.timers.tick(1);
+      await settle();
+      assert.equal(tokenSignals[0]?.aborted, true, "at the limit");
+      assert.match(await first, /aborted/i);
+      assert.match(await second, /aborted/i);
+
+      // And the connection is not poisoned: the next call simply asks again.
+      assert.equal((await listUsers(fresh)).users.length, 1);
+      assert.equal(tokenSignals.length, 2);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it("is cancelled once the token has arrived", async () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      await listUsers(unused());
+      assert.equal(tokenSignals.length, 1);
+      mock.timers.tick(10 * 60_000);
+      await settle();
+      assert.equal(tokenSignals[0]?.aborted, false);
+    } finally {
+      mock.timers.reset();
+    }
   });
 });

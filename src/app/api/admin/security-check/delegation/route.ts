@@ -3,6 +3,7 @@ import { sessionRefusal } from "@/lib/route-guard";
 import { tenantFromRequest } from "@/lib/gws";
 import { listDelegationChanges, serviceAccountClientId } from "@/lib/admin-sdk";
 import { usedScopes } from "@/lib/preflight";
+import { normalisePermissionSet } from "@/lib/required-scopes";
 import {
   DELEGATION_WINDOW_DAYS,
   summariseDelegation,
@@ -35,7 +36,10 @@ export async function GET(request: NextRequest) {
       windowDays: DELEGATION_WINDOW_DAYS,
       clients: summariseDelegation(events, {
         ownClientId: serviceAccountClientId(tenant),
-        usedScopes: usedScopes(),
+        // The permissions THIS tenant is set up with. An audits-only tenant
+        // uses one the full list doesn't have, and the page tells the admin
+        // that whatever is not used can safely be removed.
+        usedScopes: usedScopes(normalisePermissionSet(tenant?.permissionSet)),
       }),
       truncated,
     };

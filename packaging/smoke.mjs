@@ -413,14 +413,16 @@ async function main() {
     }
 
     console.log("\nState lands in the data folder, not the app folder");
-    // A tenant is only saved against a real service account key. Nothing
-    // here signs with it, so the key material is a placeholder.
+    // A tenant is only saved against a service account key the server can
+    // sign with, so this one is real, made on the spot and used for nothing.
     const smokeKey = JSON.stringify({
       type: "service_account",
       project_id: "smoke-project",
       client_email: "smoke@smoke-project.iam.gserviceaccount.com",
       client_id: "100000000000000000001",
-      private_key: "-----BEGIN PRIVATE KEY-----\nc21va2U=\n-----END PRIVATE KEY-----\n",
+      private_key: crypto
+        .generateKeyPairSync("rsa", { modulusLength: 2048 })
+        .privateKey.export({ type: "pkcs8", format: "pem" }),
     });
     const noSuchKey = await postJson(
       "/api/tenants",

@@ -5,8 +5,10 @@ import {
   deleteTenant,
   getTenantById,
   toPublicTenant,
+  getTenants,
   TenantNotFoundError,
 } from "@/lib/tenants-server";
+import { removeUnusedUploadedKey, withKeysLocked } from "@/lib/credential-files";
 import { TENANT_COLORS, type TenantColor } from "@/lib/tenant-types";
 import {
   isValidEmail,
@@ -102,22 +104,39 @@ export async function PUT(
       updates.permissionSet =
         normalisePermissionSet(permissionSet) === "audit" ? "audit" : undefined;
     }
-    if (body.keyFile !== undefined && body.keyFile !== null) {
-      // A new key chosen in the browser: checked, then written to disk. Last,
-      // once nothing else can refuse the request.
-      updates.credentialsFile = (await resolveKeyInput(body)).path;
-    } else if (credentialsFile !== undefined) {
-      const path = validateCredentialsFilePath(credentialsFile);
-      // The forms send the path back with every edit. Only a path that is
-      // being changed has to hold a key: a rename must not be refused because
-      // the tenant's key file has gone missing since.
-      updates.credentialsFile =
-        previous && previous.credentialsFile === path
-          ? path
-          : (await resolveKeyInput({ credentialsFile: path })).path;
-    }
-
-    const tenant = await updateTenant(id, updates as Parameters<typeof updateTenant>[1]);
+    const { before, tenant, oldKeyDeleted } = await withKeysLocked(async () => {
+      // Read again, now that no other change can come in between: the key to
+      // tidy up is the one this change replaces.
+      const before = getTenantById(id);
+      if (!before) throw new TenantNotFoundError(id);
+      let uploaded: string | null = null;
+      if (body.keyFile !== undefined && body.keyFile !== null) {
+        // A new key chosen in the browser: checked, then written to disk. Last,
+        // once nothing else can refuse the request.
+        uploaded = (await resolveKeyInput(body)).path;
+        updates.credentialsFile = uploaded;
+      } else if (credentialsFile !== undefined) {
+        const path = validateCredentialsFilePath(credentialsFile);
+        // The forms send the path back with every edit. Only a path that is
+        // being changed has to hold a key: a rename must not be refused because
+        // the tenant's key file has gone missing since.
+        updates.credentialsFile =
+          before.credentialsFile === path
+            ? path
+            : (await resolveKeyInput({ credentialsFile: path })).path;
+      }
+      try {
+        const tenant = await updateTenant(id, updates as Parameters<typeof updateTenant>[1]);
+        // The key it had before, if that was a copy this server made and
+        // nothing else uses it.
+        const oldKeyDeleted = removeUnusedUploadedKey(before.credentialsFile, getTenants());
+        return { before, tenant, oldKeyDeleted };
+      } catch (e) {
+        // The change could not be saved: no key stays behind for it.
+        if (uploaded) removeUnusedUploadedKey(uploaded, getTenants());
+        throw e;
+      }
+    });
     audit({
       action: "tenant.update",
       tenantId: tenant.id,
@@ -125,10 +144,14 @@ export async function PUT(
       params: {
         id: tenant.id,
         name: tenant.name,
-        previousAdminEmail: previous?.adminEmail ?? null,
+        previousAdminEmail: before.adminEmail,
         adminEmail: tenant.adminEmail,
-        previousCredentialsFile: previous?.credentialsFile ?? null,
+        previousCredentialsFile: before.credentialsFile,
         credentialsFile: tenant.credentialsFile,
+        // Whether the key it had before went with the change.
+        ...(before.credentialsFile !== tenant.credentialsFile
+          ? { previousKeyDeleted: oldKeyDeleted }
+          : {}),
         permissionSet: tenant.permissionSet ?? "full",
       },
       outcome: "success",
@@ -182,7 +205,13 @@ export async function DELETE(
     // nothing left to name in the audit entry.
     tenant = getTenantById(id);
 
-    await deleteTenant(id);
+    const keyDeleted = await withKeysLocked(async () => {
+      const keyFile = getTenantById(id)?.credentialsFile;
+      await deleteTenant(id);
+      // Its key too, if that was a copy this server made and nothing else
+      // uses it. The dialog that asks for this says which it will be.
+      return keyFile ? removeUnusedUploadedKey(keyFile, getTenants()) : false;
+    });
     audit({
       action: "tenant.delete",
       tenantId: id,
@@ -192,6 +221,7 @@ export async function DELETE(
         name: tenant?.name ?? null,
         adminEmail: tenant?.adminEmail ?? null,
         credentialsFile: tenant?.credentialsFile ?? null,
+        keyDeleted,
       },
       outcome: "success",
       actor,

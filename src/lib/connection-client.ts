@@ -29,6 +29,11 @@ export interface ConnectionSnapshot {
   source: ConnectionSource;
   permissionSet: PermissionSet;
   health: ConnectionHealth | null;
+  /**
+   * The stored result is old: the dashboard runs a new check, and a fault of
+   * the moment is no longer shown. The server says so, by its own clock.
+   */
+  stale: boolean;
   /** Whether a Gemini key exists for the AI features. */
   ai: boolean;
   /** Whether a Security Check has ever finished on this install. */
@@ -43,6 +48,7 @@ const EMPTY: ConnectionSnapshot = {
   source: "none",
   permissionSet: "full",
   health: null,
+  stale: false,
   ai: false,
   firstScanDone: true,
   checking: false,
@@ -58,8 +64,14 @@ let generation = 0;
 let inflight: { generation: number; request: Promise<void> } | null = null;
 /** The tenant the page is on, as the last reader asked for it. */
 let wanted: string | null = null;
-/** Tenants a real check is running for right now. */
-const checksRunning = new Set<string>();
+/** When the status was last read, for deciding whether to read it again. */
+let readAt = 0;
+/**
+ * The newest check of each tenant one is running for right now, by number.
+ * Checks of one tenant can overlap, and only the newest one's answer counts.
+ */
+const checksRunning = new Map<string, number>();
+let checksStarted = 0;
 const listeners = new Set<() => void>();
 
 function set(next: ConnectionSnapshot) {
@@ -85,6 +97,9 @@ function wire() {
   subscribeTenantsChanged(invalidate);
 }
 
+/** After a failed read, one more try: a server that was restarting is back by then. */
+const RETRY_AFTER_MS = 5_000;
+
 /**
  * Read the stored status for `tenantId` (null: whatever the server uses).
  * One request is shared by everyone who asks while it is running; `force`
@@ -92,7 +107,7 @@ function wire() {
  */
 export function loadConnection(
   tenantId: string | null,
-  opts: { force?: boolean } = {}
+  opts: { force?: boolean; retry?: boolean } = {}
 ): Promise<void> {
   wire();
   wanted = tenantId;
@@ -112,6 +127,7 @@ export function loadConnection(
       const data = await res.json();
       if (mine !== generation) return;
       if (!res.ok) throw new Error(data?.error ?? `HTTP ${res.status}`);
+      readAt = Date.now();
       set({
         status: "loaded",
         tenantId: typeof data.tenantId === "string" ? data.tenantId : null,
@@ -119,20 +135,50 @@ export function loadConnection(
           data.source === "tenant" || data.source === "environment" ? data.source : "none",
         permissionSet: data.permissionSet === "audit" ? "audit" : "full",
         health: (data.health as ConnectionHealth | null) ?? null,
+        stale: data.stale === true,
         ai: data.ai === true,
         firstScanDone: data.firstScanDone !== false,
         checking: false,
       });
     } catch {
+      if (mine !== generation) return;
+      // A routine re-read that failed takes nothing away from what is known.
+      if (snapshot.status === "loaded" && !opts.force) return;
       // Unknown is not broken: nothing that reads this may treat a failed
       // fetch as "not connected".
-      if (mine === generation) set({ ...snapshot, status: "error" });
+      set({ ...snapshot, status: "error" });
+      if (!opts.retry) {
+        setTimeout(() => {
+          if (mine === generation && snapshot.status === "error") {
+            void loadConnection(wanted, { retry: true });
+          }
+        }, RETRY_AFTER_MS);
+      }
     }
   })().finally(() => {
     if (inflight?.request === request) inflight = null;
   });
   inflight = { generation: mine, request };
   return request;
+}
+
+/** Going by a status older than this, a page asks for it again when it opens. */
+const REREAD_AFTER_MS = 60_000;
+
+/**
+ * For every change of page: read the status again if the last read failed or
+ * is more than a minute old. One small file on the server, so it costs next to
+ * nothing, and without it a warning that has since been dealt with (in
+ * another tab, by the dashboard, or by the network coming back) would stay up
+ * for as long as the tab is open.
+ */
+export function refreshConnection(): void {
+  if (
+    snapshot.status === "error" ||
+    (snapshot.status === "loaded" && Date.now() - readAt > REREAD_AFTER_MS)
+  ) {
+    void loadConnection(wanted);
+  }
 }
 
 export type CheckOutcome =
@@ -147,10 +193,14 @@ export type CheckOutcome =
  * The tenant checked need not be the one the page is on (the Tenants page
  * checks any of them). What is re-read afterwards is always the page's own
  * tenant, so the shared status never comes to describe another one.
+ *
+ * Null when another check of the same tenant was started while this one ran:
+ * this answer is then out of date, and the other one is on its way.
  */
-export async function runConnectionCheck(tenantId: string): Promise<CheckOutcome> {
+export async function runConnectionCheck(tenantId: string): Promise<CheckOutcome | null> {
   wire();
-  checksRunning.add(tenantId);
+  const mine = ++checksStarted;
+  checksRunning.set(tenantId, mine);
   set(snapshot);
   let outcome: CheckOutcome;
   try {
@@ -168,14 +218,19 @@ export async function runConnectionCheck(tenantId: string): Promise<CheckOutcome
       ok: false,
       error: e instanceof Error ? e.message : "Could not reach the server",
     };
-  } finally {
-    checksRunning.delete(tenantId);
   }
+  if (checksRunning.get(tenantId) !== mine) return null;
+  checksRunning.delete(tenantId);
   set(snapshot);
   // Forced: a read that was already on its way may have left before the
   // check wrote its result down.
   await loadConnection(wanted, { force: true });
   return outcome;
+}
+
+/** What is known right now, for code outside components. */
+export function currentConnection(): ConnectionSnapshot {
+  return snapshot;
 }
 
 function subscribe(fn: () => void) {
@@ -214,6 +269,3 @@ export function checkedAgo(checkedAt: string, now: number = Date.now()): string 
   const days = Math.round(hours / 24);
   return `${days} day${days === 1 ? "" : "s"} ago`;
 }
-
-/** A record older than this is checked again when the dashboard opens. */
-export const HEALTH_STALE_MS = 24 * 60 * 60 * 1000;

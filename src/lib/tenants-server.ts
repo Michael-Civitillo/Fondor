@@ -1,5 +1,6 @@
 import { chmodSync, statSync } from "fs";
 import type { Tenant, PublicTenant } from "./tenant-types";
+import { isUploadedKeyPath } from "./credential-files";
 import { dataPath } from "./data-dir";
 import { ValidationError } from "./validate";
 import {
@@ -10,13 +11,18 @@ import {
 
 /**
  * Strip the server-only Gemini API key before a tenant crosses to the browser,
- * exposing only whether one is set. Use for every API response that returns
- * tenant objects.
+ * exposing only whether one is set, and say whose the key file is. Use for
+ * every API response that returns tenant objects.
  */
 export function toPublicTenant(tenant: Tenant): PublicTenant {
-  const { geminiApiKey, hasGeminiApiKey: _ignored, ...rest } = tenant;
-  void _ignored;
-  return { ...rest, hasGeminiApiKey: Boolean(geminiApiKey) };
+  const { geminiApiKey, hasGeminiApiKey: _has, keyUploaded: _uploaded, ...rest } = tenant;
+  void _has;
+  void _uploaded;
+  return {
+    ...rest,
+    hasGeminiApiKey: Boolean(geminiApiKey),
+    keyUploaded: isUploadedKeyPath(tenant.credentialsFile),
+  };
 }
 
 interface TenantStore {

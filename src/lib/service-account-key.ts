@@ -33,8 +33,43 @@ export type KeyInspection =
 const WHERE_TO_GET_ONE =
   "In the Google Cloud console, open the service account, then Keys, then Add key, and choose JSON.";
 
+/** Said here, and by the server when it finds it can't sign with a key. */
+export const DAMAGED_KEY =
+  "That key file is damaged: it looks cut short or edited, and its private key can't be used. Create a new JSON key in the Google Cloud console and use the file just as it was downloaded.";
+
 function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+/**
+ * Whether the text of a private key is all there: one PEM block, holding one
+ * complete structure (the first few bytes say how long it has to be). That
+ * finds a key cut short, one whose line breaks were mangled on the way
+ * through another tool, and one somebody edited. Whether the numbers inside
+ * belong together only the server can tell, by loading the key.
+ */
+function isWholePrivateKey(pem: string): boolean {
+  const block =
+    /-----BEGIN (RSA )?PRIVATE KEY-----([A-Za-z0-9+/=\s]+)-----END \1PRIVATE KEY-----/.exec(pem);
+  if (!block) return false;
+  let der: string;
+  try {
+    der = atob(block[2].replace(/\s+/g, ""));
+  } catch {
+    return false;
+  }
+  if (der.charCodeAt(0) !== 0x30) return false;
+  // A length under 128 is one byte; a longer one is how many bytes it takes,
+  // then those bytes.
+  let length = der.charCodeAt(1);
+  let start = 2;
+  if (length > 0x80) {
+    const bytes = length & 0x7f;
+    length = 0;
+    for (let i = 0; i < bytes; i++) length = length * 256 + der.charCodeAt(start + i);
+    start += bytes;
+  }
+  return der.length === start + length;
 }
 
 export function inspectServiceAccountKey(raw: string): KeyInspection {
@@ -94,13 +129,7 @@ export function inspectServiceAccountKey(raw: string): KeyInspection {
       problem: `That JSON file is not a service account key: it has no client_email or private_key. ${WHERE_TO_GET_ONE}`,
     };
   }
-  if (!privateKey.includes("PRIVATE KEY")) {
-    return {
-      ok: false,
-      problem:
-        "That key file looks cut short or edited: its private_key is not a key. Download a new JSON key and use the file as it is.",
-    };
-  }
+  if (!isWholePrivateKey(privateKey)) return { ok: false, problem: DAMAGED_KEY };
 
   const clientId = text(key.client_id);
   return {

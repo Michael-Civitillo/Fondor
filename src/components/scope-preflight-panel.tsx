@@ -12,7 +12,11 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { CopyButton } from "@/components/copy-button";
 import { MoreInfo } from "@/components/more-info";
-import { describeDiagnosis, diagnoseCheckError } from "@/lib/connection-diagnosis";
+import {
+  connectionIsHealthy,
+  describeDiagnosis,
+  diagnoseCheckError,
+} from "@/lib/connection-diagnosis";
 import { apiLibraryLink, delegationLink } from "@/lib/google-links";
 import type { PreflightResult } from "@/lib/preflight";
 import {
@@ -28,17 +32,12 @@ export type PreflightState =
   | { kind: "ok"; data: PreflightResult }
   | { kind: "error"; message: string };
 
-/** True when the check found nothing that stops any page working. */
-export function connectionWorks(data: PreflightResult): boolean {
-  return (
-    data.diagnosis === "ok" &&
-    data.adminRole !== "none" &&
-    !data.apis.some((a) => a.state === "disabled")
-  );
-}
-
 function setName(set: PermissionSet): string {
   return PERMISSION_SETS.find((s) => s.id === set)?.name ?? set;
+}
+
+function plural(n: number, noun: string): string {
+  return `${n} ${noun}${n === 1 ? "" : "s"}`;
 }
 
 /** How many missing permissions are named before "and N more". */
@@ -102,29 +101,36 @@ export function ScopePreflightPanel({
   }
 
   const { data } = state;
+  // Refused by Google, and not answered: only the first says anything about
+  // what is authorised.
+  const refused = data.results.filter((r) => r.answer === "refused");
   const failing = data.results.filter((r) => !r.authorized);
+  const unclear = failing.length - refused.length;
   const passing = data.results.filter((r) => r.authorized);
   const scopes = scopesForSet(data.permissionSet).map((s) => s.scope);
   const text = describeDiagnosis(data.diagnosis, {
     total: data.results.length,
-    missing: failing.length,
+    missing: refused.length,
+    unclear,
     adminEmail: data.adminEmail,
   });
   const disabledApis = data.apis.filter((a) => a.state === "disabled");
-  const works = connectionWorks(data);
+  const works = connectionIsHealthy(data);
   // Authorising in Google is the fix for these two and only these two.
   const needsDelegation = data.diagnosis === "missing" || data.diagnosis === "not-delegated";
   const tokensOk = data.diagnosis === "ok";
+  // Works, as far as anyone could tell: not a failure to shout about.
+  const mild = tokensOk || data.diagnosis === "incomplete";
 
   return (
     <Alert
-      variant={works ? "success" : tokensOk ? "warning" : "destructive"}
+      variant={works ? "success" : mild ? "warning" : "destructive"}
       className="mt-2"
       data-testid="connection-check"
       data-state={works ? "ok" : "problem"}
       data-diagnosis={data.diagnosis}
     >
-      {works ? <CheckCircle2 /> : tokensOk ? <AlertTriangle /> : <XCircle />}
+      {works ? <CheckCircle2 /> : mild ? <AlertTriangle /> : <XCircle />}
       <AlertTitle>
         {works
           ? `Connected. ${text.title}`
@@ -153,21 +159,27 @@ export function ScopePreflightPanel({
             "2 of 15 are missing" raises, answered without a click. */}
         {data.diagnosis === "missing" && (
           <ul className="space-y-1 text-sm" data-testid="missing-permissions">
-            {failing.slice(0, MISSING_SHOWN).map((r) => (
+            {refused.slice(0, MISSING_SHOWN).map((r) => (
               <li key={r.scope}>
                 <span className="font-medium text-foreground">{r.label}</span>
                 <span className="text-muted-foreground">: {r.feature}</span>
               </li>
             ))}
-            {failing.length > MISSING_SHOWN && (
+            {refused.length > MISSING_SHOWN && (
               <li className="text-muted-foreground">
-                and {failing.length - MISSING_SHOWN} more, listed below
+                and {refused.length - MISSING_SHOWN} more, listed below
               </li>
             )}
           </ul>
         )}
 
         {!tokensOk && text.advice && <div>{text.advice}</div>}
+        {data.diagnosis === "missing" && unclear > 0 && (
+          <div>
+            For {unclear} more there was no clear answer: check again once the
+            others are authorised.
+          </div>
+        )}
 
         {data.suggestedSet && (
           <div className="rounded-md border border-warning/30 bg-card px-3 py-2.5 text-sm">
@@ -226,14 +238,17 @@ export function ScopePreflightPanel({
           </div>
         )}
 
-        {tokensOk && data.adminRole === "none" && (
+        {data.adminRole === "none" && (
           <div className="rounded-md border border-danger/25 bg-card px-3 py-2.5">
-            <strong>{data.adminEmail} is not an administrator.</strong> Google
-            issued the permissions, then refused an admin request made as this
-            user. Use the address of a super admin.
+            <strong>
+              Google does not accept {data.adminEmail} as an administrator.
+            </strong>{" "}
+            It issued the permissions, then refused an admin request made as
+            this address: it is an ordinary user, or its admin role can&apos;t
+            read users. Use the address of a super admin.
           </div>
         )}
-        {tokensOk && data.adminRole === "delegated" && (
+        {mild && data.adminRole === "delegated" && (
           <div className="text-xs text-muted-foreground">
             {data.adminEmail} is a delegated admin, not a super admin. Pages
             that need rights its admin role lacks will be refused by Google.
@@ -270,9 +285,12 @@ export function ScopePreflightPanel({
 
         {failing.length > 0 && (
           <MoreInfo
-            label={`Google's answer for the ${failing.length} refused ${
-              failing.length === 1 ? "permission" : "permissions"
-            }`}
+            // Not "refused" when some, or all, only got no answer.
+            label={
+              unclear === 0
+                ? `Google's answer for the ${plural(refused.length, "refused permission")}`
+                : `What happened, permission by permission (${failing.length})`
+            }
           >
             <ul className="space-y-1.5">
               {failing.map((r) => (
@@ -287,7 +305,14 @@ export function ScopePreflightPanel({
                   <div className="text-muted-foreground">{r.feature}</div>
                   {r.error && (
                     <div className="break-words">
-                      <span className="font-medium">Google said:</span> {r.error}
+                      <span className="font-medium">
+                        {r.answer === "refused" || r.answer === "rejected"
+                          ? "Google said:"
+                          : r.answer === "unsigned"
+                            ? "The key could not be used:"
+                            : "No answer from Google:"}
+                      </span>{" "}
+                      {r.error}
                     </div>
                   )}
                 </li>

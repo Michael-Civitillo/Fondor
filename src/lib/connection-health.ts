@@ -3,7 +3,12 @@ import type { PreflightResult } from "./preflight";
 import type { ApiProbe, AdminRole } from "./admin-sdk";
 import { dataPath } from "./data-dir";
 import { readJsonObjectFileCached, writeJsonFileAtomic, withFileLock } from "./json-store";
-import { diagnoseCheckError, type DiagnosisKind } from "./connection-diagnosis";
+import {
+  connectionIsHealthy,
+  diagnoseCheckError,
+  type DiagnosisKind,
+} from "./connection-diagnosis";
+import { inspectKeyFileAt } from "./credential-files";
 import { normalisePermissionSet, type PermissionSet } from "./required-scopes";
 import { getTenants } from "./tenants-server";
 
@@ -18,8 +23,9 @@ import { getTenants } from "./tenants-server";
  *
  * It is a record of a moment. An admin can change the delegation entry in
  * Google a minute later and nothing here will know until the next check, so
- * everything that shows it also shows its age, and the dashboard runs a new
- * check when the record is a day old.
+ * everything that shows it also shows its age, and it goes stale: after a day
+ * when all was well, much sooner when it was not (healthIsStale). The
+ * dashboard runs a new check when it opens on a stale one.
  *
  * Nothing secret is stored: scope names, the service account's address and
  * client ID, and Google's error text for a refused scope.
@@ -35,8 +41,13 @@ export interface ConnectionHealth {
   diagnosis: DiagnosisKind;
   /** Scopes Google issued a token for. */
   granted: string[];
-  /** Scopes Google refused. */
+  /** Scopes Google said are not authorised. */
   missing: string[];
+  /**
+   * Scopes the check got no clear answer for: a dropped connection, say.
+   * Nothing is known about these, and nothing may be claimed.
+   */
+  unclear: string[];
   apis: ApiProbe[];
   adminRole: AdminRole | null;
   suggestedSet: PermissionSet | null;
@@ -99,6 +110,7 @@ export function readConnectionHealth(tenant: Tenant): ConnectionHealth | null {
   void _subject;
   return {
     ...health,
+    unclear: Array.isArray(health.unclear) ? health.unclear : [],
     apis: Array.isArray(health.apis) ? health.apis : [],
     adminRole: health.adminRole ?? null,
     suggestedSet: health.suggestedSet ?? null,
@@ -106,13 +118,47 @@ export function readConnectionHealth(tenant: Tenant): ConnectionHealth | null {
   };
 }
 
+const MINUTE_MS = 60_000;
+/** All was well: once a day is enough. */
+const RECHECK_HEALTHY_MS = 24 * 60 * MINUTE_MS;
+/**
+ * It works, with something left out: a permission not authorised, an API
+ * switched off. That can be how the admin wants it, so not on every visit.
+ */
+const RECHECK_PARTIAL_MS = 60 * MINUTE_MS;
+/** It did not work at all, or could not tell: as soon as that may have changed. */
+const RECHECK_BROKEN_MS = 5 * MINUTE_MS;
+
+/**
+ * Whether a result is old enough to be worth checking again. Judged by the
+ * server, whose clock wrote it: a browser's own clock can be hours out.
+ */
+export function healthIsStale(health: ConnectionHealth, now: number = Date.now()): boolean {
+  const age = now - Date.parse(health.checkedAt);
+  // Unreadable, or from the future: the server's clock was put right since.
+  if (!(age >= 0)) return true;
+  if (connectionIsHealthy(health)) return age > RECHECK_HEALTHY_MS;
+  return health.diagnosis === "ok" || health.diagnosis === "missing"
+    ? age > RECHECK_PARTIAL_MS
+    : age > RECHECK_BROKEN_MS;
+}
+
+/** For each tenant, the order number of the check whose result is stored. */
+const recordedOrder = new Map<string, number>();
+
 /**
  * Write down what a check found. Never throws: a full disk must not turn a
  * check that worked into one that failed.
+ *
+ * `order` is the check's place in the order they were started in. Nothing is
+ * written when a check that started later has already been recorded, or when
+ * the tenant was edited or removed while this one ran: what it found is then
+ * about something that no longer is.
  */
 export async function recordConnectionHealth(
   tenant: Tenant,
-  outcome: { result: PreflightResult } | { error: string }
+  outcome: { result: PreflightResult } | { error: string },
+  order: number
 ): Promise<void> {
   const permissionSet = normalisePermissionSet(tenant.permissionSet);
   const health: StoredHealth =
@@ -127,7 +173,12 @@ export async function recordConnectionHealth(
           projectId: outcome.result.projectId,
           diagnosis: outcome.result.diagnosis,
           granted: outcome.result.results.filter((r) => r.authorized).map((r) => r.scope),
-          missing: outcome.result.results.filter((r) => !r.authorized).map((r) => r.scope),
+          missing: outcome.result.results
+            .filter((r) => r.answer === "refused")
+            .map((r) => r.scope),
+          unclear: outcome.result.results
+            .filter((r) => !r.authorized && r.answer !== "refused")
+            .map((r) => r.scope),
           apis: outcome.result.apis,
           adminRole: outcome.result.adminRole,
           suggestedSet: outcome.result.suggestedSet,
@@ -144,6 +195,7 @@ export async function recordConnectionHealth(
           diagnosis: diagnoseCheckError(outcome.error),
           granted: [],
           missing: [],
+          unclear: [],
           apis: [],
           adminRole: null,
           suggestedSet: null,
@@ -151,16 +203,24 @@ export async function recordConnectionHealth(
         };
   try {
     await withFileLock(connectionHealthPath(), async () => {
+      if ((recordedOrder.get(tenant.id) ?? 0) > order) return;
+      const tenants = getTenants();
+      const current = tenants.find((t) => t.id === tenant.id);
+      if (!current || subjectOf(current) !== health.subject) return;
+
       const all = readAll();
       all[tenant.id] = health;
       // Keep only tenants that still exist, so the file can't grow with
       // every tenant that was ever added and removed.
-      const live = new Set(getTenants().map((t) => t.id));
-      live.add(tenant.id);
+      const live = new Set(tenants.map((t) => t.id));
       for (const id of Object.keys(all)) {
         if (!live.has(id)) delete all[id];
       }
+      for (const id of recordedOrder.keys()) {
+        if (!live.has(id)) recordedOrder.delete(id);
+      }
       await writeJsonFileAtomic(connectionHealthPath(), { version: 1, tenants: all });
+      recordedOrder.set(tenant.id, order);
     });
   } catch (e) {
     console.warn(
@@ -178,10 +238,13 @@ export type ConnectionSource = "tenant" | "environment" | "none";
  * With no tenants, an install can still run on credentials given to the
  * server in its environment. That is a complete setup, and must not be told
  * to "finish setup".
+ *
+ * Only with a real key behind it, though. An example environment file copied
+ * as it stands sets both variables to placeholders, and taking those for a
+ * setup hid the way to the guide from exactly the people who need it.
  */
 export function environmentCredentialsConfigured(): boolean {
-  return Boolean(
-    process.env.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE?.trim() &&
-      process.env.GOOGLE_WORKSPACE_ADMIN_EMAIL?.trim()
-  );
+  const keyFile = process.env.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE?.trim();
+  if (!keyFile || !process.env.GOOGLE_WORKSPACE_ADMIN_EMAIL?.trim()) return false;
+  return inspectKeyFileAt(keyFile).ok;
 }

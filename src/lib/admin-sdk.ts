@@ -34,6 +34,7 @@ export {
 } from "./google-errors";
 import { readFileSync, statSync, type Stats } from "fs";
 import { scopeForSet } from "./required-scopes";
+import { withDeadline } from "./deadline";
 import { createHash } from "crypto";
 import type { Tenant } from "./tenant-types";
 import {
@@ -271,13 +272,23 @@ function keyFingerprint(creds: ServiceAccountCreds): string {
  * The outcome of a call is unchanged. A timeout still aborts the request and
  * reaches withGoogleRetry as the same unanswered call it was before, and the
  * caller's own signal still cancels it.
+ *
+ * The one request that gets a limit it did not ask for is the one for an
+ * access token. The library sends it with none, and while it is waiting hands
+ * the same waiting request to every other call made as that person: a single
+ * stalled connection used to hold up the page it was for, and every later one
+ * that needed the same token, for as long as it stalled.
  */
+const TOKEN_TIMEOUT_MS = 15_000;
+const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
+
 function withPromptTimeouts(auth: JWT): JWT {
   const transporter = auth.transporter;
   const send = transporter.request.bind(transporter);
   type Options = NonNullable<Parameters<typeof send>[0]>;
   const request = async (opts: Options = {} as Options) => {
-    const timeout = opts.timeout;
+    const timeout =
+      opts.timeout ?? (String(opts.url) === TOKEN_ENDPOINT ? TOKEN_TIMEOUT_MS : undefined);
     if (!timeout) return send(opts);
     const upstream = opts.signal ?? undefined;
     if (upstream?.aborted) return send({ ...opts, timeout: undefined });
@@ -1781,10 +1792,24 @@ export interface ApiProbe {
   state: "ok" | "disabled" | "unknown";
 }
 
-/** What Google says the address Open Admin acts as is. */
+/**
+ * What Google says the address Open Admin acts as is. "none" is an address it
+ * does not accept as an administrator: an ordinary user, or an admin whose
+ * role can't read users. Google refuses both in the same words, so what is
+ * said about it has to be true of both.
+ */
 export type AdminRole = "super" | "delegated" | "none";
 
+/**
+ * The licence the connection check asks about: Business Starter, the most
+ * common one. Which it is hardly matters, since "not held" answers the
+ * question just as well.
+ */
+const LICENSING_PROBE = { productId: "Google-Apps", skuId: "1010020027" } as const;
+
 const PROBE_TIMEOUT_MS = 10_000;
+/** For a whole probe, token included. */
+const PROBE_DEADLINE_MS = 15_000;
 
 function apiIsDisabled(e: unknown): boolean {
   const message = e instanceof Error ? e.message : String(e ?? "");
@@ -1794,6 +1819,17 @@ function apiIsDisabled(e: unknown): boolean {
     reasons.includes("service_disabled") ||
     /has not been used in project|it is disabled/i.test(message)
   );
+}
+
+/**
+ * Google refusing an admin request because of who is asking. Not every 403 is
+ * that: the same status carries "slow down" and "out of quota", which say
+ * nothing about the account, and reading one of those as "not an
+ * administrator" sent people to change an address that was right.
+ */
+function isNotAnAdmin(e: unknown): boolean {
+  if (googleHttpStatus(e) !== 403 || isQuotaRefusal(e) || apiIsDisabled(e)) return false;
+  return /not authorized to access this resource/i.test(e instanceof Error ? e.message : "");
 }
 
 /**
@@ -1808,6 +1844,9 @@ function apiIsDisabled(e: unknown): boolean {
  *
  * Each read uses a scope set a real page already uses, so the tokens are
  * shared with them and nothing new is asked of Google. Nothing is changed.
+ *
+ * Always finishes: a read that has not ended after 15 seconds counts as one
+ * that said nothing.
  */
 export async function probeEnabledApis(
   tenant: Tenant,
@@ -1837,7 +1876,7 @@ export async function probeEnabledApis(
         } catch (e) {
           // Reading your own account through the admin view is refused to
           // anyone who is not an administrator, and that is the answer.
-          if (!apiIsDisabled(e) && googleHttpStatus(e) === 403) {
+          if (isNotAnAdmin(e)) {
             adminRole = "none";
             return;
           }
@@ -1875,11 +1914,30 @@ export async function probeEnabledApis(
         ),
     });
   }
+  if (has(SCOPES.LICENSING)) {
+    probes.push({
+      id: "licensing.googleapis.com",
+      run: async () => {
+        const { client, impersonatedAdmin } = getLicensingClient(tenant);
+        try {
+          await client.licenseAssignments.get(
+            { ...LICENSING_PROBE, userId: impersonatedAdmin, fields: "skuId" },
+            call
+          );
+        } catch (e) {
+          // "This account doesn't hold that licence" is an answer from an API
+          // that is switched on, which is all this asks.
+          const status = googleHttpStatus(e);
+          if (status !== 400 && status !== 404 && status !== 412) throw e;
+        }
+      },
+    });
+  }
 
   const apis = await Promise.all(
     probes.map(async ({ id, run }): Promise<ApiProbe> => {
       try {
-        await run();
+        await withDeadline(run(), PROBE_DEADLINE_MS, "The read was not answered in time");
         return { id, state: "ok" };
       } catch (e) {
         return { id, state: apiIsDisabled(e) ? "disabled" : "unknown" };

@@ -9,18 +9,11 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { inspectKeyFileAt, storeUploadedKey } from "./credential-files";
 import { namesAKey, resolveKeyInput } from "./tenant-key-input";
+import { keyText as testKeyText } from "./test-support/test-key";
 import { ValidationError } from "./validate";
 
-const PEM = "-----BEGIN PRIVATE KEY-----\nMIIEvQ\n-----END PRIVATE KEY-----\n";
 const keyText = (over: Record<string, unknown> = {}) =>
-  JSON.stringify({
-    type: "service_account",
-    project_id: "acme-admin-1234",
-    private_key: PEM,
-    client_email: "Open.Admin@acme-admin-1234.iam.gserviceaccount.com",
-    client_id: "100200300400500600700",
-    ...over,
-  });
+  testKeyText({ client_email: "Open.Admin@acme-admin-1234.iam.gserviceaccount.com", ...over });
 
 let dir: string;
 let saved: Record<string, string | undefined>;

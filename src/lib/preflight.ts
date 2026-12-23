@@ -9,7 +9,13 @@ import {
 import { JWT } from "google-auth-library";
 import { readFileSync } from "fs";
 import type { Tenant } from "./tenant-types";
-import { diagnose, type DiagnosisKind } from "./connection-diagnosis";
+import {
+  diagnose,
+  tokenAnswerOf,
+  type DiagnosisKind,
+  type TokenAnswer,
+} from "./connection-diagnosis";
+import { withDeadline } from "./deadline";
 import { probeEnabledApis, type ApiProbe, type AdminRole } from "./admin-sdk";
 import { recordConnectionHealth } from "./connection-health";
 import { projectIdOfKey } from "./service-account-key";
@@ -18,10 +24,11 @@ import { projectIdOfKey } from "./service-account-key";
  * Pre-flight check for a tenant's Domain-Wide Delegation configuration.
  *
  * For each scope Open Admin needs, we attempt a token-exchange against
- * Google's OAuth servers. A `unauthorized_client` failure means DWD is set
- * up for the service account but the operator never added that specific
- * scope in Admin Console → Security → API controls → Domain-wide delegation.
- * Other auth errors (invalid_grant, bad admin email) surface verbatim.
+ * Google's OAuth servers. Three of Google's answers mean the operator never
+ * added that specific scope in Admin Console → Security → API controls →
+ * Domain-wide delegation (see tokenAnswerOf). Every other failure is about
+ * something else (the key, the address, the network) and is never counted
+ * as a missing scope.
  *
  * Run before — or any time after — a tenant is configured to catch missing
  * scopes upfront instead of finding out only when an end-user feature
@@ -35,7 +42,12 @@ export interface ScopePreflightResult {
   /** What this scope unlocks, so the operator knows what's at risk. */
   feature: string;
   authorized: boolean;
-  /** Verbatim error from Google's auth server when not authorized. */
+  /**
+   * How the request ended. `authorized: false` alone does not mean Google
+   * refused the permission: only the answer "refused" does.
+   */
+  answer: TokenAnswer;
+  /** Verbatim error, from Google's auth server when it answered at all. */
   error: string | null;
 }
 
@@ -67,8 +79,12 @@ export interface PreflightResult {
   checkedAt: string;
 }
 
-/** Every scope Open Admin asks Google for on a set, and no others. */
-export function usedScopes(set: PermissionSet = "full"): string[] {
+/**
+ * Every scope Open Admin asks Google for on a set, and no others. The set has
+ * to be named: with "full" as the default, the Security Check once told
+ * audits-only tenants that the permission they run on was not used.
+ */
+export function usedScopes(set: PermissionSet): string[] {
   return scopesForSet(set).map((s) => s.scope);
 }
 
@@ -115,7 +131,7 @@ function readServiceAccount(tenant: Tenant): ServiceAccountCreds {
 
 // Bound each token exchange. authorize() has no default timeout, so one
 // stalled connection to Google's OAuth endpoint would otherwise hang the
-// whole preflight (and the operator's "Check DWD scopes" spinner) forever.
+// whole check (and the page waiting for it) forever.
 const AUTHORIZE_TIMEOUT_MS = 15_000;
 
 /**
@@ -135,19 +151,11 @@ async function mintToken(
     scopes: [scope],
     subject: adminEmail,
   });
-  let timer: ReturnType<typeof setTimeout>;
-  await Promise.race([
+  await withDeadline(
     auth.authorize(),
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () =>
-          reject(
-            new Error(`Token exchange timed out after ${AUTHORIZE_TIMEOUT_MS / 1000}s`)
-          ),
-        AUTHORIZE_TIMEOUT_MS
-      );
-    }),
-  ]).finally(() => clearTimeout(timer));
+    AUTHORIZE_TIMEOUT_MS,
+    `Token exchange timed out after ${AUTHORIZE_TIMEOUT_MS / 1000}s`
+  );
 }
 
 /**
@@ -284,6 +292,7 @@ export async function preflightTenantScopes(
           label,
           feature,
           authorized: true,
+          answer: "granted",
           error: null,
         } satisfies ScopePreflightResult;
       } catch (e) {
@@ -292,6 +301,7 @@ export async function preflightTenantScopes(
           label,
           feature,
           authorized: false,
+          answer: tokenAnswerOf(e),
           error: e instanceof Error ? e.message : String(e),
         } satisfies ScopePreflightResult;
       }
@@ -308,9 +318,7 @@ export async function preflightTenantScopes(
   let suggestedSet: PermissionSet | null = null;
   const own = permissionSet === "audit" ? DIRECTORY_USER_READONLY_SCOPE : DIRECTORY_USER_SCOPE;
   const other = permissionSet === "audit" ? DIRECTORY_USER_SCOPE : DIRECTORY_USER_READONLY_SCOPE;
-  const ownRefused = results.some(
-    (r) => r.scope === own && !r.authorized && /unauthorized_client/i.test(r.error ?? "")
-  );
+  const ownRefused = results.some((r) => r.scope === own && r.answer === "refused");
   if (ownRefused && (diagnosis === "missing" || diagnosis === "not-delegated")) {
     try {
       await mintToken(creds, tenant.adminEmail, other);
@@ -357,21 +365,30 @@ export async function checkConnection(tenant: Tenant): Promise<PreflightResult> 
 }
 
 /**
- * Cached wrapper around preflightTenantScopes, keyed by tenant id.
+ * The connection check as the routes run it: cached for a few seconds, shared
+ * between callers, and written down.
  *
- * One preflight fans out a JWT token exchange per scope (14 handshakes with
- * Google's OAuth endpoint, each with its own JWT client). The tenants and
- * onboarding pages ask for it on visit, so a few reloads would multiply into
- * dozens of outbound handshakes. Cache the answer briefly and coalesce
- * concurrent probes; `fresh` (the "Re-check" button) forces a real probe.
+ * One check fans out a token exchange per scope (15 handshakes with Google's
+ * OAuth endpoint, each with its own JWT client) and a read per API, so a few
+ * reloads would multiply into dozens of outbound requests. The answer is kept
+ * briefly and callers at the same moment share one check; `fresh` (every
+ * "check again" button) always runs a real one.
  *
  * Every real check is also written down (connection-health.ts), so the
  * dashboard and the notice at the top of each page can say what the last one
  * found without asking Google again.
+ *
+ * Checks can overlap, and a slow one can end after a quick one that started
+ * later: someone fixes the entry in Google and presses "check again" while
+ * the dashboard's own check is still waiting on a slow answer. The one that
+ * STARTED last knows best, so an earlier one never replaces what it found.
+ * Counted, not timed: a check that failed because the server's clock was
+ * wrong must not outrank the one made after it was put right.
  */
 const PREFLIGHT_CACHE_TTL_MS = 10_000;
-const preflightCache = new Map<string, { at: number; value: PreflightResult }>();
+const preflightCache = new Map<string, { at: number; order: number; value: PreflightResult }>();
 const preflightInFlight = new Map<string, Promise<PreflightResult>>();
+let checksStarted = 0;
 
 export interface CachedPreflight {
   result: PreflightResult;
@@ -382,12 +399,14 @@ export interface CachedPreflight {
 // Keep the cache bounded: it is keyed by tenant id, so a long-lived server that
 // sees tenants added and removed would otherwise retain an entry per tenant
 // forever. Anything past its TTL is already unusable, so drop it on write.
-function rememberPreflight(key: string, value: PreflightResult): void {
+function rememberPreflight(key: string, order: number, value: PreflightResult): void {
   const now = Date.now();
   for (const [k, entry] of preflightCache) {
     if (now - entry.at >= PREFLIGHT_CACHE_TTL_MS) preflightCache.delete(k);
   }
-  preflightCache.set(key, { at: now, value });
+  const known = preflightCache.get(key);
+  if (known && known.order > order) return;
+  preflightCache.set(key, { at: now, order, value });
 }
 
 export async function preflightTenantScopesCached(
@@ -409,19 +428,22 @@ export async function preflightTenantScopesCached(
     const inFlight = preflightInFlight.get(key);
     if (inFlight) return { result: await inFlight, cached: true };
   }
+  const order = ++checksStarted;
   const probe = checkConnection(tenant)
     .then(
       async (value) => {
-        rememberPreflight(key, value);
-        await recordConnectionHealth(tenant, { result: value });
+        rememberPreflight(key, order, value);
+        await recordConnectionHealth(tenant, { result: value }, order);
         return value;
       },
       async (e) => {
         // A check that could not even start (no key at that path, say) is a
         // finding too, and the one the dashboard most needs to show.
-        await recordConnectionHealth(tenant, {
-          error: e instanceof Error ? e.message : "The connection check failed",
-        });
+        await recordConnectionHealth(
+          tenant,
+          { error: e instanceof Error ? e.message : "The connection check failed" },
+          order
+        );
         throw e;
       }
     )

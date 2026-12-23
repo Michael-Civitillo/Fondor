@@ -1814,8 +1814,8 @@ export default function SecurityCheck() {
                       <p>
                         This check needs the service account to be granted the
                         reports permission (admin.reports.audit.readonly).{" "}
-                        <Link href="/tenants">Tenants</Link> → Test scopes shows
-                        whether it is.
+                        <Link href="/tenants">Tenants</Link> → Check connection
+                        shows whether it is.
                       </p>
                     </AlertDescription>
                   </Alert>

@@ -8,14 +8,13 @@ import { cn } from "@/lib/utils";
 import { useCurrentTenant, useTenantList } from "@/lib/tenant-client";
 import {
   checkedAgo,
-  HEALTH_STALE_MS,
   loadConnection,
   runConnectionCheck,
   useConnection,
   type ConnectionSnapshot,
 } from "@/lib/connection-client";
-import { describeDiagnosis } from "@/lib/connection-diagnosis";
-import { pageVerdict, unmetLabels } from "@/lib/page-permissions";
+import { connectionIsHealthy, describeDiagnosis } from "@/lib/connection-diagnosis";
+import { checkFacts, pageVerdict, unmetLabels } from "@/lib/page-permissions";
 import {
   Mail,
   CalendarDays,
@@ -220,29 +219,28 @@ function ConnectionPill({ connection }: { connection: ConnectionSnapshot }) {
   } else if (!health) {
     label = "Connection not checked yet";
   } else {
-    const total = health.granted.length + health.missing.length;
-    const blocked =
-      !!health.error ||
-      health.adminRole === "none" ||
-      !["ok", "missing"].includes(health.diagnosis);
-    const apiOff = health.apis.some((a) => a.state === "disabled");
+    const unclear = health.unclear.length;
+    const total = health.granted.length + health.missing.length + unclear;
     title = `Checked ${checkedAgo(health.checkedAt)}`;
-    if (blocked) {
+    if (!checkFacts(health)) {
+      // The connection as a whole failed: the reason, not a count.
       tone = "bad";
-      label =
-        health.adminRole === "none" && health.diagnosis === "ok"
-          ? `${health.adminEmail} is not an administrator`
-          : describeDiagnosis(health.diagnosis, {
-              total,
-              missing: health.missing.length,
-              adminEmail: health.adminEmail,
-            }).title;
+      label = describeDiagnosis(health.diagnosis, {
+        total,
+        missing: health.missing.length,
+        unclear,
+        adminEmail: health.adminEmail,
+      }).title;
+    } else if (health.adminRole === "none") {
+      tone = "bad";
+      label = `Google does not accept ${health.adminEmail} as an administrator`;
     } else {
-      tone = health.diagnosis === "ok" && !apiOff ? "ok" : "warn";
+      tone = connectionIsHealthy(health) ? "ok" : "warn";
       label =
         `Connected as ${health.adminEmail} · ${health.granted.length} of ${total} permissions` +
         (health.permissionSet === "audit" ? " (audits only)" : "") +
-        (apiOff ? " · an API is switched off" : "");
+        (unclear > 0 ? ` · no clear answer for ${unclear}` : "") +
+        (health.apis.some((a) => a.state === "disabled") ? " · an API is switched off" : "");
     }
   }
 
@@ -337,25 +335,25 @@ export default function Dashboard() {
   }, [tenantId]);
 
   // Opening the dashboard is when a tenant's status is refreshed: a check
-  // runs if none ever has, or the last one is a day old. Once per tenant per
-  // visit, and never while another is running.
+  // runs if none ever has, or the last one is stale (a day old when all was
+  // well, minutes when nothing worked). Once per tenant per visit, and never
+  // while another is running.
   const checkedFor = useRef<string | null>(null);
   useEffect(() => {
     if (connection.status !== "loaded" || connection.source !== "tenant") return;
     const id = connection.tenantId;
     if (!id || id !== tenantId || connection.checking || checkedFor.current === id) return;
-    const health = connection.health;
-    const stale =
-      !health || Date.now() - Date.parse(health.checkedAt) > HEALTH_STALE_MS;
-    if (!stale) return;
+    if (connection.health && !connection.stale) return;
     checkedFor.current = id;
     void runConnectionCheck(id);
   }, [connection, tenantId]);
 
   const known = connection.status === "loaded";
-  // Environment credentials are a complete setup with no tenants at all.
-  const showFirstRunBanner =
-    tenantCount === 0 && !(known && connection.source === "environment");
+  // Only once the server has said there is nothing to connect with. An empty
+  // tenant list alone does not mean that: an install can run on credentials
+  // in its environment, and was told to set itself up on every visit while
+  // the answer was still on its way.
+  const showFirstRunBanner = known && connection.source === "none" && tenantCount === 0;
   const showFirstAction =
     known &&
     connection.source === "tenant" &&
@@ -369,19 +367,24 @@ export default function Dashboard() {
   /**
    * Why a page is out of reach for this tenant, or null. Only what is known:
    * the tenant's permission set, and what its last connection check found
-   * refused. A card stays a link either way; the page itself explains.
+   * refused. Permissions only: a fault of the connection as a whole, an API
+   * that is off or an address that is not an administrator is one thing to
+   * fix, said once in the status at the top. A card stays a link either way;
+   * the page itself explains.
    */
   function outOfReach(href: string): string | null {
     if (!known || connection.source !== "tenant") return null;
-    const health = connection.health;
     const verdict = pageVerdict(
       href,
       connection.permissionSet,
-      health && !health.error ? { granted: health.granted, missing: health.missing } : null
+      checkFacts(connection.health)
     );
-    if (!verdict || verdict.page.length === 0) return null;
-    const names = unmetLabels(verdict.page).join(", ");
-    return verdict.page.some((need) => need.why === "set")
+    const unmet = (verdict?.page ?? []).filter(
+      (need) => need.why === "set" || need.why === "missing"
+    );
+    if (unmet.length === 0) return null;
+    const names = unmetLabels(unmet).join(", ");
+    return unmet.some((need) => need.why === "set")
       ? `Not part of the audits-only permissions (needs ${names})`
       : `Google has not authorised: ${names}`;
   }

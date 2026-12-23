@@ -3,6 +3,7 @@ import { sessionRefusal } from "@/lib/route-guard";
 import { tenantFromRequest } from "@/lib/gws";
 import {
   environmentCredentialsConfigured,
+  healthIsStale,
   readConnectionHealth,
   type ConnectionSource,
 } from "@/lib/connection-health";
@@ -34,12 +35,16 @@ export async function GET(request: NextRequest) {
       : environmentCredentialsConfigured()
         ? "environment"
         : "none";
+    const health = tenant ? readConnectionHealth(tenant) : null;
     return NextResponse.json(
       {
         source,
         tenantId: tenant?.id ?? null,
         permissionSet: normalisePermissionSet(tenant?.permissionSet),
-        health: tenant ? readConnectionHealth(tenant) : null,
+        health,
+        // Old enough that the dashboard should run a new check, and that a
+        // fault of the moment (no connection, say) should no longer be shown.
+        stale: health ? healthIsStale(health) : false,
         // Whether a Gemini key exists, never the key.
         ai: Boolean(tenant?.geminiApiKey || process.env.GOOGLE_GENERATIVE_AI_API_KEY),
         // Whether any Security Check has ever finished on this install: the

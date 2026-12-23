@@ -39,6 +39,12 @@ export interface Tenant {
   geminiApiKey?: string;
   /** Present only on API responses: whether a tenant-level key is set. */
   hasGeminiApiKey?: boolean;
+  /**
+   * Present only on API responses: the key file is this server's own copy of
+   * one that was uploaded. It is deleted when no tenant uses it any more; a
+   * file somebody put on the server themselves never is.
+   */
+  keyUploaded?: boolean;
 }
 
 /**
@@ -47,6 +53,7 @@ export interface Tenant {
  */
 export type PublicTenant = Omit<Tenant, "geminiApiKey"> & {
   hasGeminiApiKey: boolean;
+  keyUploaded: boolean;
 };
 
 /**

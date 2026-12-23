@@ -45,11 +45,8 @@ import {
   type TenantColor,
 } from "@/lib/tenants";
 import { notifyTenantsChanged } from "@/lib/tenant-client";
-import {
-  connectionWorks,
-  ScopePreflightPanel,
-  type PreflightState,
-} from "@/components/scope-preflight-panel";
+import { ScopePreflightPanel, type PreflightState } from "@/components/scope-preflight-panel";
+import { connectionIsHealthy } from "@/lib/connection-diagnosis";
 import {
   KeyFileField,
   KeySummary,
@@ -120,6 +117,8 @@ export default function SetupPage() {
   // with a tenant already is here to check on things, not to be welcomed.
   const [opened, setOpened] = useState(false);
   const openedRef = useRef(false);
+  // Someone who picked a step before that answer came is where they want to be.
+  const pickedStep = useRef(false);
   const [keyChoice, setKeyChoice] = useState<KeyChoice>({ kind: "none" });
   const [permissionSet, setPermissionSet] = useState<PermissionSet>("full");
   const [tenantForm, setTenantForm] = useState<TenantForm>(defaultTenantForm());
@@ -134,7 +133,11 @@ export default function SetupPage() {
   // The server's active tenant, for an operator re-visiting the guide with
   // tenants already configured: the last step checks that one.
   const [activeTenant, setActiveTenant] = useState<{ id: string; name: string } | null>(null);
-  const [check, setCheck] = useState<PreflightState | null>(null);
+  // The last connection check run here, with the tenant it was about. The
+  // Connect step is about the tenant being added and the last step can be
+  // about another one, and neither may show the other's result: next to it is
+  // a button that changes the tenant.
+  const [check, setCheck] = useState<{ tenantId: string; state: PreflightState } | null>(null);
   const [ssoConfig, setSsoConfig] = useState<PublicSsoConfig | null>(null);
   const [ssoWizardOpen, setSsoWizardOpen] = useState(false);
   const [finishing, setFinishing] = useState(false);
@@ -164,7 +167,7 @@ export default function SetupPage() {
     setActiveTenant(t.active);
     if (!openedRef.current) {
       openedRef.current = true;
-      if (t.count > 0) setActiveStep("finish");
+      if (t.count > 0 && !pickedStep.current) setActiveStep("finish");
       setOpened(true);
     }
   }, []);
@@ -211,6 +214,7 @@ export default function SetupPage() {
   const isLast = stepIndex === STEPS.length - 1;
 
   function go(id: StepId) {
+    pickedStep.current = true;
     setActiveStep(id);
     if (typeof window !== "undefined") {
       window.scrollTo({ top: 0, behavior: "smooth" });
@@ -225,7 +229,10 @@ export default function SetupPage() {
   const settled = !created && !keyFacts && tenantCount > 0;
   // The tenant the last step is about: the one just added, else the active one.
   const finishTenant = created ?? activeTenant;
-  const connectionOk = check?.kind === "ok" && connectionWorks(check.data);
+  const checkOf = (tenant: { id: string } | null): PreflightState | null =>
+    tenant && check?.tenantId === tenant.id ? check.state : null;
+  const finishCheck = checkOf(finishTenant);
+  const connectionOk = finishCheck?.kind === "ok" && connectionIsHealthy(finishCheck.data);
 
   // Step-level "can the user move on?" gate.
   const canContinue =
@@ -237,13 +244,25 @@ export default function SetupPage() {
         : true;
 
   async function runCheck(tenantId: string) {
-    setCheck({ kind: "loading" });
+    setCheck({ tenantId, state: { kind: "loading" } });
     const outcome = await runConnectionCheck(tenantId);
-    setCheck(
-      outcome.ok
-        ? { kind: "ok", data: outcome.result }
-        : { kind: "error", message: outcome.error }
-    );
+    // Started again since: that check's answer is the one to show.
+    if (!outcome) return;
+    const state: PreflightState = outcome.ok
+      ? { kind: "ok", data: outcome.result }
+      : { kind: "error", message: outcome.error };
+    // Not over the check of another tenant that was started meanwhile.
+    setCheck((shown) => (shown?.tenantId === tenantId ? { tenantId, state } : shown));
+  }
+
+  /** Begin with another tenant, with nothing left over from the last one. */
+  function startAnother() {
+    setKeyChoice({ kind: "none" });
+    setPermissionSet("full");
+    setTenantForm(defaultTenantForm());
+    setTenantError(null);
+    setGeminiSaved(false);
+    go("key");
   }
 
   /** Create the tenant, or save changes to the one this visit made; then check it. */
@@ -314,11 +333,16 @@ export default function SetupPage() {
     }
   }
 
-  /** Google has authorised the other list: make the tenant match, check again. */
-  async function switchSet(set: PermissionSet) {
-    const target = finishTenant;
-    if (!target) return;
-    setPermissionSet(set);
+  /**
+   * Google has authorised the other list: make the tenant match, check again.
+   * `target` is the tenant the result shown is about, named by whoever shows
+   * it and never worked out here.
+   */
+  async function switchSet(target: { id: string }, set: PermissionSet) {
+    // The guide's own choice of permissions follows only the tenant it made.
+    if (target.id === created?.id) setPermissionSet(set);
+    const failed = (message: string) =>
+      setCheck({ tenantId: target.id, state: { kind: "error", message } });
     try {
       const res = await fetch(`/api/tenants/${target.id}`, {
         method: "PUT",
@@ -327,13 +351,13 @@ export default function SetupPage() {
       });
       if (!res.ok) {
         const data = await res.json().catch(() => null);
-        setCheck({ kind: "error", message: data?.error ?? "The tenant could not be changed." });
+        failed(data?.error ?? "The tenant could not be changed.");
         return;
       }
       notifyTenantsChanged();
       await runCheck(target.id);
     } catch {
-      setCheck({ kind: "error", message: "Could not reach the server." });
+      failed("Could not reach the server.");
     }
   }
 
@@ -402,9 +426,9 @@ export default function SetupPage() {
             geminiSaved={geminiSaved}
             facts={keyFacts}
             set={permissionSet}
-            check={check}
+            check={checkOf(created)}
             onRecheck={() => created && void runCheck(created.id)}
-            onSwitchSet={(s) => void switchSet(s)}
+            onSwitchSet={(s) => created && void switchSet(created, s)}
             onChooseKey={() => go("key")}
           />
         )}
@@ -412,17 +436,17 @@ export default function SetupPage() {
         {opened && activeStep === "finish" && (
           <FinishStep
             tenant={finishTenant}
-            check={check}
+            check={finishCheck}
             stored={
               connection.status === "loaded" && connection.tenantId === finishTenant?.id
                 ? connection.health
                 : null
             }
             onCheck={() => finishTenant && void runCheck(finishTenant.id)}
-            onSwitchSet={(s) => void switchSet(s)}
-            // A second tenant in the same visit would reuse this one's form
-            // state; the Tenants page adds further ones cleanly.
-            onAddTenant={created ? null : () => go("key")}
+            onSwitchSet={(s) => finishTenant && void switchSet(finishTenant, s)}
+            // Once this visit has made a tenant the guide is about that one;
+            // the Tenants page adds further ones.
+            onAddTenant={created ? null : startAnother}
             onFinish={(to) => void finishOnboarding(to)}
             finishing={finishing}
             ssoConfig={ssoConfig}
@@ -1027,7 +1051,7 @@ function TenantStep({
 }) {
   const setInfo = PERMISSION_SETS.find((s) => s.id === set);
   const checking = saving || check?.kind === "loading";
-  const works = check?.kind === "ok" && connectionWorks(check.data);
+  const works = check?.kind === "ok" && connectionIsHealthy(check.data);
   return (
     <Card>
       <CardHeader>
@@ -1229,7 +1253,7 @@ function FinishStep({
   ssoConfig: PublicSsoConfig | null;
   onOpenSso: () => void;
 }) {
-  const works = check?.kind === "ok" && connectionWorks(check.data);
+  const works = check?.kind === "ok" && connectionIsHealthy(check.data);
   const preset = ssoConfig ? SSO_PROVIDER_PRESETS[ssoConfig.provider] : null;
   return (
     <Card>
@@ -1281,9 +1305,9 @@ function FinishStep({
                   <p className="text-sm font-medium">Connection to {tenant.name}</p>
                   <p className="mt-0.5 text-xs text-muted-foreground">
                     {stored
-                      ? stored.diagnosis === "ok" && !stored.error
+                      ? connectionIsHealthy(stored)
                         ? `All ${stored.granted.length} permissions were authorised when it was checked ${checkedAgo(stored.checkedAt)}.`
-                        : `The check ${checkedAgo(stored.checkedAt)} found a problem. Run it again to see the details.`
+                        : `The check ${checkedAgo(stored.checkedAt)} found something to fix. Run it again to see what.`
                       : "Not checked yet."}
                   </p>
                 </div>

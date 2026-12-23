@@ -35,8 +35,14 @@ const LICENSING_SCOPE = "https://www.googleapis.com/auth/apps.licensing";
 //                  everything but NOT_AUTHORISED, which every other check assumes
 //   strictSubject  refuse a token for an address that is not a user, as Google does
 //   apiOff         one API switched off in the key's project: its path prefix
-let delegation = { authorised: null, strictSubject: false, apiOff: null };
+// And two faults that come and go:
+//   offline        no connection to Google gets through at all
+//   dropToken      the connection drops on every request for a token for this
+//                  one scope, alone: a request lost on the way, not a refusal
+let delegation = { authorised: null, strictSubject: false, apiOff: null, offline: false, dropToken: null };
 const API_NAMES = { gmail: "Gmail API", drive: "Google Drive API", calendar: "Google Calendar API", admin: "Admin SDK API" };
+/** Connections open right now, so that going offline cuts those too. */
+const tunnels = new Set();
 let licenses = buildLicenses(tenant);
 let release = { tag: "v0.0.1", html: "", status: 200 };
 const releaseHits = [];
@@ -75,6 +81,7 @@ async function handle(req, res) {
     const assertion = new URLSearchParams(body).get("assertion") ?? "";
     const claims = JSON.parse(Buffer.from(assertion.split(".")[1], "base64url").toString("utf-8"));
     const requested = claims.scope.split(" ");
+    if (delegation.dropToken && requested.join() === delegation.dropToken) return req.socket.destroy();
     if (delegation.strictSubject && !findUser(claims.sub)) {
       tokenRefusals.push(requested);
       return send(res, 400, { error: "invalid_grant", error_description: "Invalid email or User ID" });
@@ -390,6 +397,11 @@ const proxy = http.createServer((req, res) => {
     }
     if (q.has("strictSubject")) delegation.strictSubject = q.get("strictSubject") === "true";
     if (q.has("apiOff")) delegation.apiOff = q.get("apiOff") in API_NAMES ? q.get("apiOff") : null;
+    if (q.has("dropToken")) delegation.dropToken = q.get("dropToken") === "none" ? null : q.get("dropToken");
+    if (q.has("offline")) {
+      delegation.offline = q.get("offline") === "true";
+      if (delegation.offline) for (const socket of tunnels) socket.destroy();
+    }
     return send(res, 200, delegation);
   }
   if (url.pathname === "/__changes") {
@@ -445,6 +457,9 @@ const proxy = http.createServer((req, res) => {
   send(res, 404, { error: "unknown control request" });
 });
 proxy.on("connect", (req, socket) => {
+  if (delegation.offline) return socket.destroy();
+  tunnels.add(socket);
+  socket.on("close", () => tunnels.delete(socket));
   socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
   const secure = new tls.TLSSocket(socket, { isServer: true, secureContext });
   secure.on("error", () => secure.destroy());

@@ -2,20 +2,12 @@
  * Telling a service account key from the other files people pick by mistake.
  */
 import assert from "node:assert/strict";
+import { createPrivateKey } from "node:crypto";
 import { describe, it } from "node:test";
 import { inspectServiceAccountKey, MAX_KEY_FILE_BYTES } from "./service-account-key";
+import { keyText, TEST_PEM } from "./test-support/test-key";
 
-const PEM = "-----BEGIN PRIVATE KEY-----\nMIIEvQ\n-----END PRIVATE KEY-----\n";
-const key = (over: Record<string, unknown> = {}) =>
-  JSON.stringify({
-    type: "service_account",
-    project_id: "acme-admin-1234",
-    private_key_id: "abc123",
-    private_key: PEM,
-    client_email: "open-admin@acme-admin-1234.iam.gserviceaccount.com",
-    client_id: "100200300400500600700",
-    ...over,
-  });
+const key = keyText;
 
 function problemOf(raw: string): string {
   const result = inspectServiceAccountKey(raw);
@@ -71,7 +63,31 @@ describe("inspectServiceAccountKey", () => {
   });
 
   it("refuses a key whose private key was cut short or edited", () => {
-    assert.match(problemOf(key({ private_key: "REDACTED" })), /cut short or edited/);
+    const body = TEST_PEM.split("\n");
+    const damaged: Record<string, string> = {
+      "replaced by a word": "REDACTED",
+      "missing its last line": body.slice(0, -2).join("\n"),
+      // The two that used to get through, and fail at the first sign-in with
+      // an error about decoder routines.
+      "cut short in the middle": [...body.slice(0, 6), ...body.slice(-2)].join("\n"),
+      "with its line breaks turned into text": TEST_PEM.replace(/\n/g, "\\n"),
+      "with nothing between the lines": `${body[0]}\n${body[body.length - 2]}\n`,
+      "a public key": TEST_PEM.replace(/PRIVATE KEY/g, "PUBLIC KEY"),
+    };
+    for (const [how, private_key] of Object.entries(damaged)) {
+      assert.match(problemOf(key({ private_key })), /cut short or edited/, how);
+    }
+  });
+
+  it("accepts a whole key however its lines are broken", () => {
+    const variants = {
+      "Windows line breaks": TEST_PEM.replace(/\n/g, "\r\n"),
+      "one long line": TEST_PEM.replace(/([A-Za-z0-9+/=])\n(?=[A-Za-z0-9+/=])/g, "$1"),
+      "the older RSA format": createPrivateKey(TEST_PEM).export({ type: "pkcs1", format: "pem" }).toString(),
+    };
+    for (const [how, private_key] of Object.entries(variants)) {
+      assert.equal(inspectServiceAccountKey(key({ private_key })).ok, true, how);
+    }
   });
 
   it("refuses a file far too large to be a key, without parsing it", () => {

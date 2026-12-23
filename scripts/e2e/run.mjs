@@ -828,7 +828,18 @@ try {
   });
   const unlicensed = licDirectory.map((e) => e.user).filter((u) => !u.suspended && !u.archived && !lic.some(([holder]) => holder === u.primaryEmail)).map((u) => u.primaryEmail);
   const held = (sku) => lic.filter(([, s]) => s === sku).length;
-  const apiCall = (method, p, body) => fetch(`${BASE}${p}`, { method, headers: { "content-type": "application/json", origin: BASE, cookie }, body: JSON.stringify(body) });
+  // With more than one tenant about, the server wants a change to say which it is for.
+  const apiCall = (method, p, body) => fetch(`${BASE}${p}`, { method, headers: { "content-type": "application/json", origin: BASE, cookie, "x-tenant-id": licTenant }, body: JSON.stringify(body) });
+
+  // A tenant of its own for this section, on a key that has been used for
+  // nothing yet. The first tenant's connection check has already been given a
+  // token for licences, and a token stays good after the permission behind it
+  // is taken away, here as with Google.
+  const unusedKey = path.join(workDir, "unused-key.json");
+  writeServiceAccountKey(unusedKey, { clientId: "104857600000000000077", clientEmail: "open-admin@unused-project.iam.gserviceaccount.com" });
+  const usualTenant = (await api("GET", "/api/tenants")).body.activeTenantId;
+  const licTenant = (await api("POST", "/api/tenants", { name: "Licences", color: "amber", adminEmail: ADMIN, credentialsFile: unusedKey })).body.tenant.id;
+  await api("POST", `/api/tenants/${licTenant}/activate`);
 
   await control("/__settings?refuseLicensing=true&licensePageSize=40");
   await page.goto(`${BASE}/licenses`);
@@ -945,6 +956,12 @@ try {
   await control("/__settings?failVoice=false&licensePageSize=500");
   const licAudit = readAudit().filter((a) => a.action.startsWith("licenses."));
   eq("every change and refusal is in the audit log", [licAudit.filter((a) => a.action === "licenses.remove" && a.outcome === "success").map((a) => a.params), licAudit.filter((a) => a.action === "licenses.remove" && a.outcome === "error").length, licAudit.filter((a) => a.action === "licenses.assign" && a.outcome === "success").map((a) => a.params.user), licAudit.filter((a) => a.action === "licenses.assign" && a.outcome === "error").length], [[{ user: victim, productId: "Google-Apps", skuId: SKUS.standard.skuId, skuName: SKUS.standard.skuName }], 4, [newcomer], 1]);
+
+  // Back to the usual tenant. The key was the operator's own file, not an
+  // upload, so it is still there.
+  await api("DELETE", `/api/tenants/${licTenant}`);
+  check("deleting a tenant leaves a key file that was put on the server by hand", fs.existsSync(unusedKey));
+  await api("POST", `/api/tenants/${usualTenant}/activate`);
 
   // ---------------------------------------------------------------- Signatures
   console.log("\nEmail Signatures");
@@ -1217,10 +1234,124 @@ try {
   const tenantCreated = setupAudit.filter((a) => a.action === "tenant.create").at(-1);
   check("the audit log names the service account and holds no key", tenantCreated?.params?.serviceAccount === "open-admin@second-project.iam.gserviceaccount.com" && tenantCreated?.params?.keyUploaded === true && !/PRIVATE KEY/.test(JSON.stringify(setupAudit)), JSON.stringify(tenantCreated));
 
+  // Coming back to the guide with that problem still there.
+  await page.goto(`${BASE}/setup`);
+  const stored = page.getByTestId("setup-check").locator("xpath=..");
+  await stored.filter({ hasText: /The check .* found something to fix/ }).waitFor({ timeout: 15_000 });
+  check("the guide's last step doesn't call that connection fine", !/permissions were authorised/.test(await stored.innerText()), await stored.innerText());
+
   // Back to how the run found things.
   await control("/__delegation?authorised=all&strictSubject=false&apiOff=none");
+  check("the uploaded key was on the server until now", fs.existsSync(second.credentialsFile));
   await api("DELETE", `/api/tenants/${second.id}`);
+  check("and went with the only tenant that used it", !fs.existsSync(second.credentialsFile));
   await api("POST", `/api/tenants/${firstTenant.id}/activate`);
+  await page.goto(`${BASE}/`);
+  await pill.filter({ hasText: /15 of 15 permissions/ }).waitFor({ timeout: 30_000 });
+
+  // -------------------------------------------- Faults that come and go
+  console.log("\nConnection: faults that come and go");
+  const recheck = () => api("GET", `/api/admin/preflight-scopes?tenantId=${firstTenant.id}&fresh=1`);
+  const outOfReach = page.locator("[data-out-of-reach]");
+
+  // One request lost on the way.
+  await control("/__delegation?dropToken=https://www.googleapis.com/auth/drive");
+  eq("one lost request is reported as that, not as a permission refused", (await recheck()).body?.data?.diagnosis, "incomplete");
+  await page.goto(`${BASE}/`);
+  await pill.filter({ hasText: /14 of 15 permissions · no clear answer for 1/ }).waitFor({ timeout: 15_000 });
+  eq("and locks no page on the dashboard", await outOfReach.count(), 0);
+  await page.goto(`${BASE}/drive-transfer`);
+  await page.waitForLoadState("networkidle");
+  eq("Drive Transfer, whose request it was, says nothing", await pageNotice.count(), 0);
+  await control("/__delegation?dropToken=none");
+
+  // No connection at all, and then there is one again.
+  await control("/__delegation?offline=true");
+  eq("with no way to Google, that is what the check says", (await recheck()).body?.data?.diagnosis, "unreachable");
+  await page.goto(`${BASE}/`);
+  await pill.filter({ hasText: /The server could not reach Google/ }).waitFor({ timeout: 15_000 });
+  eq("and the dashboard blames no permission for it", await outOfReach.count(), 0);
+  await page.goto(`${BASE}/groups`);
+  await pageNotice.waitFor();
+  check("a page says it as a thing of the moment", /could not reach Google \(checked just now\)[\s\S]*will not work while that lasts/.test(await pageNotice.innerText()), await pageNotice.innerText());
+  await control("/__delegation?offline=false");
+  await page.getByTestId("notice-recheck").click();
+  await pageNotice.waitFor({ state: "detached", timeout: 30_000 });
+  check("and can be asked to look again on the spot", true);
+  // The same with nobody asking: the record ages, and stops being shown.
+  await control("/__delegation?offline=true");
+  await recheck();
+  await control("/__delegation?offline=false");
+  const healthFile = path.join(dataDir, "connection-health.json");
+  const aged = JSON.parse(fs.readFileSync(healthFile, "utf-8"));
+  aged.tenants[firstTenant.id].checkedAt = new Date(Date.now() - 6 * 60_000).toISOString();
+  fs.writeFileSync(healthFile, JSON.stringify(aged));
+  await page.goto(`${BASE}/groups`);
+  await page.waitForLoadState("networkidle");
+  eq("six minutes after an outage no page mentions it", await pageNotice.count(), 0);
+  await page.goto(`${BASE}/`);
+  await pill.filter({ hasText: /15 of 15 permissions/ }).waitFor({ timeout: 30_000 });
+  check("and the dashboard has checked again by itself", true);
+
+  // An admin address that is an ordinary user.
+  const ordinary = await api("POST", "/api/tenants", { name: "Ordinary", color: "amber", adminEmail: activePeople[2], keyFile: { name: "k.json", content: fs.readFileSync(newKey, "utf-8") } });
+  const ordinaryId = ordinary.body?.tenant?.id;
+  await api("POST", `/api/tenants/${ordinaryId}/activate`);
+  eq("an ordinary user is recognised as no administrator", (await api("GET", `/api/admin/preflight-scopes?tenantId=${ordinaryId}&fresh=1`)).body?.data?.adminRole, "none");
+  await page.goto(`${BASE}/mailbox-export`);
+  await page.waitForLoadState("networkidle");
+  eq("Mailbox Export, which never acts as the admin, is not blamed on it", await pageNotice.count(), 0);
+  await page.goto(`${BASE}/groups`);
+  await pageNotice.waitFor();
+  check("Groups, which does, says why it won't work", /does not accept .* as an administrator/.test(await pageNotice.innerText()), await pageNotice.innerText());
+  await api("DELETE", `/api/tenants/${ordinaryId}`);
+  await api("POST", `/api/tenants/${firstTenant.id}/activate`);
+
+  // A second Workspace, begun while a check of the first is on the page.
+  await control(`/__delegation?authorised=${auditList.join(",")}`);
+  await page.goto(`${BASE}/setup`);
+  await page.getByTestId("setup-check").click();
+  await page.getByTestId("switch-permission-set").waitFor({ timeout: 30_000 });
+  await page.getByRole("button", { name: "Add another tenant" }).click();
+  await page.getByTestId("key-file-input").setInputFiles(newKey);
+  await page.getByTestId("key-summary").waitFor();
+  await page.getByTestId("setup-continue").click();
+  await page.getByTestId("setup-continue").click();
+  await page.locator("#ob-admin").waitFor();
+  eq("adding a second Workspace shows nothing of the first one's check, nor its button", [await connection.count(), await page.getByTestId("switch-permission-set").count()], [0, 0]);
+  eq("and the first one is as it was", tenantsOnDisk().find((t) => t.id === firstTenant.id).permissionSet ?? "full", "full");
+  await control("/__delegation?authorised=all");
+  await recheck();
+
+  // The tenant form while it waits for an answer about a key.
+  const serverKey = path.join(downloads, "on-the-server.json");
+  fs.copyFileSync(newKey, serverKey);
+  let answer = () => {};
+  await page.route("**/api/tenants/key-info", async (route) => {
+    await new Promise((resolve) => (answer = resolve));
+    await route.continue();
+  });
+  await page.goto(`${BASE}/tenants`);
+  await page.getByRole("button", { name: "Add tenant" }).first().click();
+  await page.getByRole("button", { name: "The key is already on the server" }).click();
+  const pathInput = page.getByTestId("key-path-input");
+  await pathInput.fill(serverKey);
+  await page.getByRole("button", { name: "Check", exact: true }).click();
+  await page.fill("#new-tenant-admin", "typed-meanwhile@example.com");
+  answer();
+  await page.getByTestId("key-summary").waitFor();
+  eq("what is typed while a key is being checked stays", await page.inputValue("#new-tenant-admin"), "typed-meanwhile@example.com");
+  await pathInput.fill(serverKey);
+  await page.getByRole("button", { name: "Check", exact: true }).click();
+  const other = path.join(downloads, "another-one.json");
+  await pathInput.fill(other);
+  answer();
+  await page.waitForLoadState("networkidle");
+  eq("and an answer about the path that was there before is dropped", [await pathInput.inputValue(), await page.getByTestId("key-summary").count()], [other, 0]);
+  await page.getByRole("button", { name: "Upload the file instead" }).click();
+  await page.getByRole("button", { name: "The key is already on the server" }).click();
+  eq("looking at the other way to give a key doesn't lose the path", await pathInput.inputValue(), other);
+  await page.unroute("**/api/tenants/key-info");
   await page.goto(`${BASE}/`);
   await pill.filter({ hasText: /15 of 15 permissions/ }).waitFor({ timeout: 30_000 });
 

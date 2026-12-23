@@ -103,6 +103,13 @@ export function validateCredentialsFilePath(p: unknown): string {
   if (raw.includes("\0") || /[\r\n]/.test(raw)) {
     throw new ValidationError("The key file path contains characters a path can't have");
   }
+  // Reject `..` segments using either separator. Before `~` is expanded,
+  // which would resolve them away and let the path out of the home folder.
+  if (raw.split(/[\\/]/).some((seg) => seg === "..")) {
+    throw new ValidationError(
+      "The key file path must not contain `..`"
+    );
+  }
   if (raw === "~" || /^~[\\/]/.test(raw)) {
     raw = path.join(os.homedir(), raw.slice(1));
   }
@@ -117,12 +124,6 @@ export function validateCredentialsFilePath(p: unknown): string {
   if (/^[\\/]{2}/.test(raw)) {
     throw new ValidationError(
       "The key file must be on the server's own disk, not a network path"
-    );
-  }
-  // Reject `..` segments using either separator.
-  if (raw.split(/[\\/]/).some((seg) => seg === "..")) {
-    throw new ValidationError(
-      "The key file path must not contain `..`"
     );
   }
   if (!raw.toLowerCase().endsWith(".json")) {

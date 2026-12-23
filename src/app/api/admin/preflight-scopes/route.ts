@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { sessionRefusal } from "@/lib/route-guard";
 import { tenantFromRequest } from "@/lib/gws";
 import { preflightTenantScopesCached } from "@/lib/preflight";
+import { describeDiagnosis } from "@/lib/connection-diagnosis";
 import { audit } from "@/lib/audit";
 import { actorFromRequest } from "@/lib/session";
 import { errorStatusFor } from "@/lib/api-errors";
@@ -9,13 +10,17 @@ import { errorStatusFor } from "@/lib/api-errors";
 /**
  * GET /api/admin/preflight-scopes
  *
- * Verifies that every OAuth scope Open Admin uses is authorised in the
- * tenant's Domain-Wide Delegation config. Surfaces a per-scope result so the
- * operator can fix Admin Console without having to run a real operation and
- * watch it fail.
+ * The connection check. Verifies that every OAuth scope the tenant is set up
+ * with is authorised in its Domain-Wide Delegation config, by asking Google's
+ * OAuth server for a token for each, and then that the APIs behind them
+ * answer, with one small read as the tenant's admin through each (Directory,
+ * Gmail, Drive, Calendar and licensing: at most five requests). The operator
+ * can fix what it finds without having to run a real operation and watch it
+ * fail.
  *
- * Pure read — nothing is mutated and no real Workspace API calls are issued.
- * We only ask Google's OAuth server for tokens.
+ * Nothing in Workspace is changed. On this server it writes two things: a
+ * line in the audit log, and the result in connection-health.json, which the
+ * dashboard and the page notices show afterwards.
  */
 export async function GET(request: NextRequest) {
   const noSession = await sessionRefusal(request);
@@ -46,7 +51,7 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    // `fresh=1` / `fresh=true` (the "Re-check" button) skips the short
+    // `fresh=1` / `fresh=true` (every "check again" button) skips the short
     // per-tenant cache so the operator can confirm an Admin Console fix.
     const freshParam = request.nextUrl.searchParams.get("fresh");
     const fresh = freshParam === "1" || freshParam === "true";
@@ -54,10 +59,15 @@ export async function GET(request: NextRequest) {
     const { result, cached } = await preflightTenantScopesCached(tenant, {
       fresh,
     });
-    const failing = result.results.filter((r) => !r.authorized).length;
     // Only log when tokens were actually exchanged: auditing a cache hit would
     // claim a DWD check against Google that never happened.
     if (!cached) {
+      // Refused by Google, and everything else that didn't end in a token (no
+      // answer, a rejected key): the log keeps the two apart, since only the
+      // first says anything about what is authorised.
+      const refused = result.results.filter((r) => r.answer === "refused");
+      const unclear = result.results.filter((r) => !r.authorized && r.answer !== "refused");
+      const failing = refused.length + unclear.length;
       audit({
         action: "tenant.preflight_scopes",
         tenantId: tenant.id,
@@ -65,12 +75,20 @@ export async function GET(request: NextRequest) {
         params: {
           scopeCount: result.results.length,
           failingScopes: failing,
-          missingScopes: result.results
-            .filter((r) => !r.authorized)
-            .map((r) => r.scope),
+          missingScopes: refused.map((r) => r.scope),
+          unclearScopes: unclear.map((r) => r.scope),
+          diagnosis: result.diagnosis,
         },
         outcome: failing > 0 ? "error" : "success",
-        error: failing > 0 ? `${failing} of ${result.results.length} scopes not authorized` : undefined,
+        error:
+          failing > 0
+            ? describeDiagnosis(result.diagnosis, {
+                total: result.results.length,
+                missing: refused.length,
+                unclear: unclear.length,
+                adminEmail: result.adminEmail,
+              }).title
+            : undefined,
         actor,
       });
     }

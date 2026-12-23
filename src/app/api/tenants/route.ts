@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { sessionRefusal } from "@/lib/route-guard";
 import {
+  getTenants,
   getTenantStoreSnapshot,
   addTenant,
   toPublicTenant,
 } from "@/lib/tenants-server";
+import { removeUnusedUploadedKey, withKeysLocked } from "@/lib/credential-files";
 import { TENANT_COLORS, type TenantColor } from "@/lib/tenant-types";
 import { isValidEmail } from "@/lib/validate";
 import { readCappedJson, BODY_TOO_LARGE } from "@/lib/request-body";
@@ -94,19 +96,27 @@ export async function POST(req: NextRequest) {
 
     // Last, once nothing else can refuse the request: an uploaded key is
     // written to disk here.
-    const key = await resolveKeyInput(body);
-
-    const tenant = await addTenant({
-      name: name.trim(),
-      color: (color as TenantColor) || "blue",
-      credentialsFile: key.path,
-      adminEmail: (adminEmail as string).toLowerCase(),
-      geminiApiKey: geminiApiKey || undefined,
-      // Stored only when it isn't the default, so tenants.json stays as it
-      // was for everyone on the full set.
-      ...(normalisePermissionSet(permissionSet) === "audit"
-        ? { permissionSet: "audit" as const }
-        : {}),
+    const { key, tenant } = await withKeysLocked(async () => {
+      const key = await resolveKeyInput(body);
+      try {
+        const tenant = await addTenant({
+          name: name.trim(),
+          color: (color as TenantColor) || "blue",
+          credentialsFile: key.path,
+          adminEmail: (adminEmail as string).toLowerCase(),
+          geminiApiKey: geminiApiKey || undefined,
+          // Stored only when it isn't the default, so tenants.json stays as it
+          // was for everyone on the full set.
+          ...(normalisePermissionSet(permissionSet) === "audit"
+            ? { permissionSet: "audit" as const }
+            : {}),
+        });
+        return { key, tenant };
+      } catch (e) {
+        // The tenant could not be saved: no key stays behind for it.
+        if (key.uploaded) removeUnusedUploadedKey(key.path, getTenants());
+        throw e;
+      }
     });
 
     // A new tenant points every later Workspace operation at another domain

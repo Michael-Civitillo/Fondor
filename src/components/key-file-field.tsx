@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { CheckCircle2, FileJson, Loader2, Upload, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -26,6 +26,10 @@ import {
  * about itself (its client ID, its project) can fill in the Google steps
  * that follow. The key's text is held in memory only, and only until the
  * form is saved.
+ *
+ * Reading a file and checking a path both take a moment, and the field can
+ * change or go away meanwhile (another path typed, the form saved or
+ * cancelled). An answer about something that is no longer there is dropped.
  */
 
 export type KeyChoice =
@@ -53,11 +57,17 @@ export function KeyFileField({
   disabled = false,
   /** Start on the path field: editing a tenant that already points at one. */
   startWithPath = false,
+  /**
+   * The tenant's key now is a copy Open Admin made of an uploaded one, which
+   * another key would replace for good.
+   */
+  replacesCopy = false,
 }: {
   value: KeyChoice;
   onChange: (next: KeyChoice) => void;
   disabled?: boolean;
   startWithPath?: boolean;
+  replacesCopy?: boolean;
 }) {
   const id = useId();
   const fileInput = useRef<HTMLInputElement>(null);
@@ -67,10 +77,32 @@ export function KeyFileField({
   const [problem, setProblem] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [checking, setChecking] = useState(false);
+  // The path as it stood when the upload option was opened, so looking at
+  // that option doesn't cost a tenant the path it is saved with.
+  const [lastPath, setLastPath] = useState<KeyChoice>({ kind: "path", path: "", facts: null });
+
+  // Counts what the field has been asked to hold. Work that takes a moment
+  // notes the count when it starts, and its answer is used only if the count
+  // is still the same when it ends.
+  const asked = useRef(0);
+  useEffect(
+    () => () => {
+      asked.current += 1;
+    },
+    []
+  );
+
+  /** The field holds something new: forget what was being found out. */
+  function startOver(): number {
+    asked.current += 1;
+    setProblem(null);
+    setChecking(false);
+    return asked.current;
+  }
 
   async function take(file: File | undefined) {
     if (!file) return;
-    setProblem(null);
+    const mine = startOver();
     if (file.size > MAX_KEY_FILE_BYTES) {
       setProblem("That file is too large to be a service account key, which is about 2 KB.");
       return;
@@ -79,9 +111,10 @@ export function KeyFileField({
     try {
       text = await file.text();
     } catch {
-      setProblem("The browser could not read that file.");
+      if (asked.current === mine) setProblem("The browser could not read that file.");
       return;
     }
+    if (asked.current !== mine) return;
     const inspected = inspectServiceAccountKey(text);
     if (!inspected.ok) {
       setProblem(inspected.problem);
@@ -91,11 +124,11 @@ export function KeyFileField({
   }
 
   async function checkPath() {
+    const mine = startOver();
     if (value.kind !== "path" || !value.path.trim()) {
       setProblem("Enter the full path of the key file on the server.");
       return;
     }
-    setProblem(null);
     setChecking(true);
     try {
       const res = await fetch("/api/tenants/key-info", {
@@ -104,22 +137,28 @@ export function KeyFileField({
         body: JSON.stringify({ credentialsFile: value.path.trim() }),
       });
       const data = await res.json();
+      if (asked.current !== mine) return;
       if (!res.ok) {
         setProblem(data?.error ?? "The server could not check that path.");
         return;
       }
       onChange({ kind: "path", path: data.path ?? value.path.trim(), facts: data.key as KeyFacts });
     } catch {
-      setProblem("Could not reach the server to check that path.");
+      if (asked.current === mine) setProblem("Could not reach the server to check that path.");
     } finally {
-      setChecking(false);
+      if (asked.current === mine) setChecking(false);
     }
   }
 
   function switchMode(next: "upload" | "path") {
+    startOver();
     setMode(next);
-    setProblem(null);
-    onChange(next === "path" ? { kind: "path", path: "", facts: null } : { kind: "none" });
+    if (next === "path") {
+      onChange(lastPath);
+    } else {
+      if (value.kind === "path") setLastPath(value);
+      onChange({ kind: "none" });
+    }
   }
 
   const facts = keyFactsOf(value);
@@ -193,7 +232,7 @@ export function KeyFileField({
               data-testid="key-path-input"
               value={value.kind === "path" ? value.path : ""}
               onChange={(e) => {
-                setProblem(null);
+                startOver();
                 onChange({ kind: "path", path: e.target.value, facts: null });
               }}
               onKeyDown={(e) => {
@@ -242,6 +281,8 @@ export function KeyFileField({
             {facts
               ? "Open Admin keeps a copy on the server when you save, readable only by the account it runs as. "
               : "Open Admin keeps a copy on the server, readable only by the account it runs as. "}
+            {replacesCopy &&
+              "The copy it has now is then deleted, unless another tenant uses it. "}
             <button
               type="button"
               disabled={disabled}

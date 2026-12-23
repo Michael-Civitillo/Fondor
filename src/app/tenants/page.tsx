@@ -325,12 +325,13 @@ export default function TenantsPage() {
   async function runPreflight(tenantId: string) {
     setPreflightByTenant((prev) => ({ ...prev, [tenantId]: { kind: "loading" } }));
     const outcome = await runConnectionCheck(tenantId);
-    setPreflightByTenant((prev) => ({
-      ...prev,
-      [tenantId]: outcome.ok
-        ? { kind: "ok", data: outcome.result }
-        : { kind: "error", message: outcome.error },
-    }));
+    // Started again since: that check's answer is the one to show.
+    if (!outcome) return;
+    const shown: PreflightState = outcome.ok
+      ? { kind: "ok", data: outcome.result }
+      : { kind: "error", message: outcome.error };
+    // Unless it was hidden while it ran.
+    setPreflightByTenant((prev) => (tenantId in prev ? { ...prev, [tenantId]: shown } : prev));
   }
 
   function dismissPreflight(tenantId: string) {
@@ -431,8 +432,9 @@ export default function TenantsPage() {
                       <TenantFormFields
                         idPrefix="edit-tenant"
                         form={editForm}
-                        onChange={setEditForm}
+                        onChange={(patch) => setEditForm((f) => ({ ...f, ...patch }))}
                         editing
+                        replacesCopy={tenant.keyUploaded}
                         onSave={() => handleUpdate(tenant.id)}
                         onCancel={() => {
                           setEditingId(null);
@@ -562,7 +564,7 @@ export default function TenantsPage() {
                   <TenantFormFields
                     idPrefix="new-tenant"
                     form={form}
-                    onChange={setForm}
+                    onChange={(patch) => setForm((f) => ({ ...f, ...patch }))}
                     onSave={handleAdd}
                     onCancel={() => {
                       setAdding(false);
@@ -597,7 +599,17 @@ export default function TenantsPage() {
           { label: "Display name", after: deleteTarget?.name ?? "" },
           { label: "Admin email", after: deleteTarget?.adminEmail ?? "" },
           {
-            label: "Key file (left on the server)",
+            // Open Admin's own copy of an uploaded key goes with the last
+            // tenant that uses it. A file somebody put there stays.
+            label: !deleteTarget?.keyUploaded
+              ? "Key file (left on the server)"
+              : state.tenants.some(
+                    (t) =>
+                      t.id !== deleteTarget.id &&
+                      t.credentialsFile === deleteTarget.credentialsFile
+                  )
+                ? "Key file (kept, another tenant uses it)"
+                : "Key file (deleted from the server too)",
             after: deleteTarget?.credentialsFile ?? "",
           },
         ]}
@@ -614,6 +626,7 @@ function TenantFormFields({
   form,
   onChange,
   editing = false,
+  replacesCopy = false,
   onSave,
   onCancel,
   saving,
@@ -622,9 +635,16 @@ function TenantFormFields({
   /** Keeps field ids apart when the add and edit forms are both open. */
   idPrefix: string;
   form: TenantForm;
-  onChange: (next: TenantForm) => void;
+  /**
+   * The fields that changed, and only those. The key field answers a while
+   * after it was asked (it checks a path with the server), and a whole form
+   * from back then would undo whatever was typed since.
+   */
+  onChange: (patch: Partial<TenantForm>) => void;
   /** True for a tenant that exists: its key starts as the path it has. */
   editing?: boolean;
+  /** The key being replaced is Open Admin's own copy, and goes with the change. */
+  replacesCopy?: boolean;
   onSave: () => void;
   onCancel: () => void;
   saving: boolean;
@@ -640,7 +660,7 @@ function TenantFormFields({
           <Input
             id={`${idPrefix}-name`}
             value={form.name}
-            onChange={(e) => onChange({ ...form, name: e.target.value })}
+            onChange={(e) => onChange({ name: e.target.value })}
             placeholder="Production"
           />
         </div>
@@ -658,7 +678,7 @@ function TenantFormFields({
                 <button
                   key={color}
                   type="button"
-                  onClick={() => onChange({ ...form, color })}
+                  onClick={() => onChange({ color })}
                   title={color}
                   aria-label={color}
                   aria-pressed={selected}
@@ -683,8 +703,9 @@ function TenantFormFields({
         <div role="group" aria-labelledby={`${idPrefix}-key`}>
           <KeyFileField
             value={form.key}
-            onChange={(key) => onChange({ ...form, key })}
+            onChange={(key) => onChange({ key })}
             startWithPath={editing}
+            replacesCopy={replacesCopy}
           />
         </div>
       </div>
@@ -697,7 +718,7 @@ function TenantFormFields({
           id={`${idPrefix}-admin`}
           type="email"
           value={form.adminEmail}
-          onChange={(e) => onChange({ ...form, adminEmail: e.target.value })}
+          onChange={(e) => onChange({ adminEmail: e.target.value })}
           placeholder="admin@yourdomain.com"
         />
         <p className="text-xs text-muted-foreground">
@@ -720,7 +741,7 @@ function TenantFormFields({
                 type="button"
                 role="radio"
                 aria-checked={selected}
-                onClick={() => onChange({ ...form, permissionSet: option.id })}
+                onClick={() => onChange({ permissionSet: option.id })}
                 className={cn(
                   "flex flex-col justify-start rounded-lg border bg-card p-2.5 text-left outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/40",
                   selected ? "border-primary bg-primary/5" : "hover:border-foreground/20"
@@ -759,7 +780,7 @@ function TenantFormFields({
           autoComplete="off"
           spellCheck={false}
           value={form.geminiApiKey}
-          onChange={(e) => onChange({ ...form, geminiApiKey: e.target.value })}
+          onChange={(e) => onChange({ geminiApiKey: e.target.value })}
         />
         <p className="text-xs text-muted-foreground">
           Leave blank to keep the saved key. With none saved, the server&apos;s{" "}

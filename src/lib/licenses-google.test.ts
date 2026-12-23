@@ -54,7 +54,7 @@ beforeEach(() => google.reset(withLicensing(() => json({ items: [] }))));
 
 describe("the licensing permission", () => {
   it("is one the preflight checks for", () => {
-    assert.ok(usedScopes().includes(LICENSING_SCOPE));
+    assert.ok(usedScopes("full").includes(LICENSING_SCOPE));
   });
 
   // First in the file on purpose: once any test has been given a token for

@@ -43,7 +43,7 @@ describe("REQUIRED_SCOPES", () => {
   });
 
   it("is exactly what the scope check asks Google about", () => {
-    assert.deepEqual(usedScopes(), REQUIRED_SCOPES.map((s) => s.scope));
+    assert.deepEqual(usedScopes("full"), REQUIRED_SCOPES.map((s) => s.scope));
   });
 
   it("covers every scope the app's own code asks for", () => {

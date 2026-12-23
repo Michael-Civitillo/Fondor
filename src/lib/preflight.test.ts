@@ -2,13 +2,15 @@
  * The scope checks, against the stand-in for Google's token endpoint.
  */
 import assert from "node:assert/strict";
-import { before, beforeEach, describe, it } from "node:test";
+import fs from "node:fs";
+import { before, beforeEach, describe, it, mock } from "node:test";
 import {
   checkConnection,
   preflightTenantScopes,
   probeUnneededScopes,
   usedScopes,
 } from "./preflight";
+import { REQUIRED_APIS } from "./required-scopes";
 import type { Tenant } from "./tenant-types";
 import {
   ADMIN,
@@ -22,10 +24,32 @@ import {
 const fake = installFakeGoogle();
 const google = fake.google;
 let tenant: Tenant;
+/** Token requests for several scopes at once (a real call's, not the check's own) are never answered. */
+let stalled = false;
+let stalledRequests = 0;
 before(() => {
   tenant = fake.tenant();
+  // Before the first request: the HTTP client keeps the fetch it finds then.
+  const w = (globalThis as unknown as { window: { fetch: typeof fetch } }).window;
+  const through = w.fetch;
+  w.fetch = ((input: RequestInfo | URL, init: RequestInit = {}) => {
+    if (stalled && String(input).includes("/token")) {
+      const assertion = new URLSearchParams(String(init.body)).get("assertion") ?? "";
+      const claims = JSON.parse(Buffer.from(assertion.split(".")[1] ?? "", "base64url").toString("utf-8"));
+      if (String(claims.scope).includes(" ")) {
+        stalledRequests++;
+        // Not even when it is told to stop: the worst a connection can do.
+        return new Promise<Response>(() => {});
+      }
+    }
+    return through(input, init);
+  }) as typeof fetch;
 });
-beforeEach(() => google.reset(() => undefined));
+beforeEach(() => {
+  stalled = false;
+  stalledRequests = 0;
+  google.reset(() => undefined);
+});
 
 const GMAIL_FULL = "https://mail.google.com/";
 const ROLES = "https://www.googleapis.com/auth/admin.directory.rolemanagement";
@@ -45,7 +69,7 @@ function grantExactly(granted: Iterable<string>) {
 describe("preflightTenantScopes", () => {
   it("reports every scope the app uses as authorised when the tenant granted them all", async () => {
     const result = await preflightTenantScopes(tenant);
-    assert.equal(result.results.length, usedScopes().length);
+    assert.equal(result.results.length, usedScopes("full").length);
     assert.ok(result.results.every((r) => r.authorized && r.error === null));
     assert.equal(result.adminEmail, ADMIN);
     assert.equal(result.serviceAccountClientId, SERVICE_ACCOUNT_CLIENT_ID);
@@ -55,7 +79,7 @@ describe("preflightTenantScopes", () => {
     await preflightTenantScopes(tenant);
     assert.deepEqual(
       google.grants.map((g) => g.scopes).flat().sort(),
-      usedScopes().sort()
+      usedScopes("full").sort()
     );
     assert.ok(google.grants.every((g) => g.subject === ADMIN && g.scopes.length === 1));
   });
@@ -65,6 +89,7 @@ describe("preflightTenantScopes", () => {
     const result = await preflightTenantScopes(tenant);
     const missing = result.results.filter((r) => !r.authorized);
     assert.deepEqual(missing.map((r) => r.scope), [GROUPS]);
+    assert.equal(missing[0].answer, "refused");
     assert.match(missing[0].error ?? "", /unauthorized_client/);
   });
 
@@ -145,8 +170,10 @@ describe("checkConnection", () => {
     if (p.endsWith("/settings/autoForwarding")) return json({ enabled: false });
     if (p.endsWith("/drive/v3/about")) return json({ user: { emailAddress: ADMIN } });
     if (p.endsWith("/calendar/v3/users/me/calendarList")) return json({ items: [] });
+    if (p.startsWith("/apps/licensing/v1/product/")) return json({ skuId: "1010020027" });
     return undefined;
   };
+  const isUserRead = (call: Call) => call.url.pathname.includes("/admin/directory/v1/users/");
   const off = (api: string) =>
     googleError(
       403,
@@ -166,10 +193,58 @@ describe("checkConnection", () => {
         "calendar-json.googleapis.com:ok",
         "drive.googleapis.com:ok",
         "gmail.googleapis.com:ok",
+        "licensing.googleapis.com:ok",
       ]
     );
+    // Every API the guide asks people to enable is one this looks at.
+    assert.deepEqual(result.apis.map((a) => a.id).sort(), REQUIRED_APIS.map((a) => a.id).sort());
     assert.equal(result.adminRole, "super");
     assert.equal(result.diagnosis, "ok");
+  });
+
+  it("finds the licensing API switched off, and doesn't mind a licence nobody holds", async () => {
+    const licensing = (answer: () => Response) =>
+      google.reset((call) =>
+        call.url.pathname.startsWith("/apps/licensing/") ? answer() : healthy(call)
+      );
+    licensing(() => off("Enterprise License Manager API"));
+    assert.equal(state(await checkConnection(tenant), "licensing.googleapis.com"), "disabled");
+    licensing(() => googleError(404, "User does not have a license for specified sku and product", "notFound"));
+    assert.equal(state(await checkConnection(tenant), "licensing.googleapis.com"), "ok");
+    licensing(() => googleError(403, "Not Authorized to access this resource/api", "forbidden"));
+    assert.equal(state(await checkConnection(tenant), "licensing.googleapis.com"), "unknown");
+  });
+
+  it("always ends, even when a token request is never answered", async () => {
+    google.reset(healthy);
+    stalled = true;
+    // Its own key file, so no token from an earlier test is at hand.
+    const file = `${tenant.credentialsFile}.stalled.json`;
+    fs.copyFileSync(tenant.credentialsFile, file);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      let result: Awaited<ReturnType<typeof checkConnection>> | null = null;
+      const check = checkConnection({ ...tenant, credentialsFile: file }).then((r) => (result = r));
+      const settle = async () => {
+        for (let i = 0; i < 50; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+      };
+      for (let i = 0; i < 20 && stalledRequests === 0; i++) await settle();
+      assert.ok(stalledRequests > 0, "a read is waiting for its token");
+      mock.timers.tick(14_999);
+      await settle();
+      assert.equal(result, null, "still waiting, within the limit");
+      mock.timers.tick(1);
+      await settle();
+      assert.ok(result, "finished at the limit");
+      await check;
+      const done = result as Awaited<ReturnType<typeof checkConnection>>;
+      assert.equal(done.diagnosis, "ok", "the permissions themselves were all answered");
+      assert.equal(done.adminRole, null, "and nothing is claimed about the admin address");
+      assert.equal(state(done, "admin.googleapis.com"), "unknown");
+    } finally {
+      mock.timers.reset();
+      fs.rmSync(file, { force: true });
+    }
   });
 
   it("changes nothing: every call it makes is a read", async () => {
@@ -206,6 +281,21 @@ describe("checkConnection", () => {
     const ordinary = await checkConnection(tenant);
     assert.equal(ordinary.adminRole, "none");
     assert.equal(state(ordinary, "admin.googleapis.com"), "ok");
+  });
+
+  it("does not take 'slow down' or 'out of quota' for 'not an administrator'", async () => {
+    for (const [message, reason] of [
+      ["Rate Limit Exceeded", "rateLimitExceeded"],
+      ["User Rate Limit Exceeded", "userRateLimitExceeded"],
+      ["Quota exceeded for quota metric 'Queries' and limit 'Queries per minute'", "quotaExceeded"],
+      ["Request had insufficient authentication scopes.", "insufficientPermissions"],
+      ["Domain cannot use apis.", "domainCannotUseApis"],
+    ]) {
+      google.reset((call) => (isUserRead(call) ? googleError(403, message, reason) : healthy(call)));
+      const result = await checkConnection(tenant);
+      assert.equal(result.adminRole, null, message);
+      assert.equal(state(result, "admin.googleapis.com"), "unknown", message);
+    }
   });
 
   it("recognises a delegated admin", async () => {
@@ -262,7 +352,7 @@ describe("checkConnection", () => {
 describe("probeUnneededScopes", () => {
   /** A tenant that granted exactly what the app uses, plus `extra`. */
   const grantOnly = (...extra: string[]) => {
-    const granted = new Set([...usedScopes(), ...extra]);
+    const granted = new Set([...usedScopes("full"), ...extra]);
     google.unauthorizedScopes = new Proxy(new Set<string>(), {
       get: (target, prop) =>
         prop === "has" ? (scope: string) => !granted.has(scope) : Reflect.get(target, prop),
@@ -291,7 +381,7 @@ describe("probeUnneededScopes", () => {
   it("never tests a scope the app actually uses", async () => {
     grantOnly();
     const result = await probeUnneededScopes(tenant);
-    const used = new Set(usedScopes());
+    const used = new Set(usedScopes("full"));
     assert.ok(result.probes.every((p) => !used.has(p.scope)));
   });
 

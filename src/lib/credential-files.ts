@@ -1,11 +1,20 @@
-import { openSync, readSync, closeSync, fstatSync, readFileSync, renameSync } from "fs";
-import { createHash } from "crypto";
+import {
+  openSync,
+  readSync,
+  closeSync,
+  fstatSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+} from "fs";
+import { createHash, createPrivateKey } from "crypto";
 import path from "path";
 import type { Tenant } from "./tenant-types";
-import { writeTextFileAtomic } from "./json-store";
+import { withFileLock, writeTextFileAtomic } from "./json-store";
 import { validateCredentialsFilePath, ValidationError } from "./validate";
 import { dataPath } from "./data-dir";
 import {
+  DAMAGED_KEY,
   inspectServiceAccountKey,
   MAX_KEY_FILE_BYTES,
   type KeyFacts,
@@ -216,6 +225,24 @@ export async function placeCredentialFile(
 // ---------------------------------------------------------------------------
 
 /**
+ * Is this a service account key this server can sign with? The shared check
+ * names a wrong or incomplete file; loading the key is the last word on
+ * whether what is inside it is still a key.
+ */
+function inspectKeyText(raw: string): KeyInspection {
+  const inspected = inspectServiceAccountKey(raw);
+  if (!inspected.ok) return inspected;
+  try {
+    const key = createPrivateKey((JSON.parse(raw) as { private_key: string }).private_key);
+    // What Google issues, and the only kind its token requests are signed with.
+    if (key.asymmetricKeyType === "rsa") return inspected;
+  } catch {
+    // Said below, in our own words: the library's would name file offsets.
+  }
+  return { ok: false, problem: DAMAGED_KEY };
+}
+
+/**
  * Look at the file a tenant is about to be pointed at, and say what is wrong
  * with it in words the person at the form can act on. `filePath` must already
  * have been through validateCredentialsFilePath.
@@ -258,7 +285,7 @@ export function inspectKeyFileAt(filePath: string): KeyInspection {
       length += n;
       if (length >= buffer.length) break;
     }
-    return inspectServiceAccountKey(buffer.toString("utf-8", 0, length));
+    return inspectKeyText(buffer.toString("utf-8", 0, length));
   } catch {
     return { ok: false, problem: "The server could not read the file at that path." };
   } finally {
@@ -275,6 +302,71 @@ function keyFileStem(facts: KeyFacts): string {
     .replace(/^[-.]+|[-.]+$/g, "")
     .slice(0, 40);
   return stem || "service-account";
+}
+
+/**
+ * The end of an uploaded key's file name. Sixteen hex characters: two
+ * different keys must never share a name, since writing the second would move
+ * the first aside from under its tenant.
+ */
+function contentMark(content: string): string {
+  return createHash("sha256").update(content).digest("hex").slice(0, 16);
+}
+
+/**
+ * Whether this path is a copy the server made of a key somebody uploaded, by
+ * where it is and what it is called. Any other key file belongs to whoever
+ * put it there, and is never touched.
+ */
+export function isUploadedKeyPath(filePath: string): boolean {
+  const full = path.resolve(filePath);
+  return (
+    path.dirname(full) === path.resolve(credentialFallbackDir()) &&
+    /^[a-z0-9._-]+-[0-9a-f]{16}\.json$/.test(path.basename(full))
+  );
+}
+
+/**
+ * Storing a key and saving the tenant that points at it are two steps, and so
+ * are seeing that nothing uses a key and deleting it. This keeps one pair
+ * from landing in the middle of the other, where it would delete a key that
+ * is about to be used.
+ */
+export function withKeysLocked<T>(work: () => Promise<T>): Promise<T> {
+  return withFileLock(`${path.resolve(credentialFallbackDir())}/*`, work);
+}
+
+/**
+ * Delete an uploaded key that nothing uses any more: its tenant was given
+ * another one, or is gone. A private key left lying in the data folder, and
+ * in every backup of it, still opens the Workspace it was made for.
+ *
+ * Only ever the server's own copy: a file in the credentials folder whose
+ * name carries the mark of what is in it. Returns whether it was deleted.
+ * Never throws: failing to tidy up must not fail the change that was made.
+ */
+export function removeUnusedUploadedKey(filePath: string, tenants: readonly Tenant[]): boolean {
+  if (!isUploadedKeyPath(filePath)) return false;
+  const full = path.resolve(filePath);
+  const inUse = [
+    ...tenants.map((t) => t.credentialsFile),
+    process.env.GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE?.trim() ?? "",
+  ];
+  if (inUse.some((used) => used !== "" && path.resolve(used) === full)) return false;
+  try {
+    if (!full.endsWith(`-${contentMark(readFileSync(full, "utf-8"))}.json`)) return false;
+    unlinkSync(full);
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      console.warn(
+        `[credentials] could not delete the unused key file ${full}: ${
+          e instanceof Error ? e.message : String(e)
+        }`
+      );
+    }
+    return false;
+  }
 }
 
 /**
@@ -295,13 +387,10 @@ export async function storeUploadedKey(
       "That file is too large to be a service account key, which is about 2 KB."
     );
   }
-  const inspected = inspectServiceAccountKey(content);
+  const inspected = inspectKeyText(content);
   if (!inspected.ok) throw new ValidationError(inspected.problem);
 
-  // Sixteen hex characters: two different keys must never share a name, since
-  // writing the second would move the first aside from under its tenant.
-  const digest = createHash("sha256").update(content).digest("hex").slice(0, 16);
-  const name = `${keyFileStem(inspected.facts)}-${digest}.json`;
+  const name = `${keyFileStem(inspected.facts)}-${contentMark(content)}.json`;
   const target = validateCredentialsFilePath(path.join(credentialFallbackDir(), name));
   try {
     await writeKeyFile(target, content);

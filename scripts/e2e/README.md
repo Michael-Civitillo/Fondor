@@ -89,6 +89,11 @@ Windows.
   nothing authorised yet, the other list authorised, an audits-only tenant and
   the notices its pages show, an API switched off, and what the dashboard says
   about the connection.
+- **Connection faults**: a lost request is not reported as a refused
+  permission, an outage does not outlive itself, a page is not blamed on an
+  admin address it doesn't use, adding a second Workspace never touches the
+  first, the tenant form keeps what is typed while it checks a key, and an
+  uploaded key is deleted with the last tenant that uses it.
 - That the browser console stayed free of errors throughout.
 
 Pages older than this harness have no checks here yet: delegation, transfers,
@@ -140,6 +145,7 @@ The control channel is plain HTTP on the stand-in's port:
 | `/__changes` | Every write the app has made, plus group memberships and who is suspended. `?clear=true` empties the list of writes. |
 | `/__tokens` | Access tokens asked for, granted and refused. |
 | `/__delegation?authorised=&strictSubject=&apiOff=` | What the Workspace has set up: `authorised` is `all`, `none` or a comma-separated list of the scopes the admin authorised (a token for any other is refused); `strictSubject=true` refuses an admin address that isn't an account; `apiOff` is `gmail`, `drive`, `calendar` or `admin` to answer as if that API were switched off in the key's project, `none` to switch it back on. |
+| `/__delegation?offline=&dropToken=` | Faults that come and go: `offline=true` cuts every connection and lets no new one through; `dropToken=<scope>` drops the connection on each request for a token for that scope alone, `none` to stop. |
 | `/__dns` | DNS questions asked. |
 | `/__new` | Make a few things change, as if time had passed between two scans. |
 | `/__licenses`, `/__unlicense?user=` | Read the licences held; take one account's away behind the app's back. |

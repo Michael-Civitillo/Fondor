@@ -41,6 +41,11 @@ describe("validateCredentialsFilePath", () => {
     // Only a leading "~/" means home: "~other" and a tilde elsewhere do not.
     assert.throws(() => validateCredentialsFilePath("~other/key.json"), ValidationError);
     assert.equal(validateCredentialsFilePath("/srv/~keys/key.json"), "/srv/~keys/key.json");
+    // Nor can it be a way out of the home folder: the dots are looked for
+    // before the ~ is worked out, which would have made them disappear.
+    for (const out of ["~/../../etc/x.json", "~/keys/../../other/key.json", "~\\..\\key.json"]) {
+      assert.throws(() => validateCredentialsFilePath(out), /must not contain/, out);
+    }
   });
 
   it("names the allowed folder when a key is outside it", () => {

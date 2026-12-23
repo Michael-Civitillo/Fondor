@@ -10,22 +10,14 @@ import { before, describe, it } from "node:test";
 import { NextRequest } from "next/server";
 import { createSessionToken, SESSION_COOKIE_NAME } from "./auth";
 import { POST as createTenant } from "@/app/api/tenants/route";
-import { PUT as updateTenantRoute } from "@/app/api/tenants/[id]/route";
+import { DELETE as deleteTenantRoute, PUT as updateTenantRoute } from "@/app/api/tenants/[id]/route";
 import { POST as keyInfo } from "@/app/api/tenants/key-info/route";
 import { GET as connectionHealth } from "@/app/api/admin/connection-health/route";
+import { recordConnectionHealth } from "./connection-health";
 import { getTenantById, getTenants } from "./tenants-server";
+import { keyText, TEST_PEM } from "./test-support/test-key";
 
 const BASE = "http://localhost:3000";
-const PEM = "-----BEGIN PRIVATE KEY-----\nMIIEvQ\n-----END PRIVATE KEY-----\n";
-const keyText = (over: Record<string, unknown> = {}) =>
-  JSON.stringify({
-    type: "service_account",
-    project_id: "acme-admin-1234",
-    private_key: PEM,
-    client_email: "open-admin@acme-admin-1234.iam.gserviceaccount.com",
-    client_id: "100200300400500600700",
-    ...over,
-  });
 
 let cookie: string;
 before(async () => {
@@ -50,6 +42,8 @@ const put = (id: string, body: unknown) =>
   updateTenantRoute(request(`/api/tenants/${id}`, "PUT", body), {
     params: Promise.resolve({ id }),
   });
+const remove = (id: string) =>
+  deleteTenantRoute(request(`/api/tenants/${id}`, "DELETE"), { params: Promise.resolve({ id }) });
 const storedKeys = () => {
   const dir = path.join(TEST_DATA_DIR, "credentials");
   return fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [];
@@ -125,6 +119,21 @@ describe("POST /api/tenants", () => {
     assert.deepEqual(storedKeys(), before);
   });
 
+  it("refuses a key that is damaged, before the connection check trips over it", async () => {
+    const lines = TEST_PEM.split("\n");
+    // Whole at both ends, with a piece missing in between.
+    const cut = [...lines.slice(0, 6), ...lines.slice(-2)].join("\n");
+    // Whole to look at, and not a key any more.
+    const scrambled = [lines[0], lines[1], ...[...lines.slice(2, -3)].reverse(), ...lines.slice(-3)].join("\n");
+    const before = storedKeys();
+    for (const private_key of [cut, scrambled]) {
+      const res = await post({ ...valid, name: "Damaged", keyFile: { content: keyText({ private_key }) } });
+      assert.equal(res.status, 400);
+      assert.match((await res.json()).error, /key file is damaged/);
+    }
+    assert.deepEqual(storedKeys(), before);
+  });
+
   it("refuses a permission set that isn't one", async () => {
     const res = await post({ ...valid, permissionSet: "everything", keyFile: { content: keyText() } });
     assert.equal(res.status, 400);
@@ -175,6 +184,46 @@ describe("PUT /api/tenants/[id]", () => {
     const stored = getTenantById(id)?.credentialsFile ?? "";
     assert.equal(path.dirname(stored), path.join(TEST_DATA_DIR, "credentials"));
     assert.match(fs.readFileSync(stored, "utf-8"), /rotated/);
+  });
+
+  it("deletes the copy it replaces, once no other tenant uses it", async () => {
+    const upload = (mark: string) => ({ keyFile: { content: keyText({ private_key_id: mark }) } });
+    const first = await (await post({ ...valid, name: "First", ...upload("shared") })).json();
+    const second = await (await post({ ...valid, name: "Second", ...upload("shared") })).json();
+    const shared: string = first.tenant.credentialsFile;
+    assert.equal(second.tenant.credentialsFile, shared, "the same key is one file");
+    assert.equal(first.tenant.keyUploaded, true);
+
+    await put(first.tenant.id, upload("newer"));
+    assert.ok(fs.existsSync(shared), "the second tenant still uses it");
+    await put(second.tenant.id, upload("newest"));
+    assert.ok(!fs.existsSync(shared), "nothing does any more");
+
+    // And with the tenant itself.
+    for (const { tenant } of [first, second]) {
+      const file = getTenantById(tenant.id)?.credentialsFile ?? "";
+      assert.ok(fs.existsSync(file));
+      assert.equal((await remove(tenant.id)).status, 200);
+      assert.ok(!fs.existsSync(file), "its key went with it");
+    }
+  });
+
+  it("never deletes a key file somebody put on the server themselves", async () => {
+    // One elsewhere, and one in the credentials folder under a name of the
+    // operator's own, however much it looks like one of ours.
+    const elsewhere = path.join(TEST_DATA_DIR, "operators.json");
+    const inside = path.join(TEST_DATA_DIR, "credentials", "production.json");
+    const lookalike = path.join(TEST_DATA_DIR, "credentials", "open-admin-0123456789abcdef.json");
+    for (const [i, file] of [elsewhere, inside, lookalike].entries()) {
+      fs.writeFileSync(file, keyText({ private_key_id: `operator-${i}` }));
+      const { tenant } = await (await post({ ...valid, name: `Operator ${i}`, credentialsFile: file })).json();
+      await put(tenant.id, { keyFile: { content: keyText({ private_key_id: `moved-${i}` }) } });
+      assert.ok(fs.existsSync(file), `replaced: ${path.basename(file)}`);
+      await put(tenant.id, { credentialsFile: file });
+      assert.equal((await remove(tenant.id)).status, 200);
+      assert.ok(fs.existsSync(file), `deleted: ${path.basename(file)}`);
+      fs.rmSync(file);
+    }
   });
 
   it("writes no key for a tenant that does not exist", async () => {
@@ -244,8 +293,32 @@ describe("GET /api/admin/connection-health", () => {
       tenantId: tenant.id,
       permissionSet: "audit",
       health: null,
+      stale: false,
       ai: false,
       firstScanDone: false,
     });
+  });
+
+  it("says when what it has is out of date, by the server's own clock", async () => {
+    const tenant = getTenants().find((t) => t.name === "Sandbox");
+    assert.ok(tenant);
+    const record = (minutesAgo: number, order: number) =>
+      recordConnectionHealth(
+        tenant,
+        {
+          result: {
+            adminEmail: tenant.adminEmail, serviceAccountEmail: null, serviceAccountClientId: null, projectId: null,
+            permissionSet: "audit", results: [], diagnosis: "unreachable", suggestedSet: null, apis: [], adminRole: null,
+            checkedAt: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
+          },
+        },
+        order
+      );
+    await record(1, 1);
+    let body = await (await get(tenant.id)).json();
+    assert.deepEqual([body.health.diagnosis, body.stale], ["unreachable", false]);
+    await record(10, 2);
+    body = await (await get(tenant.id)).json();
+    assert.deepEqual([body.health.diagnosis, body.stale], ["unreachable", true]);
   });
 });
