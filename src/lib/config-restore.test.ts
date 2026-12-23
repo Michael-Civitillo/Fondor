@@ -147,6 +147,28 @@ describe("a data folder that was moved", () => {
     assert.equal(toPublicTenant(acme).keyUploaded, true);
     assert.equal(mounted.credentialsFile, "/mnt/keys/sa.json", "a name anybody could have chosen says nothing");
   });
+
+  it("takes along keys that came from a backup, which keep the names they had", async () => {
+    const { status } = await restore(bundle([tenant("Acme", "/home/admin/acme-workspace.json")], {
+      "/home/admin/acme-workspace.json": keyOf("acme"),
+    }));
+    assert.equal(status, 200);
+    const [{ credentialsFile }] = getTenants();
+    assert.equal(credentialsFile, path.join(CREDENTIALS, "acme-workspace.json"));
+    await replaceTenantStore(
+      [
+        tenant("Stick", "E:\\data\\Credentials\\acme-workspace.json"),
+        tenant("Copy", "/root/app/1.0.0-abcdef012345/credentials/acme-workspace.json"),
+        tenant("Gone", "/old/credentials/never-there.json"),
+      ],
+      null
+    );
+    assert.deepEqual(getTenants().map((t) => t.credentialsFile), [
+      credentialsFile,
+      credentialsFile,
+      "/old/credentials/never-there.json",
+    ]);
+  });
 });
 
 describe("a settings file edited by hand", () => {

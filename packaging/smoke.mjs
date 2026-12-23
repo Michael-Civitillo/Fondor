@@ -919,9 +919,26 @@ async function main() {
       );
     }
 
+    // The same header, from before the port opens: Next takes requests while it
+    // is still starting.
+    const early = [];
+    const knocking = (async () => {
+      while (early.length < 5) {
+        const answer = await get("/tenants", { headers: { "x-prerender-revalidate": previewModeId } }).catch(() => null);
+        if (answer) early.push(answer.status);
+        else await sleep(2);
+      }
+    })();
+
     secondHandle = start(root);
     const warmStart = Date.now();
     await waitForReady(secondHandle.child, 60_000);
+    await orTimeout(knocking, 10_000);
+    check(
+      "the first requests of a start go through the gate like any other",
+      early.length === 5 && early.every((status) => status === 307),
+      early.join(", ")
+    );
     const warmMs = Date.now() - warmStart;
     check("restarts without re-extracting", !/Unpacked/i.test(secondHandle.output()));
     check(`warm start is quick (${(warmMs / 1000).toFixed(1)}s)`, warmMs < 30_000);

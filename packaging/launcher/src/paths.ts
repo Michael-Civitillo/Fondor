@@ -44,8 +44,8 @@ export interface ResolvedPaths {
    * user can write to. False in portable mode and with --root.
    */
   defaultRoot: boolean;
-  /** OPEN_ADMIN_DATA_DIR, when it was set and a flag said otherwise. */
-  overruledDataDir: string | null;
+  /** The data folder is the one OPEN_ADMIN_DATA_DIR names. */
+  dataDirFromEnv: boolean;
 }
 
 /** Per-user application-data folder for this OS. */
@@ -108,16 +108,14 @@ export function resolvePaths(input: PathInputs): ResolvedPaths {
     ? input.exeDir
     : defaultRoot(input.platform, input.env, input.homedir);
 
-  // What was typed for this run comes before what is set for every run:
-  // --root names the whole folder, data included.
+  // OPEN_ADMIN_DATA_DIR counts with --root too: a service can keep the program
+  // in one place and its data in another.
   const fromEnv = input.env.OPEN_ADMIN_DATA_DIR?.trim()
     ? path.resolve(input.env.OPEN_ADMIN_DATA_DIR.trim())
     : null;
   const dataDir = input.dataDirFlag
     ? path.resolve(input.dataDirFlag)
-    : input.rootFlag || !fromEnv
-    ? path.join(root, "data")
-    : fromEnv;
+    : fromEnv ?? path.join(root, "data");
 
   return {
     root,
@@ -126,7 +124,7 @@ export function resolvePaths(input: PathInputs): ResolvedPaths {
     portable,
     portableTrigger: trigger,
     defaultRoot: !input.rootFlag && !portable,
-    overruledDataDir: fromEnv && fromEnv !== dataDir ? fromEnv : null,
+    dataDirFromEnv: fromEnv !== null && !input.dataDirFlag,
   };
 }
 
@@ -146,26 +144,43 @@ export interface AnchoredPath {
   target: string;
 }
 
+/** True when `target` is somewhere below `dir`. */
+export function isInside(dir: string, target: string): boolean {
+  const relative = path.relative(dir, target);
+  return relative !== "" && relative.split(path.sep)[0] !== ".." && !path.isAbsolute(relative);
+}
+
 /**
  * Make relative paths in the settings absolute, before the server starts.
  *
  * The server's first act is to make its own folder the working directory: an
  * unpacked copy that is deleted when a newer version has started. An audit
- * log at "./audit.log", or keys in "./credentials", went with it. A path in
- * launcher.env is taken from the data folder, where that file is; one in the
- * environment from where the program was started, as anywhere else.
+ * log at "./audit.log", or keys in "./credentials", went with it. Now such a
+ * path is taken from the data folder, wherever it was set. Not from the folder
+ * the program was started in: that is another one for every way of starting
+ * it, and may not be one to write in.
+ *
+ * "../../settings/sso.json" led out of the copy, to a folder that is still
+ * there after an update. It stays in use, whether or not that file is in it
+ * already. A folder that is there in any case (the application's own, and
+ * those around it) says nothing: there it takes the file.
  */
 export function anchorPathSettings(
   env: NodeJS.ProcessEnv,
-  fromEnvFile: readonly string[],
   dataDir: string,
-  cwd: string
+  appRoot: string,
+  exists: (p: string) => boolean = (p) => fs.existsSync(p)
 ): AnchoredPath[] {
   const anchored: AnchoredPath[] = [];
   for (const name of PATH_SETTINGS) {
     const relative = env[name]?.trim();
     if (!relative || path.isAbsolute(relative)) continue;
-    const target = path.resolve(fromEnvFile.includes(name) ? dataDir : cwd, relative);
+    const copy = path.join(appRoot, "copy");
+    const before = path.resolve(copy, relative);
+    const folder = path.dirname(before);
+    const wasUsed = exists(before) || (!isInside(folder, copy) && exists(folder));
+    const target =
+      !isInside(copy, before) && wasUsed ? before : path.resolve(dataDir, relative);
     env[name] = target;
     anchored.push({ name, relative, target });
   }

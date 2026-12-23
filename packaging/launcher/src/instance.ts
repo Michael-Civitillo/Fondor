@@ -85,7 +85,7 @@ export function writeLock(file: string, record: LockRecord): void {
 }
 
 /** Whether the lock file is still the one this process wrote. */
-function ownsLock(file: string, token: string): boolean {
+function ownsLock(file: string, token: string | null): boolean {
   const current = readLock(file);
   return current !== null && current.token === token && current.pid === process.pid;
 }
@@ -102,22 +102,51 @@ export function removeOwnLock(file: string, token: string): void {
   }
 }
 
+/** Another server that has the data folder now. */
+export type Rival = Extract<RunningInstance, { kind: "ours" | "older" | "elsewhere" }>;
+
 /**
- * Write the lock again, so that its age says the server is still there. Not
- * with writeLock: that waits for antivirus to let go of the file, and here
+ * Write the lock again, so that its age says the server is still there.
+ *
+ * When the lock is somebody else's by now, that server is returned: this one
+ * was asleep, or cut off from a shared drive, while the other was started, and
+ * two at once would write over each other's settings. One left behind by a
+ * server that has gone since is replaced.
+ *
+ * Not with writeLock: that waits for antivirus to let go of the file, and here
  * the server would stand still for as long.
  */
-export async function refreshLock(file: string, record: LockRecord): Promise<void> {
-  // Gone, or somebody else's by now: leave it so.
-  if (!record.token || !ownsLock(file, record.token)) return;
+export async function refreshLock(
+  file: string,
+  record: LockRecord,
+  deps: FindDeps & { stopped?: () => boolean } = {}
+): Promise<Rival | null> {
+  const current = readLock(file);
+  const isOwn = current?.token === record.token && current?.pid === record.pid;
+  // At this server's own port there can't be another, whatever the lock says.
+  const samePlace =
+    current?.port === record.port &&
+    current.host === record.host &&
+    (current.computer ?? record.computer) === record.computer;
+  if (current && !isOwn && !samePlace) {
+    const other = await findRunningInstance(file, deps);
+    if (other.kind === "silent") return null; // Busy: asked again next time.
+    if (other.kind !== "none" && other.kind !== "unverified") return other;
+  }
+  // The computer's name is taken anew: a laptop is given another one with
+  // another network, and would later look like another computer.
+  const text = lockText({ ...record, computer: deps.computer ?? os.hostname() });
   const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
   try {
-    await fs.promises.writeFile(tmp, lockText(record), { flag: "wx", mode: 0o600 });
-    await fs.promises.rename(tmp, file);
+    await fs.promises.writeFile(tmp, text, { flag: "wx", mode: 0o600 });
+    // Stopped while that was written: the lock is gone, and has to stay so.
+    if (deps.stopped?.()) fs.rmSync(tmp, { force: true });
+    else fs.renameSync(tmp, file);
   } catch {
     // Next time.
     await fs.promises.rm(tmp, { force: true }).catch(() => {});
   }
+  return null;
 }
 
 export function isProcessAlive(pid: number): boolean {
@@ -138,55 +167,15 @@ export function probeHttp(
   pathname: string,
   timeoutMs: number
 ): Promise<number | null> {
-  return getText(host, port, pathname, timeoutMs).then((r) => (r ? r.status : null));
-}
-
-/**
- * What is at host:port? "silent" is a program that took the connection and
- * has not answered in time, which is what a server does that is busy;
- * "nobody" is a port nothing listens on.
- */
-export type Presence = "answers" | "silent" | "nobody";
-
-export async function presenceAt(
-  host: string,
-  port: number,
-  timeoutMs = 2000
-): Promise<Presence> {
-  if ((await probeHttp(host, port, "/login", timeoutMs)) !== null) return "answers";
-  return new Promise((resolve) => {
-    const socket = net.connect({ host, port });
-    const done = (presence: Presence) => {
-      socket.destroy();
-      resolve(presence);
-    };
-    socket.setTimeout(timeoutMs, () => done("silent"));
-    socket.once("connect", () => done("silent"));
-    socket.once("error", () => done("nobody"));
-  });
-}
-
-/** How long a server that is there but busy is given to answer. */
-const SILENT_PATIENCE_MS = 20_000;
-
-/** As above, with patience for a server that is busy. */
-async function presenceInTime(
-  host: string,
-  port: number,
-  onSilent?: () => void
-): Promise<Presence> {
-  const giveUpAt = Date.now() + SILENT_PATIENCE_MS;
-  for (let first = true; ; first = false) {
-    const presence = await presenceAt(host, port);
-    if (presence !== "silent" || Date.now() >= giveUpAt) return presence;
-    if (first) onSilent?.();
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
+  return getText(host, port, pathname, timeoutMs).then((r) => (r && r.status > 0 ? r.status : null));
 }
 
 const MAX_ANSWER_BYTES = 8192;
 
-/** GET a path and read at most `maxBytes` of the answer. Null on any failure. */
+/**
+ * GET a path and read at most `maxBytes` of the answer. Null on any failure;
+ * status 0 when what came back is not HTTP at all.
+ */
 function getText(
   host: string,
   port: number,
@@ -204,7 +193,9 @@ function getText(
       res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
       res.on("error", () => resolve(null));
     });
-    req.on("error", () => resolve(null));
+    req.on("error", (e: NodeJS.ErrnoException) =>
+      resolve(e.code?.startsWith("HPE_") ? { status: 0, body: "" } : null)
+    );
     req.on("timeout", () => {
       req.destroy();
       resolve(null);
@@ -231,28 +222,77 @@ export function proofMatches(token: string, challenge: string, claimed: unknown)
 }
 
 /**
- * Does the server on host:port know `token`? It is asked for the HMAC of a
- * challenge chosen here, fresh each time, so an answer seen before is no use.
+ * What is at a lock's port:
+ *   "ours"    the server the lock was written for: it knows the lock's token
+ *   "older"   a copy from before tokens, by its sign-in page
+ *   "other"   some other program
+ *   "silent"  something that takes the connection and gives no answer, which
+ *             is what a server does that is busy
+ *   "nobody"  nothing listens there
  */
-export async function verifyInstance(
+export type AtPort = "ours" | "older" | "other" | "silent" | "nobody";
+
+/** How long one request may take: longer than a server is usually busy at a stretch. */
+const ANSWER_TIMEOUT_MS = 5000;
+
+/**
+ * Ask once what is at host:port. With a token, by the HMAC of a challenge
+ * chosen here, fresh each time, so that an answer seen before is no use.
+ * Without one (a lock from 0.2.0 or earlier), by the sign-in page: every
+ * version's names the application. Nothing is ever sent on the strength of
+ * that, it only tells an older copy from some other program.
+ */
+export async function askPort(
   host: string,
   port: number,
-  token: string,
-  timeoutMs = 2000
-): Promise<boolean> {
-  if (!TOKEN_RE.test(token)) return false;
+  token: string | null,
+  timeoutMs = ANSWER_TIMEOUT_MS
+): Promise<AtPort> {
   const challenge = randomBytes(32).toString("hex");
-  const answer = await getText(
-    host,
-    port,
-    `/api/auth/launch-ticket?challenge=${challenge}`,
-    timeoutMs
-  );
-  if (!answer || answer.status !== 200) return false;
+  const answer = token
+    ? await getText(host, port, `/api/auth/launch-ticket?challenge=${challenge}`, timeoutMs)
+    : await getText(host, port, "/login", timeoutMs, 512 * 1024);
+  if (!answer) return (await acceptsConnections(host, port)) ? "silent" : "nobody";
+  // A server that is there and out of order. Not one to start another beside.
+  if (answer.status >= 500) return "silent";
+  if (!token) return answer.status === 200 && answer.body.includes("Open Admin") ? "older" : "other";
   try {
-    return proofMatches(token, challenge, (JSON.parse(answer.body) as { proof?: unknown }).proof);
+    const { proof } = JSON.parse(answer.body) as { proof?: unknown };
+    return answer.status === 200 && proofMatches(token, challenge, proof) ? "ours" : "other";
   } catch {
-    return false;
+    return "other";
+  }
+}
+
+/** Does anything take a connection at host:port, whether or not it answers? */
+function acceptsConnections(host: string, port: number, timeoutMs = 2000): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host, port });
+    const done = (taken: boolean) => {
+      socket.destroy();
+      resolve(taken);
+    };
+    socket.setTimeout(timeoutMs, () => done(true));
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+  });
+}
+
+/** How long a server that is there but busy is given to answer. */
+const SILENT_PATIENCE_MS = 20_000;
+
+/** As askPort, again and again while there is no answer: no answer proves nothing. */
+async function askPatiently(
+  ask: () => Promise<AtPort>,
+  patienceMs: number,
+  onSilent?: () => void
+): Promise<AtPort> {
+  const giveUpAt = Date.now() + patienceMs;
+  for (let first = true; ; first = false) {
+    const found = await ask();
+    if (found !== "silent" || Date.now() >= giveUpAt) return found;
+    if (first) onSilent?.();
+    await new Promise((resolve) => setTimeout(resolve, 200));
   }
 }
 
@@ -283,20 +323,6 @@ export type RunningInstance =
   | { kind: "none" };
 
 /**
- * Does host:port answer with Open Admin's sign-in page? Every version's page
- * names the application. Used only to tell an older copy from some other
- * program; nothing is ever sent on the strength of it.
- */
-export async function looksLikeOpenAdmin(
-  host: string,
-  port: number,
-  timeoutMs = 2000
-): Promise<boolean> {
-  const answer = await getText(host, port, "/login", timeoutMs, 512 * 1024);
-  return answer !== null && answer.status === 200 && answer.body.includes("Open Admin");
-}
-
-/**
  * Is a running copy's version from before `than`? One whose lock doesn't say
  * is: it was started by a launcher that did not note it yet.
  */
@@ -310,10 +336,9 @@ export function isOlderVersion(version: string | null, than: string): boolean {
 
 export interface FindDeps {
   isAlive?: (pid: number) => boolean;
-  probe?: (host: string, port: number) => Promise<Presence>;
-  verify?: (host: string, port: number, token: string) => Promise<boolean>;
-  /** Is what answers there Open Admin's sign-in page? */
-  recognise?: (host: string, port: number) => Promise<boolean>;
+  ask?: (host: string, port: number, token: string | null) => Promise<AtPort>;
+  /** How long a server that gives no answer is asked again. */
+  patienceMs?: number;
   /** Where to reach a server bound to `host` (see address.ts). */
   reach?: (host: string) => string;
   computer?: string;
@@ -321,6 +346,8 @@ export interface FindDeps {
   onSilent?: () => void;
   /** How long ago the lock was last written. */
   lockAgeMs?: (file: string) => number;
+  /** When this computer was started, in milliseconds since the epoch. */
+  bootedAt?: number;
 }
 
 /**
@@ -331,14 +358,50 @@ export interface FindDeps {
 function ageOnItsDrive(file: string): number {
   const written = fs.statSync(file).mtimeMs;
   const probe = `${file}.now-${process.pid}-${randomBytes(3).toString("hex")}`;
+  let now = Date.now();
   try {
     fs.writeFileSync(probe, "", { flag: "wx", mode: 0o600 });
-    return fs.statSync(probe).mtimeMs - written;
+    now = fs.statSync(probe).mtimeMs;
   } catch {
-    return Date.now() - written;
-  } finally {
-    fs.rmSync(probe, { force: true });
+    // By this computer's clock, then.
   }
+  try {
+    fs.rmSync(probe, { force: true });
+  } catch {
+    // Antivirus has it open for a moment. An empty file is all that stays.
+  }
+  return now - written;
+}
+
+/**
+ * Has the lock been written in the last few minutes? A date far in the future
+ * is as old as one in the past: a stick formatted for Windows keeps the local
+ * time without saying which, so another computer reads it hours off.
+ */
+function isFresh(file: string, deps: FindDeps): boolean {
+  try {
+    return Math.abs((deps.lockAgeMs ?? ageOnItsDrive)(file)) < LOCK_FRESH_MS;
+  } catch (e) {
+    // Removed just now: that server has stopped. Anything else tells nothing,
+    // and then it is taken to be there.
+    return (e as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
+
+/** Longer than a clock is put right by, and shorter than a computer stays off. */
+const BOOT_SLACK_MS = 60_000;
+
+/**
+ * Whether a lock was left by a server that is gone, although its process id
+ * and its port are in use: ids are given out again, mostly after a restart,
+ * and other programs take ports too. Asked only when what is there gives no
+ * answer.
+ */
+function isLeftOver(lock: LockRecord, file: string, deps: FindDeps): boolean {
+  // Whoever writes a version here also writes the file again every minute.
+  if (lock.version && !isFresh(file, deps)) return true;
+  const bootedAt = deps.bootedAt ?? Date.now() - os.uptime() * 1000;
+  return Date.parse(lock.startedAt) < bootedAt - BOOT_SLACK_MS;
 }
 
 /**
@@ -351,48 +414,39 @@ export async function findRunningInstance(
   deps: FindDeps = {}
 ): Promise<RunningInstance> {
   const isAlive = deps.isAlive ?? isProcessAlive;
-  const probe =
-    deps.probe ?? ((h: string, p: number) => presenceInTime(h, p, deps.onSilent));
-  const verify = deps.verify ?? ((h: string, p: number, t: string) => verifyInstance(h, p, t));
-  const recognise = deps.recognise ?? ((h: string, p: number) => looksLikeOpenAdmin(h, p));
   const reach = deps.reach ?? ((h: string) => h);
+  const ask = deps.ask ?? ((h: string, p: number, t: string | null) => askPort(h, p, t));
 
   const lock = readLock(lockFile);
   if (!lock) return { kind: "none" };
   const where = { pid: lock.pid, host: lock.host, port: lock.port };
+  const found = (): Promise<AtPort> =>
+    askPatiently(
+      () => ask(reach(lock.host), lock.port, lock.token),
+      deps.patienceMs ?? SILENT_PATIENCE_MS,
+      deps.onSilent
+    );
   if (lock.computer && lock.computer !== (deps.computer ?? os.hostname())) {
     // A laptop can be named after the network it is on: what counts is
     // whether the server itself answers here.
-    if (
-      lock.token &&
-      isAlive(lock.pid) &&
-      (await verify(reach(lock.host), lock.port, lock.token))
-    ) {
+    if (lock.token && isAlive(lock.pid) && (await found()) === "ours") {
       return { kind: "ours", ...where, version: lock.version ?? null };
     }
-    let age = Infinity;
-    try {
-      age = (deps.lockAgeMs ?? ageOnItsDrive)(lockFile);
-    } catch {
-      // Removed just now: it has stopped.
-    }
-    return age < LOCK_FRESH_MS ? { kind: "elsewhere", computer: lock.computer } : { kind: "none" };
+    return isFresh(lockFile, deps) ? { kind: "elsewhere", computer: lock.computer } : { kind: "none" };
   }
   if (!isAlive(lock.pid)) return { kind: "none" };
-  const host = reach(lock.host);
-  const presence = await probe(host, lock.port);
-  if (presence === "nobody") return { kind: "none" };
-  if (presence === "silent") return { kind: "silent", ...where };
-  if (lock.token) {
-    return (await verify(host, lock.port, lock.token))
-      ? { kind: "ours", ...where, version: lock.version ?? null }
-      : { kind: "unverified", ...where };
+  switch (await found()) {
+    case "ours":
+      return { kind: "ours", ...where, version: lock.version ?? null };
+    case "older":
+      return { kind: "older", ...where };
+    case "other":
+      return { kind: "unverified", ...where };
+    case "silent":
+      return isLeftOver(lock, lockFile, deps) ? { kind: "none" } : { kind: "silent", ...where };
+    case "nobody":
+      return { kind: "none" };
   }
-  // No token: the lock was written by a version from before tokens. If its
-  // server is still there, that is an older copy still running.
-  return (await recognise(host, lock.port))
-    ? { kind: "older", ...where }
-    : { kind: "unverified", ...where };
 }
 
 /**
@@ -425,10 +479,17 @@ const NO_SUCH_ADDRESS = new Set([
 /**
  * Why no other port would do either, when that is so: the address is not one
  * of this computer's, or the port is one only an administrator may use. Null
- * when the port is free, or merely taken.
+ * when the port is free, or taken, or set aside: Windows answers "access
+ * denied" for the ports Hyper-V, WSL and Docker reserve, a hundred at a time
+ * and often around 3000, and there the next free one will do.
  */
-export async function hopelessBind(host: string, port: number): Promise<string | null> {
-  const code = await bindProblem(host, port);
+export async function hopelessBind(
+  host: string,
+  port: number,
+  problem: (host: string, port: number) => Promise<string | null> = bindProblem,
+  platform: NodeJS.Platform = process.platform
+): Promise<string | null> {
+  const code = await problem(host, port);
   if (code === null) return null;
   if (NO_SUCH_ADDRESS.has(code)) {
     return (
@@ -437,7 +498,7 @@ export async function hopelessBind(host: string, port: number): Promise<string |
       `from others.`
     );
   }
-  if (code === "EACCES") {
+  if (code === "EACCES" && platform !== "win32" && port < 1024) {
     return (
       `Port ${port} may not be used by an ordinary program on this computer. Pick one ` +
       `above 1023 with --port.`
@@ -445,6 +506,10 @@ export async function hopelessBind(host: string, port: number): Promise<string |
   }
   return null;
 }
+
+/** Is the port one that this computer lets no program have, rather than one in use? */
+export const isPortSetAside = async (host: string, port: number): Promise<boolean> =>
+  (await bindProblem(host, port)) === "EACCES";
 
 /**
  * Is anything listening on address:port, or holding it? Both a connection
@@ -511,27 +576,34 @@ export async function isPortAvailable(
   return true;
 }
 
-/** How many ports above a busy one are tried before giving up. */
+/** How many busy ports above the usual one are tried before giving up. */
 export const PORT_FALLBACK_SPAN = 20;
+/** Ports set aside are passed over, up to this many. They come by the hundred. */
+const MAX_SET_ASIDE = 2000;
 
 /**
- * The first free port in `first .. first + span - 1`, or null when every one
- * is taken.
+ * The first free port from `first` on, or null when `span` in a row were
+ * taken.
  *
  * Someone who double-clicked the executable has no way to act on "start with
  * --port 3001": there is no command line in front of them. When the port they
  * would normally get is busy, the launcher takes the next free one for that
- * run instead. `isFree` is injectable for tests.
+ * run instead. `isFree` and `isSetAside` are injectable for tests.
  */
 export async function findFreePort(
   host: string,
   first: number,
   span: number = PORT_FALLBACK_SPAN,
-  isFree: (host: string, port: number) => Promise<boolean> = isPortAvailable
+  isFree: (host: string, port: number) => Promise<boolean> = isPortAvailable,
+  isSetAside: (host: string, port: number) => Promise<boolean> = isPortSetAside
 ): Promise<number | null> {
-  const last = Math.min(first + span - 1, 65535);
-  for (let port = first; port <= last; port++) {
+  let taken = 0;
+  let setAside = 0;
+  for (let port = first; port <= 65535; port++) {
     if (await isFree(host, port)) return port;
+    if (await isSetAside(host, port)) setAside++;
+    else taken++;
+    if (taken >= span || setAside >= MAX_SET_ASIDE) return null;
   }
   return null;
 }

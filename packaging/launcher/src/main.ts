@@ -22,6 +22,7 @@ import {
   ensureExtracted,
   isExtracted,
   markInUse,
+  oldCopiesInUse,
   payloadHash,
   pruneOtherVersions,
   resetAppCache,
@@ -34,12 +35,15 @@ import {
   hopelessBind,
   isOlderVersion,
   isPortAvailable,
+  isPortSetAside,
   LOCK_REFRESH_MS,
   PORT_FALLBACK_SPAN,
   refreshLock,
   removeOwnLock,
   writeLock,
+  type FindDeps,
   type LockRecord,
+  type Rival,
   type RunningInstance,
 } from "./instance.ts";
 import { acquireLock, LockTimeoutError, type HeldLock, type LockOptions } from "./lock.ts";
@@ -57,6 +61,7 @@ import {
   installShutdown,
   maybeRunAsNode,
   startEmbeddedServer,
+  stopServing,
   waitUntilReady,
 } from "./server.ts";
 import { error, info, initLogFile, logFile, plain, warn } from "./log.ts";
@@ -229,10 +234,16 @@ function unpackFresh(appDir: string): string {
  * it used to stop every start with "Fatal". Called with the application
  * folder's lock held.
  */
-function prepareAppDir(appDir: string, appRoot: string, reset: boolean, mode: CheckMode): string {
+function prepareAppDir(
+  appDir: string,
+  appRoot: string,
+  reset: boolean,
+  mode: CheckMode,
+  spare: readonly string[]
+): string {
   if (reset) {
     info("Clearing extracted application files (--reset-app-cache).");
-    resetAppCache(appRoot);
+    resetAppCache(appRoot, { spare });
   }
   if (isExtracted(appDir)) {
     const thorough = mode === "full" || fullCheckRequested(appDir);
@@ -280,6 +291,113 @@ function notApplied(
   ];
 }
 
+/**
+ * Hand the person over to the copy that is running, or say why nothing can be
+ * started beside it. Returns the exit code, or null when none is running.
+ */
+async function handOver(
+  running: RunningInstance,
+  args: ParsedArgs,
+  password: string,
+  dataDir: string,
+  autoSignIn: boolean,
+  browser: BrowserContext
+): Promise<number | null> {
+  if (running.kind === "none") return null;
+  if (running.kind === "unverified") {
+    warn(
+      `launcher.lock names process ${running.pid} on port ${running.port}, but what ` +
+        `answers there is not the copy of Open Admin that wrote it (another program ` +
+        `has the port). Nothing is sent to it; starting a new copy instead.`
+    );
+    return null;
+  }
+  if (running.kind === "elsewhere") {
+    error(
+      `Open Admin is running on another computer, ${running.computer}, with this same ` +
+        `data folder (${dataDir}). Two at once would write over each other's settings.`
+    );
+    plain(
+      `Close it there first. If it is not running there any more, this will work again ` +
+        `in a few minutes.`
+    );
+    return EXIT_STARTING_ELSEWHERE;
+  }
+  if (running.kind === "silent") {
+    error(
+      `Open Admin is running already (process ${running.pid}, on port ${running.port}), ` +
+        `but does not answer.`
+    );
+    plain(
+      `Give it a moment and try again, or close its window. If process ${running.pid} is ` +
+        `some other program, delete ${path.join(dataDir, "launcher.lock")} and start again.`
+    );
+    return EXIT_STARTING_ELSEWHERE;
+  }
+  if (running.kind === "older" || isOlderVersion(running.version, __APP_VERSION__)) {
+    // Not a second server beside it: both would read and write the same
+    // settings, sign-in configuration and audit log. And not its window
+    // either: whoever started the new version would take it for that.
+    error(
+      `An older version of ${APP_TITLE}${
+        running.kind === "ours" && running.version ? ` (${running.version})` : ""
+      } is still running (process ${running.pid}, at ` +
+        `${browsableUrl(running.host, running.port)}).`
+    );
+    plain("Close its window, then start this one again.");
+    return EXIT_OLDER_COPY_RUNNING;
+  }
+
+  // "Ours": the server proved it knows the token in the lock file. Only then
+  // is the saved password sent anywhere.
+  const url = browsableUrl(running.host, running.port);
+  info(`Already running at ${url}${args.noBrowser ? "." : " - opening it."}`);
+  if (running.version !== __APP_VERSION__) {
+    info(`It is version ${running.version}, newer than this one (${__APP_VERSION__}).`);
+  }
+  const dropped = notApplied(args, running, password);
+  if (dropped.length > 0) {
+    warn(
+      `It was started before, so ${dropped.join(" and ")} had no effect. Close its ` +
+        `window first, then start it again with ${dropped.length === 1 ? "that" : "those"}.`
+    );
+  }
+  if (!args.noBrowser) {
+    // The other copy is the server; this one can still vouch for the person
+    // with the saved password, so a second double-click also lands signed in.
+    await openSignedIn(
+      running.host,
+      running.port,
+      password,
+      autoSignIn && isLoopbackHost(running.host),
+      browser
+    );
+  }
+  return dropped.length > 0 ? EXIT_NOT_APPLIED : EXIT_OK;
+}
+
+/** Another server has the data folder now. Stop, and say why. */
+async function stepAside(rival: Rival, dataDir: string): Promise<never> {
+  stopServing();
+  error(
+    rival.kind === "elsewhere"
+      ? `Open Admin was started on another computer, ${rival.computer}, and that one has ` +
+          `this data folder now (${dataDir}).`
+      : `Another copy of Open Admin (process ${rival.pid}) has this data folder now (${dataDir}).`
+  );
+  plain("This one has stopped, because two at once would write over each other's settings.");
+  return finish(EXIT_STARTING_ELSEWHERE, userArgs.length, "has stopped");
+}
+
+/** The lock file as it is, to see whether anybody has written it since. */
+function lockAsItIs(lockFile: string): string | null {
+  try {
+    return `${fs.statSync(lockFile).mtimeMs} ${fs.readFileSync(lockFile, "utf-8")}`;
+  } catch {
+    return null;
+  }
+}
+
 interface StartedServer {
   host: string;
   port: number;
@@ -288,6 +406,8 @@ interface StartedServer {
   configFile: string;
   appDir: string;
   running: RunningInstance;
+  /** Unpacked copies that hold something nobody has brought over. */
+  keep: readonly string[];
 }
 
 /**
@@ -319,83 +439,15 @@ async function startUnderLock(
   }
 
   // Someone already started it: hand them the window rather than a port clash.
-  // "Ours" means the server proved it knows the token in the lock file; only
-  // then is the saved password sent anywhere.
-  const running = await findRunningInstance(lockFile, {
+  const look: FindDeps = {
     reach: reachableHost,
     onSilent: () => info("Open Admin is running already, and busy; waiting for it to answer ..."),
-  });
-  const olderVersion =
-    running.kind === "ours" && isOlderVersion(running.version, __APP_VERSION__);
-  if (running.kind === "ours" && !olderVersion) {
-    const url = browsableUrl(running.host, running.port);
-    info(`Already running at ${url}${args.noBrowser ? "." : " - opening it."}`);
-    const password = process.env.APP_PASSWORD ?? stored.password ?? args.password ?? "";
-    if (running.version !== __APP_VERSION__) {
-      info(`It is version ${running.version}, newer than this one (${__APP_VERSION__}).`);
-    }
-    const dropped = notApplied(args, running, password);
-    if (dropped.length > 0) {
-      warn(
-        `It was started before, so ${dropped.join(" and ")} had no effect. Close its ` +
-          `window first, then start it again with ${dropped.length === 1 ? "that" : "those"}.`
-      );
-    }
-    if (!args.noBrowser) {
-      // The other copy is the server; this one can still vouch for the person
-      // with the saved password, so a second double-click also lands signed in.
-      await openSignedIn(
-        running.host,
-        running.port,
-        password,
-        autoSignIn && isLoopbackHost(running.host),
-        browser
-      );
-    }
-    return dropped.length > 0 ? EXIT_NOT_APPLIED : EXIT_OK;
-  }
-  if (running.kind === "elsewhere") {
-    error(
-      `Open Admin is running on another computer, ${running.computer}, with this same ` +
-        `data folder (${paths.dataDir}). Two at once would write over each other's settings.`
-    );
-    plain(
-      `Close it there first. If it is not running there any more, this will work again ` +
-        `in a few minutes.`
-    );
-    return EXIT_STARTING_ELSEWHERE;
-  }
-  if (running.kind === "silent") {
-    error(
-      `Open Admin is running already (process ${running.pid}, on port ${running.port}), ` +
-        `but does not answer.`
-    );
-    plain(
-      `Give it a moment and try again, or close its window. If process ${running.pid} is ` +
-        `some other program, delete ${lockFile} and start again.`
-    );
-    return EXIT_STARTING_ELSEWHERE;
-  }
-  if (running.kind === "older" || (running.kind === "ours" && olderVersion)) {
-    // Not a second server beside it: both would read and write the same
-    // settings, sign-in configuration and audit log. And not its window
-    // either: whoever started the new version would take it for that.
-    error(
-      `An older version of ${APP_TITLE}${
-        running.kind === "ours" && running.version ? ` (${running.version})` : ""
-      } is still running (process ${running.pid}, at ` +
-        `${browsableUrl(running.host, running.port)}).`
-    );
-    plain("Close its window, then start this one again.");
-    return EXIT_OLDER_COPY_RUNNING;
-  }
-  if (running.kind === "unverified") {
-    warn(
-      `launcher.lock names process ${running.pid} on port ${running.port}, but what ` +
-        `answers there is not the copy of Open Admin that wrote it (another program ` +
-        `has the port). Nothing is sent to it; starting a new copy instead.`
-    );
-  }
+  };
+  const lockBefore = lockAsItIs(lockFile);
+  const running = await findRunningInstance(lockFile, look);
+  const knownPassword = process.env.APP_PASSWORD ?? stored.password ?? args.password ?? "";
+  const over = await handOver(running, args, knownPassword, paths.dataDir, autoSignIn, browser);
+  if (over !== null) return over;
 
   // Before anything that could ask a question: nobody should be made to choose
   // a password only to be told afterwards that the port was taken.
@@ -413,24 +465,35 @@ async function startUnderLock(
     return EXIT_PORT_BUSY;
   }
   if (!(await isPortAvailable(host, preferredPort))) {
+    const setAside = await isPortSetAside(host, preferredPort);
     if (args.port !== null) {
       error(
-        `Port ${preferredPort} on ${host} is already in use by another program. ` +
-          `Pick a different --port, or leave the flag off to use the next free one.`
+        setAside
+          ? `This computer does not let port ${preferredPort} on ${host} be used: its system ` +
+              `has set it aside (on Windows, Hyper-V, WSL and Docker do that), or another ` +
+              `program holds it. Pick a different --port, or leave the flag off to use the ` +
+              `next free one.`
+          : `Port ${preferredPort} on ${host} is already in use by another program. ` +
+              `Pick a different --port, or leave the flag off to use the next free one.`
       );
       return EXIT_PORT_BUSY;
     }
     const fallback = await findFreePort(host, preferredPort + 1);
     if (fallback === null) {
       error(
-        `Ports ${preferredPort} to ${preferredPort + PORT_FALLBACK_SPAN} on ${host} are all ` +
-          `in use by other programs. Close one of them and start again.`
+        setAside
+          ? `This computer does not let port ${preferredPort} on ${host} be used, nor any ` +
+              `after it that was tried. Security software can do that. Allow this program ` +
+              `there, or pick another port with --port.`
+          : `Ports ${preferredPort} to ${preferredPort + PORT_FALLBACK_SPAN} on ${host} are all ` +
+              `in use by other programs. Close one of them and start again.`
       );
       return EXIT_PORT_BUSY;
     }
     warn(
-      `Port ${preferredPort} is in use by another program, so this run uses ` +
-        `port ${fallback} instead.`
+      `Port ${preferredPort} is ${
+        setAside ? "set aside by this computer's system" : "in use by another program"
+      }, so this run uses port ${fallback} instead.`
     );
     if (fs.existsSync(process.env.SSO_CONFIG_PATH ?? path.join(paths.dataDir, "sso.json"))) {
       warn(
@@ -479,14 +542,20 @@ async function startUnderLock(
   // able to write where the application is unpacked: check every file.
   const checkMode: CheckMode = paths.defaultRoot ? "quick" : "full";
   let appDir: string;
+  let keep: readonly string[] = [];
   let noLongerInUse = (): void => {};
   try {
+    const inUse = args.resetAppCache ? await oldCopiesInUse(paths.appRoot) : [];
     appDir = await withAppLock(paths.appRoot, () => {
       // Before anything there is deleted.
-      for (const { name, target } of rescueFromOldCopies(paths.appRoot, settingsFrom.anchored)) {
-        info(`${name}: brought what the previous version kept in its own folder to ${target}.`);
-      }
-      const ready = prepareAppDir(wantedAppDir, paths.appRoot, args.resetAppCache, checkMode);
+      const rescue = rescueFromOldCopies(paths.appRoot, settingsFrom.anchored, paths.dataDir);
+      for (const note of rescue.notes) info(note);
+      for (const problem of rescue.problems) warn(problem);
+      keep = rescue.keep;
+      const ready = prepareAppDir(wantedAppDir, paths.appRoot, args.resetAppCache, checkMode, [
+        ...keep,
+        ...inUse,
+      ]);
       noLongerInUse = markInUse(ready);
       return ready;
     });
@@ -512,7 +581,9 @@ async function startUnderLock(
   const instanceToken = generateInstanceToken();
 
   // Register cleanup before the server can install handlers of its own.
+  let stopped = false;
   installShutdown(() => {
+    stopped = true;
     removeOwnLock(lockFile, instanceToken);
     noLongerInUse();
   });
@@ -575,6 +646,18 @@ async function startUnderLock(
   }
   ready = true;
 
+  // On a shared drive another computer may have been starting at the same
+  // time. startup.lock does not keep those two apart: it goes by process ids,
+  // which mean nothing on another computer.
+  if (lockAsItIs(lockFile) !== lockBefore) {
+    const meanwhile = await findRunningInstance(lockFile, look);
+    if (meanwhile.kind !== "none" && meanwhile.kind !== "unverified") {
+      stopServing();
+      const code = await handOver(meanwhile, args, config.password, paths.dataDir, autoSignIn, browser);
+      return code ?? EXIT_STARTING_ELSEWHERE;
+    }
+  }
+
   const lock: LockRecord = {
     pid: process.pid,
     port,
@@ -585,7 +668,13 @@ async function startUnderLock(
     version: __APP_VERSION__,
   };
   writeLock(lockFile, lock);
-  setInterval(() => void refreshLock(lockFile, lock), LOCK_REFRESH_MS).unref();
+  const keeping = setInterval(async () => {
+    const rival = await refreshLock(lockFile, lock, { reach: reachableHost, stopped: () => stopped });
+    if (!rival || stopped) return;
+    clearInterval(keeping);
+    await stepAside(rival, paths.dataDir);
+  }, LOCK_REFRESH_MS);
+  keeping.unref();
 
   return {
     host,
@@ -595,6 +684,7 @@ async function startUnderLock(
     configFile,
     appDir,
     running,
+    keep,
   };
 }
 
@@ -642,12 +732,10 @@ async function run(userArgs: string[]): Promise<number | null> {
     );
   }
 
-  if (paths.overruledDataDir) {
-    warn(
-      `OPEN_ADMIN_DATA_DIR (${paths.overruledDataDir}) is not used, because ` +
-        `${args.dataDir ? "--data-dir" : "--root"} says otherwise.${
-          args.dataDir ? "" : " Add --data-dir to keep the data there."
-        }`
+  if (args.root && paths.dataDirFromEnv) {
+    info(
+      "The data is kept there, and not under --root, because OPEN_ADMIN_DATA_DIR says so. " +
+        "To keep it anywhere else for this run, add --data-dir."
     );
   }
 
@@ -664,12 +752,7 @@ async function run(userArgs: string[]): Promise<number | null> {
     );
   }
 
-  const anchored = anchorPathSettings(
-    process.env,
-    fromEnvFile.applied,
-    paths.dataDir,
-    process.cwd()
-  );
+  const anchored = anchorPathSettings(process.env, paths.dataDir, paths.appRoot);
   for (const { name, relative, target } of anchored) {
     info(`${name}: "${relative}" is taken as ${target}`);
   }
@@ -764,9 +847,10 @@ async function run(userArgs: string[]): Promise<number | null> {
   // prove itself may be an older version still running from its own folder.
   if (started.running.kind !== "unverified") {
     try {
+      const spare = [...started.keep, ...(await oldCopiesInUse(paths.appRoot))];
       const pruned = await withAppLock(
         paths.appRoot,
-        () => pruneOtherVersions(paths.appRoot, started.appDir),
+        () => pruneOtherVersions(paths.appRoot, started.appDir, { spare }),
         { waitMs: 0, onWait: () => {} }
       );
       if (pruned.length > 0) info(`Removed ${pruned.length} older application copies.`);
@@ -788,7 +872,11 @@ function describe(e: unknown): string {
  * on Windows, the console window is about to vanish along with the only copy
  * of the explanation, so wait for a key first (see window.ts).
  */
-async function finish(code: number, userArgCount: number): Promise<never> {
+async function finish(
+  code: number,
+  userArgCount: number,
+  what = "could not start"
+): Promise<never> {
   const hold = shouldHoldWindow({
     platform: process.platform,
     packaged: isSea(),
@@ -800,7 +888,7 @@ async function finish(code: number, userArgCount: number): Promise<never> {
   if (hold) {
     const log = logFile();
     plain("");
-    plain(`${APP_TITLE} could not start. The reason is shown above.`);
+    plain(`${APP_TITLE} ${what}. The reason is shown above.`);
     if (log) plain(`A copy is saved in ${log}`);
     plain("");
     plain("Press any key to close this window.");

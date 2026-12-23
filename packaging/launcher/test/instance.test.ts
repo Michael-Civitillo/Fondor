@@ -5,9 +5,12 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { after, describe, it } from "node:test";
+import { after, describe, it, mock } from "node:test";
 import {
+  askPort,
+  type AtPort,
   expectedProof,
+  type FindDeps,
   findFreePort,
   findRunningInstance,
   generateInstanceToken,
@@ -21,12 +24,10 @@ import {
   type LockRecord,
   otherLoopbacks,
   PORT_FALLBACK_SPAN,
-  presenceAt,
   proofMatches,
   readLock,
   refreshLock,
   removeOwnLock,
-  verifyInstance,
   writeLock,
 } from "../src/instance.ts";
 
@@ -146,18 +147,18 @@ describe("launcher.lock", () => {
   });
 });
 
-describe("verifyInstance", () => {
+describe("askPort", () => {
   it("accepts a server that knows the token, with a fresh challenge every time", async () => {
     const token = generateInstanceToken();
     const seen: string[] = [];
     const app = await listen(fakeApp(token, seen));
     try {
-      assert.equal(await verifyInstance("127.0.0.1", app.port, token), true);
-      assert.equal(await verifyInstance("127.0.0.1", app.port, token), true);
-      const challenges = seen.map((s) => s.match(/challenge=([0-9a-f]+)/)?.[1]);
+      assert.equal(await askPort("127.0.0.1", app.port, token), "ours");
+      assert.equal(await askPort("127.0.0.1", app.port, token), "ours");
+      const challenges = seen.map((s) => new URL(s.split(" ")[1], "http://x").searchParams.get("challenge"));
       assert.equal(challenges.length, 2);
-      assert.match(challenges[0] ?? "", /^[0-9a-f]{64}$/);
       assert.notEqual(challenges[0], challenges[1]);
+      for (const c of challenges) assert.match(c ?? "", /^[0-9a-f]{64}$/);
     } finally {
       await app.close();
     }
@@ -165,115 +166,123 @@ describe("verifyInstance", () => {
 
   it("refuses a server that answers with another token's proof, a 404 or junk", async () => {
     const token = generateInstanceToken();
+    const junk = (body: string): http.RequestListener => (_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(body);
+    };
     for (const handler of [
       fakeApp(generateInstanceToken()),
       fakeApp(null),
-      (_req: http.IncomingMessage, res: http.ServerResponse) => res.end("<html>hello</html>"),
-      (_req: http.IncomingMessage, res: http.ServerResponse) => res.end('{"proof":"' + "0".repeat(64) + '"}'),
+      junk("not json"),
+      junk("null"),
+      junk('{"proof":true}'),
     ]) {
       const app = await listen(handler);
       try {
-        assert.equal(await verifyInstance("127.0.0.1", app.port, token), false);
+        assert.equal(await askPort("127.0.0.1", app.port, token), "other");
       } finally {
         await app.close();
       }
     }
   });
 
-  it("asks nothing when it has no valid token to check against", async () => {
-    const seen: string[] = [];
-    const app = await listen(fakeApp(null, seen));
-    try {
-      assert.equal(await verifyInstance("127.0.0.1", app.port, "short"), false);
-      assert.deepEqual(seen, []);
-    } finally {
-      await app.close();
-    }
+  it("knows a copy from before tokens by its sign-in page", async () => {
+    const page = (title: string): http.RequestListener => (req, res) => {
+      res.writeHead(req.url === "/login" ? 200 : 404, { "content-type": "text/html" });
+      res.end(`<html><head><title>${title}</title></head></html>`);
+    };
+    const old = await listen(page("Google Workspace Open Admin"));
+    const other = await listen(page("Some other dev server"));
+    assert.equal(await askPort("127.0.0.1", old.port, null), "older");
+    assert.equal(await askPort("127.0.0.1", other.port, null), "other");
+    await old.close();
+    await other.close();
+  });
+
+  it("tells a server that gives no answer, or a broken one, from nobody being there", async () => {
+    const token = generateInstanceToken();
+    const quiet = net.createServer((socket) => socket.resume());
+    await new Promise<void>((resolve) => quiet.listen(0, "127.0.0.1", resolve));
+    const { port } = quiet.address() as net.AddressInfo;
+    assert.equal(await askPort("127.0.0.1", port, token, 200), "silent");
+    await new Promise((resolve) => quiet.close(resolve));
+    assert.equal(await askPort("127.0.0.1", port, token, 200), "nobody");
+    const broken = await listen((_req, res) => {
+      res.writeHead(500);
+      res.end("Internal Server Error");
+    });
+    assert.equal(await askPort("127.0.0.1", broken.port, token), "silent");
+    await broken.close();
+    // No web server at all, so not one of ours that is busy.
+    const greeter = net.createServer((socket) => {
+      socket.on("error", () => {}).resume().end("220 mail.example.com ESMTP\r\n");
+    });
+    await new Promise<void>((resolve) => greeter.listen(0, "127.0.0.1", resolve));
+    assert.equal(await askPort("127.0.0.1", (greeter.address() as net.AddressInfo).port, token), "other");
+    await new Promise((resolve) => greeter.close(resolve));
   });
 });
 
 describe("findRunningInstance", () => {
+  const token = generateInstanceToken();
   const lockAt = (name: string, rec: Partial<LockRecord>) => {
     const file = path.join(tmpRoot, name);
-    fs.writeFileSync(file, JSON.stringify(rec));
+    fs.writeFileSync(file, JSON.stringify({ pid: 1234, port: 3000, host: "127.0.0.1", token, ...rec }));
     return file;
   };
-  const ok = { probe: async () => "answers" as const };
+  const where = { pid: 1234, host: "127.0.0.1", port: 3000 };
+  /** A live process, with this at its port. */
+  const finds = (...found: AtPort[]): FindDeps => ({
+    isAlive: () => true,
+    patienceMs: 0,
+    ask: async () => (found.length > 1 ? found.shift()! : found[0]),
+  });
 
   it("finds nothing without a lock, with a dead process, or when nothing answers", async () => {
     assert.deepEqual(await findRunningInstance(path.join(tmpRoot, "absent.lock")), { kind: "none" });
-    const file = lockAt("dead.lock", { pid: 1234, port: 3000, token: generateInstanceToken() });
-    assert.deepEqual(
-      await findRunningInstance(file, { ...ok, isAlive: () => false }),
-      { kind: "none" }
-    );
-    assert.deepEqual(
-      await findRunningInstance(file, { isAlive: () => true, probe: async () => "nobody" as const }),
-      { kind: "none" }
-    );
+    const file = lockAt("dead.lock", {});
+    assert.deepEqual(await findRunningInstance(file, { ...finds("ours"), isAlive: () => false }), { kind: "none" });
+    assert.deepEqual(await findRunningInstance(file, finds("nobody")), { kind: "none" });
   });
 
-  it("calls it ours only when the server proves it knows the lock's token", async () => {
-    const token = generateInstanceToken();
-    const file = lockAt("ours.lock", { pid: 1234, port: 3000, host: "127.0.0.1", token });
-    const asked: string[] = [];
-    const found = await findRunningInstance(file, {
-      ...ok,
-      isAlive: () => true,
-      verify: async (_h, _p, t) => {
+  it("goes by what the lock's port turns out to be", async () => {
+    const file = lockAt("kinds.lock", { version: "1.2.3" });
+    assert.deepEqual(await findRunningInstance(file, finds("ours")), { kind: "ours", ...where, version: "1.2.3" });
+    assert.deepEqual(await findRunningInstance(file, finds("other")), { kind: "unverified", ...where });
+    const old = lockAt("old-version.lock", { token: null });
+    const asked: unknown[] = [];
+    const deps: FindDeps = {
+      ...finds("older"),
+      ask: async (_h, _p, t) => {
         asked.push(t);
-        return true;
+        return "older";
       },
-    });
-    assert.deepEqual(found, { kind: "ours", pid: 1234, host: "127.0.0.1", port: 3000, version: null });
-    assert.deepEqual(asked, [token]);
+    };
+    assert.deepEqual(await findRunningInstance(old, deps), { kind: "older", ...where });
+    assert.deepEqual(asked, [null]);
   });
 
-  it("does not trust a live process whose port fails the proof, or a lock with no token", async () => {
-    const withToken = lockAt("foreign.lock", { pid: 1234, port: 3000, token: generateInstanceToken() });
-    assert.equal(
-      (await findRunningInstance(withToken, { ...ok, isAlive: () => true, verify: async () => false })).kind,
-      "unverified"
-    );
-    let verified = false;
-    const old = lockAt("old-version.lock", { pid: 1234, port: 3000 });
-    const found = await findRunningInstance(old, {
-      ...ok,
-      isAlive: () => true,
-      verify: async () => (verified = true),
-      recognise: async () => false,
-    });
-    assert.deepEqual(found, { kind: "unverified", pid: 1234, host: "127.0.0.1", port: 3000 });
-    assert.equal(verified, false, "a lock without a token must not even be checked");
+  it("gives a busy server time, and never takes silence for another program", async () => {
+    const file = lockAt("busy.lock", { version: "1.2.3" });
+    let told = 0;
+    const waiting = { patienceMs: 5000, onSilent: () => told++ };
+    const found = await findRunningInstance(file, { ...finds("silent", "silent", "ours"), ...waiting });
+    assert.equal(found.kind, "ours");
+    assert.equal(told, 1);
+    assert.deepEqual(await findRunningInstance(file, finds("silent")), { kind: "silent", ...where });
   });
 
-  it("tells an older copy that is still running from some other program", async () => {
-    // A lock from before tokens, its process alive, and Open Admin's own
-    // sign-in page on its port: an older version, still open.
-    const seen: string[] = [];
-    const oldCopy = await listen((req, res) => {
-      seen.push(`${req.method} ${req.url}`);
-      res.writeHead(req.url === "/login" ? 200 : 404, { "content-type": "text/html" });
-      res.end("<html><head><title>Google Workspace Open Admin</title></head><body>Sign in</body></html>");
-    });
-    const other = await listen((req, res) => {
-      res.writeHead(200, { "content-type": "text/html" });
-      res.end("<html><title>Some other dev server</title></html>");
-    });
-    try {
-      const lock = (port: number) => lockAt(`older-${port}.lock`, { pid: process.pid, port, host: "127.0.0.1" });
-      assert.deepEqual(await findRunningInstance(lock(oldCopy.port)), {
-        kind: "older",
-        pid: process.pid,
-        host: "127.0.0.1",
-        port: oldCopy.port,
-      });
-      assert.ok(seen.every((s) => s.startsWith("GET ")), `sent more than reads: ${seen.join(", ")}`);
-      assert.equal((await findRunningInstance(lock(other.port))).kind, "unverified");
-    } finally {
-      await oldCopy.close();
-      await other.close();
-    }
+  it("does not wait for ever for a lock whose process id and port others have now", async () => {
+    // Every version that notes itself in the lock writes it again each minute.
+    const left = lockAt("left-over.lock", { version: "1.2.3" });
+    const old = new Date(Date.now() - 5 * LOCK_REFRESH_MS);
+    fs.utimesSync(left, old, old);
+    assert.equal((await findRunningInstance(left, finds("silent"))).kind, "none");
+    // One that doesn't, from before this computer was last started.
+    const startedAt = new Date(Date.now() - 3600_000).toISOString();
+    const before = lockAt("before-boot.lock", { startedAt });
+    assert.equal((await findRunningInstance(before, { ...finds("silent"), bootedAt: Date.now() - 60_000 })).kind, "none");
+    assert.equal((await findRunningInstance(before, { ...finds("silent"), bootedAt: Date.now() - 7200_000 })).kind, "silent");
   });
 
   it("with a stale lock naming a live process, never takes another program for itself", async () => {
@@ -282,86 +291,73 @@ describe("findRunningInstance", () => {
     const seen: string[] = [];
     const other = await listen(fakeApp(null, seen));
     try {
-      const file = lockAt("stale.lock", {
-        pid: process.pid,
-        port: other.port,
-        host: "127.0.0.1",
-        token: generateInstanceToken(),
-      });
-      const found = await findRunningInstance(file);
-      assert.equal(found.kind, "unverified");
-      assert.ok(seen.every((s) => s.startsWith("GET ")), `sent more than probes: ${seen.join(", ")}`);
+      const file = lockAt("stale.lock", { pid: process.pid, port: other.port });
+      assert.equal((await findRunningInstance(file)).kind, "unverified");
+      assert.ok(seen.every((s) => s.startsWith("GET ")), `sent more than reads: ${seen.join(", ")}`);
     } finally {
       await other.close();
     }
   });
 
-  it("recognises the real thing end to end", async () => {
-    const token = generateInstanceToken();
-    const app = await listen(fakeApp(token));
+  it("recognises the real thing end to end, also when it is busy at first", async () => {
+    let busy = true;
+    const app = fakeApp(token);
+    const held: Array<() => void> = [];
+    const server = await listen((req, res) => (busy ? void held.push(() => app(req, res)) : app(req, res)));
+    setTimeout(() => {
+      busy = false;
+      held.forEach((answer) => answer());
+    }, 300);
     try {
-      const file = lockAt("real.lock", {
-        pid: process.pid,
-        port: app.port,
-        host: "127.0.0.1",
-        token,
-        computer: os.hostname(),
-        version: "1.2.3",
-      });
+      const file = lockAt("real.lock", { pid: process.pid, port: server.port, computer: os.hostname(), version: "1.2.3" });
       assert.deepEqual(await findRunningInstance(file), {
         kind: "ours",
         pid: process.pid,
         host: "127.0.0.1",
-        port: app.port,
+        port: server.port,
         version: "1.2.3",
       });
     } finally {
-      await app.close();
+      await server.close();
     }
   });
-});
 
-describe("a server that can't be asked", () => {
-  const lock = (name: string, rec: Partial<LockRecord>) => {
-    const file = path.join(tmpRoot, name);
-    fs.writeFileSync(file, JSON.stringify({ pid: 1234, port: 3000, host: "127.0.0.1", ...rec }));
-    return file;
-  };
-  const token = generateInstanceToken();
+  describe("with a lock from another computer", () => {
+    const here = { computer: "back-office", isAlive: () => false };
 
-  it("is left alone when it is on another computer and has lately been there", async () => {
-    const file = lock("shared.lock", { token, computer: "front-desk" });
-    const elsewhere = { computer: "back-office", isAlive: () => false, verify: async () => false };
-    assert.deepEqual(await findRunningInstance(file, elsewhere), { kind: "elsewhere", computer: "front-desk" });
-    assert.deepEqual(fs.readdirSync(tmpRoot).filter((n) => n.startsWith("shared.lock.")), []);
-    // Not written for a while: it was switched off, or lost the drive.
-    const old = new Date(Date.now() - 5 * LOCK_REFRESH_MS);
-    fs.utimesSync(file, old, old);
-    assert.equal((await findRunningInstance(file, elsewhere)).kind, "none");
-  });
+    it("leaves it alone when it has lately been written", async () => {
+      const file = lockAt("shared.lock", { computer: "front-desk" });
+      assert.deepEqual(await findRunningInstance(file, here), { kind: "elsewhere", computer: "front-desk" });
+      assert.deepEqual(fs.readdirSync(tmpRoot).filter((n) => n.startsWith("shared.lock.")), []);
+    });
 
-  it("is this one when the computer has only been renamed", async () => {
-    const file = lock("renamed.lock", { token, computer: "laptop.home", version: "1.0.0" });
-    const found = await findRunningInstance(file, { computer: "laptop.office", isAlive: () => true, verify: async () => true });
-    assert.deepEqual(found, { kind: "ours", pid: 1234, host: "127.0.0.1", port: 3000, version: "1.0.0" });
-  });
+    it("takes one from hours ago, or hours ahead, for left over", async () => {
+      const file = lockAt("old-shared.lock", { computer: "front-desk" });
+      for (const minutes of [-10, 10, 120]) {
+        const when = new Date(Date.now() + minutes * 60_000);
+        fs.utimesSync(file, when, when);
+        assert.equal((await findRunningInstance(file, here)).kind, "none", `${minutes} minutes from now`);
+      }
+    });
 
-  it("is reported, not started beside, while it holds the port and says nothing", async () => {
-    const file = lock("busy.lock", { token });
-    const found = await findRunningInstance(file, { isAlive: () => true, probe: async () => "silent" });
-    assert.deepEqual(found, { kind: "silent", pid: 1234, host: "127.0.0.1", port: 3000 });
-  });
+    it("leaves it alone when its age can't be told, or the file made to tell it can't go", async () => {
+      const file = lockAt("odd-shared.lock", { computer: "front-desk" });
+      const fails = (code: string) => () => {
+        throw Object.assign(new Error(code), { code });
+      };
+      assert.equal((await findRunningInstance(file, { ...here, lockAgeMs: fails("EIO") })).kind, "elsewhere");
+      assert.equal((await findRunningInstance(file, { ...here, lockAgeMs: fails("ENOENT") })).kind, "none");
+      const held = mock.method(fs, "rmSync", fails("EBUSY"));
+      const found = await findRunningInstance(file, here);
+      held.mock.restore();
+      assert.equal(found.kind, "elsewhere");
+    });
 
-  it("tells silence from nobody being there", async () => {
-    const quiet = net.createServer((socket) => socket.resume());
-    await new Promise<void>((resolve) => quiet.listen(0, "127.0.0.1", resolve));
-    const { port } = quiet.address() as net.AddressInfo;
-    assert.equal(await presenceAt("127.0.0.1", port, 200), "silent");
-    await new Promise((resolve) => quiet.close(resolve));
-    assert.equal(await presenceAt("127.0.0.1", port, 200), "nobody");
-    const app = await listen(fakeApp(null));
-    assert.equal(await presenceAt("127.0.0.1", app.port), "answers");
-    await app.close();
+    it("knows its own when the computer has only been renamed", async () => {
+      const file = lockAt("renamed.lock", { computer: "laptop.home", version: "1.0.0" });
+      const found = await findRunningInstance(file, { ...finds("silent", "ours"), patienceMs: 5000, computer: "laptop.office" });
+      assert.deepEqual(found, { kind: "ours", ...where, version: "1.0.0" });
+    });
   });
 });
 
@@ -376,21 +372,74 @@ describe("isOlderVersion", () => {
 });
 
 describe("refreshLock", () => {
-  it("keeps its own lock fresh, and nobody else's", async () => {
-    const file = path.join(tmpRoot, "refresh.lock");
-    const mine: LockRecord = { pid: process.pid, port: 1, host: "h", startedAt: "", token: generateInstanceToken() };
-    const age = () => Date.now() - fs.statSync(file).mtimeMs;
-    const makeOld = () => fs.utimesSync(file, new Date(0), new Date(0));
-    writeLock(file, mine);
-    makeOld();
-    await refreshLock(file, mine);
-    assert.ok(age() < 60_000);
-    makeOld();
-    await refreshLock(file, { ...mine, token: generateInstanceToken() });
-    assert.ok(age() > 60_000, "another copy's lock was written over");
-    fs.rmSync(file);
-    await refreshLock(file, mine);
-    assert.equal(fs.existsSync(file), false, "a lock that was removed came back");
+  const mine: LockRecord = {
+    pid: process.pid,
+    port: 1,
+    host: "127.0.0.1",
+    startedAt: new Date().toISOString(),
+    token: generateInstanceToken(),
+    computer: "here",
+    version: "1.0.0",
+  };
+  const other: LockRecord = { ...mine, pid: 4242, port: 2, token: generateInstanceToken() };
+  const setUp = (name: string, record: LockRecord | null) => {
+    const file = path.join(tmpRoot, `refresh-${name}.lock`);
+    if (record) fs.writeFileSync(file, JSON.stringify(record));
+    return file;
+  };
+  const deps = (found: AtPort, alive = true): FindDeps => ({
+    computer: "here",
+    isAlive: () => alive,
+    ask: async () => found,
+    patienceMs: 0,
+  });
+
+  it("keeps its own lock fresh, under the name the computer has now", async () => {
+    const file = setUp("own", mine);
+    fs.utimesSync(file, new Date(0), new Date(0));
+    assert.equal(await refreshLock(file, mine, { computer: "here.office" }), null);
+    assert.ok(Date.now() - fs.statSync(file).mtimeMs < 60_000);
+    assert.deepEqual(readLock(file), { ...mine, computer: "here.office" });
+    assert.deepEqual(fs.readdirSync(tmpRoot).filter((n) => n.startsWith("refresh-own.lock.")), []);
+  });
+
+  it("says who has the data folder now, and leaves that lock alone", async () => {
+    const taken = setUp("taken", other);
+    assert.deepEqual(await refreshLock(taken, mine, deps("ours")), {
+      kind: "ours",
+      pid: 4242,
+      host: "127.0.0.1",
+      port: 2,
+      version: "1.0.0",
+    });
+    assert.deepEqual(readLock(taken), other);
+    const elsewhere = setUp("elsewhere", { ...other, computer: "there" });
+    assert.deepEqual(await refreshLock(elsewhere, mine, deps("nobody", false)), { kind: "elsewhere", computer: "there" });
+    assert.equal(readLock(elsewhere)?.computer, "there");
+    // Busy: neither one nor the other yet.
+    const busy = setUp("busy", other);
+    assert.equal(await refreshLock(busy, mine, deps("silent")), null);
+    assert.equal(readLock(busy)?.pid, 4242);
+  });
+
+  it("takes back the lock of a server that is gone, and one that was deleted", async () => {
+    for (const [name, left, found] of [
+      ["dead", other, deps("nobody", false)],
+      ["reused", other, deps("other")],
+      // This server has that port: whoever is meant is not there any more.
+      ["same-port", { ...other, port: mine.port }, deps("older")],
+      ["deleted", null, deps("nobody", false)],
+    ] as const) {
+      const file = setUp(name, left);
+      assert.equal(await refreshLock(file, mine, found), null, name);
+      assert.equal(readLock(file)?.token, mine.token, name);
+    }
+  });
+
+  it("does not bring the lock back once the server is stopping", async () => {
+    const file = setUp("stopping", null);
+    await refreshLock(file, mine, { ...deps("nobody"), stopped: () => true });
+    assert.deepEqual(fs.readdirSync(tmpRoot).filter((n) => n.startsWith("refresh-stopping")), []);
   });
 });
 
@@ -402,6 +451,15 @@ describe("hopelessBind", () => {
     assert.equal(await hopelessBind("127.0.0.1", app.port), null);
     await app.close();
     assert.equal(await hopelessBind("127.0.0.1", app.port), null);
+  });
+
+  it("gives up on a port only an administrator may use, but not on one that is set aside", async () => {
+    const refused = async () => "EACCES";
+    assert.match((await hopelessBind("127.0.0.1", 80, refused, "linux")) ?? "", /above 1023/);
+    // Windows says the same of ports Hyper-V has reserved: the next will do.
+    assert.equal(await hopelessBind("127.0.0.1", 3000, refused, "win32"), null);
+    assert.equal(await hopelessBind("127.0.0.1", 80, refused, "win32"), null);
+    assert.equal(await hopelessBind("127.0.0.1", 3000, refused, "darwin"), null);
   });
 });
 
@@ -506,6 +564,19 @@ describe("findFreePort", () => {
     const { asked, isFree } = probe(Array.from({ length: 200 }, (_, i) => 3001 + i));
     assert.equal(await findFreePort("127.0.0.1", 3001, undefined, isFree), null);
     assert.equal(asked.length, PORT_FALLBACK_SPAN);
+  });
+
+  it("passes over ports that are set aside, however many come together", async () => {
+    const asked: number[] = [];
+    const isFree = async (_host: string, port: number) => {
+      asked.push(port);
+      return port === 3205;
+    };
+    const isSetAside = async (_host: string, port: number) => port < 3200;
+    assert.equal(await findFreePort("127.0.0.1", 3001, 20, isFree, isSetAside), 3205);
+    assert.equal(asked.length, 205);
+    // A computer that lets no port be used at all.
+    assert.equal(await findFreePort("127.0.0.1", 3001, 20, async () => false, async () => true), null);
   });
 
   it("never probes past the last valid port", async () => {

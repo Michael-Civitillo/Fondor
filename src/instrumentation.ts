@@ -1,6 +1,5 @@
-/** Runs once in the server process, before it answers its first request. */
+/** Runs once in the server process, while it starts. */
 export async function register(): Promise<void> {
   if (process.env.NEXT_RUNTIME !== "nodejs") return;
-  const { stripInternalHeaders } = await import("./lib/strip-internal-headers");
-  stripInternalHeaders();
+  await import("../scripts/strip-internal-headers.cjs");
 }

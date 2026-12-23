@@ -330,16 +330,21 @@ const UPLOADED_KEY_NAME = /^[A-Za-z0-9._-]+-[0-9a-f]{16}\.json$/;
 
 /**
  * Where a tenant's key file is now. The path is stored in full, so moving the
- * data folder left every tenant with an uploaded key pointing at where the
+ * data folder left every tenant with a key kept there pointing at where the
  * key used to be: another drive letter for a USB stick is enough, and the key
- * sat unread in the folder that had moved. The name says what is in the file,
- * so a file of that name in today's folder is the same key.
+ * sat unread in the folder that had moved. An uploaded key's name says what is
+ * in the file, so a file of that name in today's folder is the same key. One
+ * that came back with a restored configuration has the name it always had, and
+ * is known by the folder as well: it was in one called what today's is.
  */
 export function currentKeyPath(stored: string): string {
   // Split by hand: the path may be another system's.
-  const name = stored.split(/[\\/]/).pop() ?? "";
-  if (!UPLOADED_KEY_NAME.test(name) || existsSync(stored)) return stored;
-  const here = path.join(credentialFallbackDir(), name);
+  const [name = "", parent = ""] = stored.split(/[\\/]/).reverse();
+  if (!name || existsSync(stored)) return stored;
+  const folder = credentialFallbackDir();
+  const wasInIt = parent.toLowerCase() === path.basename(folder).toLowerCase();
+  if (!UPLOADED_KEY_NAME.test(name) && !wasInIt) return stored;
+  const here = path.join(folder, name);
   return existsSync(here) ? here : stored;
 }
 

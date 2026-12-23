@@ -106,14 +106,21 @@ while the first is still unpacking waits for it, then opens it. Clean-up and
 (`<version>-<hash12>` with its completion marker, and its temporary
 `.tmp-<pid>` and `.del-` folders), never anything else that sits there, and
 never a version another copy of the program is running from: each running copy
-leaves a `<version>-<hash12>.run-<pid>` note beside its folder.
+leaves a `<version>-<hash12>.run-<pid>` note beside its folder. Versions up to
+1.0.0 don't, and are found by the folder their process works in (`/proc` on
+Linux, `lsof` on macOS; Windows doesn't let such a folder be moved).
 
 **One server per data folder.** `launcher.lock` names the process, the port,
 the version and the computer, and is written again every minute. A launch that
 finds a lock from another computer, less than three and a half minutes old,
 stops and names that computer: on a shared drive, two servers would write over
-each other's settings. One whose server holds its port but gives no answer is
-waited for (20 seconds) and then reported, not started beside.
+each other's settings. The lock is looked at once more when the server is up,
+for two computers starting at once, and at every rewrite: a server that finds
+another one's lock there (it was asleep, or cut off from the drive) stops and
+says so. One whose server holds its port but gives no answer is waited for (20
+seconds) and then reported, not started beside, unless the lock has not been
+rewritten or is from before the computer was last started. Closing the window
+removes the lock, on macOS and Linux too when there is a window.
 
 **A saved password is only replaced by one somebody chose.** `launcher.json`
 with a mistake in it, or that can't be read, stops the start with the reason
@@ -123,10 +130,14 @@ that finds a copy already running have no effect, and it says so.
 
 **Relative paths** in `AUDIT_LOG_PATH`, `SSO_CONFIG_PATH`,
 `GWS_CREDENTIALS_DIR` and `GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE` are taken
-from the data folder when they are set in `launcher.env`, and from the folder
-the program was started in when they come from the environment. Versions up to
-1.0.0 took them from the unpacked copy, which the next version deletes; what
-is still there is copied over before that happens (`rescue.ts`).
+from the data folder, wherever they are set. Versions up to 1.0.0 took them
+from the unpacked copy, which the next version deletes. What is still there is
+brought over before that happens, once (`rescue.ts`; `brought.json` in the data
+folder lists what was): a log is added to the one there is, of two sign-on
+files the newer is used and the other kept beside it, and what can't be brought
+is named and stays, along with its copy. A path that led out of the copy
+(`../../settings/sso.json`) goes on meaning the folder it led to, if that is
+there.
 
 **Signing in is automatic.** The launcher holds the sign-in password, so making
 the person type it into the browser window the launcher just opened protects
@@ -191,7 +202,9 @@ Two behaviours exist for the person who double-clicked the file and has no
 command line to fall back on:
 
 - **A busy port moves to the next free one**, for that run only — the remembered
-  port isn't changed, so the usual address is back once it's free. Asking for a
+  port isn't changed, so the usual address is back once it's free. So does one
+  Windows has set aside for Hyper-V, WSL or Docker; those come a hundred at a
+  time, often around 3000, and are passed over. Asking for a
   port by name with `--port` is different: that is refused if it's taken (exit
   code 3), because whoever typed it wants that port or an error. A loopback
   port also counts as taken when another program listens on it at the other
@@ -253,7 +266,7 @@ against a real single-executable build. Don't "fix" `slice(2)` to `slice(1)`.
 | `build-bin.sh` | Linux/macOS equivalent, without the resource stamping; strips the Linux runtime's symbols |
 | `stamp-exe.mjs` | Icon and version resource, via `resedit` (pure JS, no native tool) |
 | `make-icon.mjs` | `public/logo.svg` → `assets/icon.ico` |
-| `smoke.mjs` | End-to-end test of a built binary (62 checks, four of them skipped on Windows) |
+| `smoke.mjs` | End-to-end test of a built binary (75 checks, some of them skipped on Windows) |
 | `launcher/src/` | The launcher itself — see below |
 | `launcher/test/` | `node --test` suites for the pure parts |
 
@@ -281,10 +294,11 @@ against a real single-executable build. Don't "fix" `slice(2)` to `slice(1)`.
 
 Exit codes: 2 bad arguments, 3 port taken, 4 unpacking failed, 5 the server
 did not start, 6 another copy has been starting for more than three minutes,
-does not answer, or runs on another computer with the same data folder, 7 an
-older version is still running on the same data folder: close its window first, 8 `launcher.json` can't be read or the data folder
-can't be written to, 9 already running, so settings on the command line had no
-effect, 130 cancelled at the password prompt.
+does not answer, or has the same data folder on another computer, 7 an older
+version is still running on the same data folder: close its window first, 8
+`launcher.json` can't be read or the data folder can't be written to, 9 already
+running, so settings on the command line had no effect, 130 cancelled at the
+password prompt.
 
 ## Code signing
 

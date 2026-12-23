@@ -5,6 +5,7 @@ import {
   anchorPathSettings,
   appDirFor,
   defaultRoot,
+  isInside,
   isPortableLayout,
   resolvePaths,
 } from "../src/paths.ts";
@@ -141,19 +142,21 @@ describe("resolvePaths", () => {
     );
   });
 
-  it("goes by --root rather than a data folder set for every run, and says so", () => {
-    const env = { OPEN_ADMIN_DATA_DIR: "/the/real/data" } as NodeJS.ProcessEnv;
-    const tried = resolvePaths({ ...base, env, rootFlag: "/tmp/try" });
-    assert.equal(tried.dataDir, "/tmp/try/data");
-    assert.equal(tried.overruledDataDir, "/the/real/data");
-    assert.equal(resolvePaths({ ...base, env }).overruledDataDir, null);
-    const same = resolvePaths({ ...base, env, rootFlag: "/x", dataDirFlag: "/the/real/data" });
-    assert.equal(same.overruledDataDir, null);
+  it("keeps the data where OPEN_ADMIN_DATA_DIR says, with --root too", () => {
+    const env = { OPEN_ADMIN_DATA_DIR: "/srv/data" } as NodeJS.ProcessEnv;
+    const service = resolvePaths({ ...base, env, rootFlag: "/opt/openadmin" });
+    assert.equal(service.dataDir, "/srv/data");
+    assert.equal(service.appRoot, "/opt/openadmin/app");
+    assert.equal(service.dataDirFromEnv, true);
+    const flag = resolvePaths({ ...base, env, rootFlag: "/opt/openadmin", dataDirFlag: "/x" });
+    assert.equal(flag.dataDir, "/x");
+    assert.equal(flag.dataDirFromEnv, false);
+    assert.equal(resolvePaths({ ...base, rootFlag: "/opt/openadmin" }).dataDirFromEnv, false);
   });
 });
 
 describe("anchorPathSettings", () => {
-  it("takes a relative path from the data folder, or from where the program was started", () => {
+  it("takes a relative path from the data folder", () => {
     const env: NodeJS.ProcessEnv = {
       AUDIT_LOG_PATH: "./audit.log",
       SSO_CONFIG_PATH: "conf/sso.json",
@@ -161,15 +164,40 @@ describe("anchorPathSettings", () => {
       GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE: " ",
       APP_PASSWORD: "./not-a-path",
     };
-    const anchored = anchorPathSettings(env, ["AUDIT_LOG_PATH", "GWS_CREDENTIALS_DIR"], "/data", "/home/me");
+    // What is inside an old copy is brought over (rescue.ts), not pointed at.
+    const anchored = anchorPathSettings(env, "/data", "/root/app", () => true);
     assert.equal(env.AUDIT_LOG_PATH, "/data/audit.log");
-    assert.equal(env.SSO_CONFIG_PATH, "/home/me/conf/sso.json");
+    assert.equal(env.SSO_CONFIG_PATH, "/data/conf/sso.json");
     assert.equal(env.GWS_CREDENTIALS_DIR, "/srv/keys");
     assert.equal(env.APP_PASSWORD, "./not-a-path");
     assert.deepEqual(anchored, [
       { name: "AUDIT_LOG_PATH", relative: "./audit.log", target: "/data/audit.log" },
-      { name: "SSO_CONFIG_PATH", relative: "conf/sso.json", target: "/home/me/conf/sso.json" },
+      { name: "SSO_CONFIG_PATH", relative: "conf/sso.json", target: "/data/conf/sso.json" },
     ]);
+  });
+
+  it("goes on using the folder a path that led out of the old copy leads to", () => {
+    const anchored = (relative: string, there: string[]) => {
+      const env = { SSO_CONFIG_PATH: relative } as NodeJS.ProcessEnv;
+      anchorPathSettings(env, "/root/data", "/root/app", (p) => there.includes(p));
+      return env.SSO_CONFIG_PATH;
+    };
+    const always = ["/root", "/root/app", "/root/app/copy"];
+    assert.equal(anchored("../../settings/sso.json", [...always, "/root/settings"]), "/root/settings/sso.json");
+    // Folders that are there anyway only count with the file in them.
+    assert.equal(anchored("../../sso.json", [...always, "/root/sso.json"]), "/root/sso.json");
+    assert.equal(anchored("../sso.json", [...always, "/root/app/sso.json"]), "/root/app/sso.json");
+    // Nothing there: from the data folder, like any other.
+    assert.equal(anchored("../../settings/sso.json", always), "/settings/sso.json");
+    assert.equal(anchored("../sso.json", always), "/root/sso.json");
+  });
+});
+
+describe("isInside", () => {
+  it("goes by whole folder names", () => {
+    assert.equal(isInside("/a/b", "/a/b/c"), true);
+    assert.equal(isInside("/a/b", "/a/b/..c"), true);
+    for (const outside of ["/a/b", "/a/bc", "/a", "/"]) assert.equal(isInside("/a/b", outside), false, outside);
   });
 });
 

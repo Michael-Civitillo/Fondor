@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { execFile } from "node:child_process";
 import { inflateSync, Unzip, UnzipPassThrough, type UnzipDecoderConstructor } from "fflate";
 import { errorCode, fsyncDirSync, retrySync, sleepSync, TRANSIENT_CODES } from "./fsutil.ts";
 import { isProcessAlive } from "./instance.ts";
@@ -318,6 +319,63 @@ export function ensureExtracted(
 
 export interface PruneDeps {
   isAlive?: (pid: number) => boolean;
+  /** Versions to leave alone, by folder name (see oldCopiesInUse, rescue.ts). */
+  spare?: readonly string[];
+}
+
+/**
+ * The folders this user's processes work in, or null when that can't be told.
+ */
+async function workingFolders(platform: NodeJS.Platform): Promise<string[] | null> {
+  if (platform === "linux") {
+    try {
+      return fs.readdirSync("/proc").flatMap((name) => {
+        if (!/^\d+$/.test(name)) return [];
+        try {
+          return [fs.readlinkSync(`/proc/${name}/cwd`)];
+        } catch {
+          return []; // Gone since, or somebody else's.
+        }
+      });
+    } catch {
+      return null;
+    }
+  }
+  return new Promise((resolve) => {
+    const args = ["-a", "-d", "cwd", "-u", String(process.getuid?.() ?? 0), "-Fn"];
+    execFile("/usr/sbin/lsof", args, { timeout: 10_000, maxBuffer: 16 << 20 }, (_e, stdout) => {
+      // It ends with an error when there is one process it may not look into.
+      const folders = stdout.split("\n").flatMap((line) => (line.startsWith("n") ? [line.slice(1)] : []));
+      resolve(folders.length > 0 ? folders : null);
+    });
+  });
+}
+
+/**
+ * The versions some process runs from, by where it works: a server makes its
+ * own copy the working directory. This is how one is found that leaves no note
+ * (see markInUse), which versions up to 1.0.0 do not. When it can't be told,
+ * all of them. Windows needs no such care: it does not let the working
+ * directory of a process be moved or deleted.
+ */
+export async function oldCopiesInUse(
+  appRoot: string,
+  platform: NodeJS.Platform = process.platform,
+  folders: (platform: NodeJS.Platform) => Promise<string[] | null> = workingFolders
+): Promise<string[]> {
+  if (platform === "win32") return [];
+  let names: string[];
+  let root: string;
+  try {
+    root = fs.realpathSync(appRoot);
+    names = fs.readdirSync(root).filter((name) => VERSION_DIR_RE.test(name));
+  } catch {
+    return [];
+  }
+  const worked = await folders(platform);
+  if (!worked) return names;
+  const inside = (dir: string) => worked.some((w) => w === dir || w.startsWith(dir + path.sep));
+  return names.filter((name) => inside(path.join(root, name)));
 }
 
 /**
@@ -366,6 +424,7 @@ function deletable(appRoot: string, keepDir: string | null, deps: PruneDeps): st
   let inUse: Set<string>;
   try {
     inUse = versionsInUse(appRoot, isAlive);
+    for (const name of deps.spare ?? []) inUse.add(name);
     entries = fs.readdirSync(appRoot, { withFileTypes: true });
   } catch {
     return [];

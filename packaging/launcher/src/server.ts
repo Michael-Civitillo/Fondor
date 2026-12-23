@@ -1,4 +1,6 @@
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import fs from "node:fs";
+import type http from "node:http";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { urlHost } from "./address.ts";
@@ -58,6 +60,20 @@ export function applyServerEnv(options: ServerEnvOptions, env: NodeJS.ProcessEnv
   env.NEXT_TELEMETRY_DISABLED = "1";
 }
 
+/** The server Next.js made. It keeps that to itself: known from its first request on. */
+let server: http.Server | null = null;
+
+function rememberServer(message: unknown): void {
+  server = (message as { server: http.Server }).server;
+  unsubscribe("http.server.request.start", rememberServer);
+}
+
+/** Stop answering, now, while this process goes on to say why. */
+export function stopServing(): void {
+  server?.close();
+  server?.closeAllConnections();
+}
+
 /**
  * Run the Next.js standalone entry point in this process. It binds the port
  * itself; readiness is confirmed separately by polling.
@@ -67,6 +83,7 @@ export function startEmbeddedServer(appDir: string): void {
   if (!fs.existsSync(serverJs)) {
     throw new Error(`bundled application is incomplete: ${serverJs} is missing`);
   }
+  subscribe("http.server.request.start", rememberServer);
   // Resolve from the application directory so its own node_modules are used.
   createRequire(serverJs)(serverJs);
 }
@@ -103,6 +120,8 @@ export function installShutdown(onShutdown: () => void): void {
     if (shuttingDown) return;
     shuttingDown = true;
     onShutdown();
+    // The window it would be said in may be gone.
+    process.stdout.on("error", () => {});
     console.log(`\nStopping (${signal}). Goodbye.`);
     // Give Next a moment to close listeners; exit regardless so a stuck
     // connection can't leave a console window open forever.
@@ -110,11 +129,14 @@ export function installShutdown(onShutdown: () => void): void {
   };
   process.on("SIGINT", () => handle("SIGINT"));
   process.on("SIGTERM", () => handle("SIGTERM"));
-  // Closing the console window on Windows arrives as SIGHUP, a few seconds
-  // before Windows ends the process regardless: enough to remove the lock
-  // file. Elsewhere SIGHUP is left alone, so a run started with nohup keeps
-  // running when its terminal closes.
-  if (process.platform === "win32") process.on("SIGHUP", () => handle("SIGHUP"));
+  // Closing the window arrives as SIGHUP. On Windows the process is ended a
+  // few seconds later regardless, elsewhere at once unless this is here: the
+  // lock file stayed behind, and a stick taken to another computer straight
+  // away was refused there. A run started with nohup has no window (nohup
+  // sends its output to a file) and goes on when its terminal closes.
+  if (process.platform === "win32" || process.stdout.isTTY) {
+    process.on("SIGHUP", () => handle("SIGHUP"));
+  }
   // Backstop for every other way out, including Next's own process.exit().
   process.on("exit", () => onShutdown());
 }

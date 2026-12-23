@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +13,7 @@ import {
   ensureExtracted,
   isExtracted,
   markInUse,
+  oldCopiesInUse,
   payloadHash,
   pruneOtherVersions,
   resetAppCache,
@@ -317,8 +320,50 @@ describe("pruneOtherVersions", () => {
     assert.deepEqual(fs.readdirSync(appRoot), []);
   });
 
+  it("leaves what it is told to", () => {
+    const { appRoot, keep, make } = versions("spared", ["1.0.0", "1.1.0", "1.2.0"]);
+    const [spared, other] = [make("1.0.0"), make("1.1.0")].map((dir) => path.basename(dir));
+    const spare = [spared];
+    assert.deepEqual(pruneOtherVersions(appRoot, keep, { spare }), [other]);
+    assert.deepEqual(resetAppCache(appRoot, { spare }), [path.basename(keep)]);
+  });
+
   it("is a no-op when the app folder does not exist yet", () => {
     assert.deepEqual(pruneOtherVersions(path.join(tmpRoot, "never-created"), "irrelevant"), []);
+  });
+});
+
+describe("oldCopiesInUse", () => {
+  const names = ["1.0.0", "1.1.0", "1.1.0-rc.1"];
+
+  it("goes by the folders processes work in", async () => {
+    const { appRoot, make } = versions("worked-in", names);
+    const [a, b, rc] = names.map((n) => fs.realpathSync(make(n)));
+    const working = (...dirs: string[]) => oldCopiesInUse(appRoot, "darwin", async () => dirs);
+    assert.deepEqual(await working("/", a, path.join(rc, "node_modules")), [a, rc].map((d) => path.basename(d)));
+    assert.deepEqual(await working(`${b}x`, path.dirname(b)), []);
+    // Nobody can say: then none is safe to delete.
+    assert.equal((await oldCopiesInUse(appRoot, "darwin", async () => null)).length, 3);
+    // Windows keeps such a folder from being deleted by itself.
+    assert.deepEqual(await oldCopiesInUse(appRoot, "win32", async () => [a]), []);
+    assert.deepEqual(await oldCopiesInUse(path.join(appRoot, "absent")), []);
+  });
+
+  it("finds a real process", { skip: process.platform === "win32" }, async () => {
+    const { appRoot, make } = versions("really-in-use", names);
+    const dir = make("1.0.0");
+    make("1.1.0");
+    // As the server does: it goes there itself.
+    const script = `process.chdir(${JSON.stringify(dir)}); console.log("there"); setInterval(() => {}, 1000);`;
+    const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "ignore"] });
+    try {
+      await once(child.stdout, "data");
+      assert.deepEqual(await oldCopiesInUse(appRoot), [path.basename(dir)]);
+    } finally {
+      child.kill("SIGKILL");
+    }
+    await once(child, "close");
+    assert.deepEqual(await oldCopiesInUse(appRoot), []);
   });
 });
 

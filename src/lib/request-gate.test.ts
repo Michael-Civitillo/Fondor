@@ -12,7 +12,7 @@ import { NextRequest } from "next/server";
 import { createSessionToken, SESSION_COOKIE_NAME } from "./auth";
 import { crossOriginRefusal } from "./request-gate";
 import { ownGate } from "./route-guard";
-import { stripInternalHeaders } from "./strip-internal-headers";
+import "../../scripts/strip-internal-headers.cjs";
 import { config as proxyConfig } from "@/proxy";
 
 const BASE = "http://localhost:3000";
@@ -127,10 +127,8 @@ describe("ownGate", () => {
   });
 });
 
-describe("stripInternalHeaders", () => {
+describe("strip-internal-headers.cjs", () => {
   it("removes the header that makes Next.js skip the gate, and leaves the rest", async () => {
-    stripInternalHeaders();
-    stripInternalHeaders();
     let seen: http.IncomingHttpHeaders = {};
     const server = http.createServer((req, res) => {
       seen = req.headers;

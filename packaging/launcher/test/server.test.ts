@@ -3,7 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
-import { applyServerEnv, maybeRunAsNode, RUN_AS_NODE_MARKER } from "../src/server.ts";
+import {
+  applyServerEnv,
+  maybeRunAsNode,
+  RUN_AS_NODE_MARKER,
+  startEmbeddedServer,
+  stopServing,
+} from "../src/server.ts";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "launcher-server-test-"));
 after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
@@ -66,5 +72,28 @@ describe("applyServerEnv", () => {
     assert.equal(env.APP_SESSION_SECRET, "theirs");
     assert.equal(env.AUDIT_LOG_PATH, "/logs/audit.log");
     assert.equal(env.SSO_CONFIG_PATH, path.join("/data", "sso.json"));
+  });
+});
+
+describe("stopServing", () => {
+  it("closes a server this program did not make itself, connections included", async () => {
+    // As Next's own does: it makes its server where nobody can reach it.
+    const dir = path.join(tmpRoot, "embedded");
+    fs.mkdirSync(dir);
+    fs.writeFileSync(
+      path.join(dir, "server.js"),
+      `const s = require("node:http").createServer((req, res) => { if (req.url === "/") res.end("ok"); });
+       s.listen(0, "127.0.0.1", () => { globalThis.embeddedPort = s.address().port; });`
+    );
+    startEmbeddedServer(dir);
+    const port = () => (globalThis as { embeddedPort?: number }).embeddedPort;
+    while (!port()) await new Promise((resolve) => setTimeout(resolve, 10));
+    const url = `http://127.0.0.1:${port()}`;
+    assert.equal(await (await fetch(url)).text(), "ok");
+    const waiting = fetch(`${url}/slow`).then(() => "answered", () => "cut off");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    stopServing();
+    assert.equal(await waiting, "cut off");
+    await assert.rejects(fetch(url));
   });
 });

@@ -50,6 +50,18 @@ if (!fs.existsSync(path.join(standaloneDir, "server.js"))) {
 
 const removed = pruneToAllowList(standaloneDir);
 
+// First of all, so that it is in place before the server listens (see there).
+const serverJs = path.join(standaloneDir, "server.js");
+const strip = fs.readFileSync(new URL("./strip-internal-headers.cjs", import.meta.url), "utf-8");
+const generated = fs.readFileSync(serverJs, "utf-8");
+if (!generated.startsWith(strip)) {
+  // It is written for a server.js that is a CommonJS script, as Next makes it.
+  if (!/\brequire\(/.test(generated) || /^import\s/m.test(generated)) {
+    fail("server.js is no longer a CommonJS script: strip-internal-headers.cjs can't go in front of it");
+  }
+  fs.writeFileSync(serverJs, strip + generated);
+}
+
 /** Inside node_modules: pulled in by the screenshot tooling, never by a request. */
 const UNUSED_MODULES = ["node_modules/sharp", "node_modules/@img"];
 for (const relative of UNUSED_MODULES) {

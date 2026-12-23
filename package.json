@@ -7,7 +7,7 @@
     "prebuild": "node scripts/check-build-output.mjs",
     "build": "next build",
     "postbuild": "node scripts/prune-standalone.mjs",
-    "start": "next start",
+    "start": "node --require ./scripts/strip-internal-headers.cjs node_modules/next/dist/bin/next start",
     "lint": "eslint",
     "screenshots": "node scripts/screenshots.mjs",
     "test:lib": "node scripts/test-lib.mjs",
