@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { downloadCsv } from "@/lib/csv-download";
-import { askForStep, sentence, type JobReply } from "@/lib/job-request";
+import { askForStep, Others, sentence, type JobReply } from "@/lib/job-request";
 import { useLeaveGuard } from "@/lib/use-leave-guard";
 import { useLiveList } from "@/lib/use-live-list";
 import {
@@ -172,6 +172,12 @@ export default function Signatures() {
    * another tenant may drop it.
    */
   const [originals, setOriginals] = useState<Record<string, Original>>({});
+  /**
+   * The run each mailbox was last sent a signature in without an answer, by
+   * tenant and address. It is sent under the same name the next time: that is
+   * how the server knows what the mailbox had before.
+   */
+  const openRuns = useRef(new Map<string, string>());
   /** Some of them have not been exported yet. */
   const [unsaved, setUnsaved] = useState(false);
 
@@ -366,8 +372,23 @@ export default function Signatures() {
 
     let why: string | null = null;
     const waits = new Map<number, string>();
+    // Only looking at another mailbox can be tried out. When a few in a row
+    // can be looked at and not changed, it isn't about those.
+    const others = new Others(3);
+    const lookAtOther = (i: number, nth: number) => {
+      if (users.length < 2) return null;
+      const other = users[(i + 1 + (nth % (users.length - 1))) % users.length];
+      return tfetch(
+        "/api/admin/signatures/preview",
+        { ...JSON_POST, body: JSON.stringify({ user: other, template: pinnedTemplate }) },
+        pinnedTenantId
+      );
+    };
     const applyOne = async (i: number, worker: number) => {
       const user = users[i];
+      const key = `${pinnedTenantId ?? ""}|${user}`;
+      const sentIn = openRuns.current.get(key) ?? runName;
+      openRuns.current.set(key, sentIn);
       set(i, { status: "running" });
       let reply: JobReply<{ changed: boolean; previous?: string; address?: string }>;
       try {
@@ -381,7 +402,7 @@ export default function Signatures() {
                   user,
                   template: pinnedTemplate,
                   confirm: user,
-                  run: runName,
+                  run: sentIn,
                 }),
               },
               pinnedTenantId
@@ -389,6 +410,8 @@ export default function Signatures() {
           {
             signal: stop.signal,
             keepAnswer: true,
+            others,
+            askOther: (nth) => lookAtOther(i, nth),
             onWait: (note) => {
               if (note === null) waits.delete(worker);
               else waits.set(worker, note);
@@ -403,16 +426,20 @@ export default function Signatures() {
         return;
       }
       if (reply.ok) {
+        openRuns.current.delete(key);
         const previous = reply.data.previous ?? "";
         const address = reply.data.address ?? user;
         set(i, { status: reply.data.changed ? "changed" : "unchanged", previous, address });
         if (reply.data.changed) {
-          const key = `${pinnedTenantId ?? ""}|${user}`;
           const original = { user, address, signature: previous, tenant: tenantName };
           // The first signature seen for this person is the one to keep.
           setOriginals((prev) => (key in prev ? prev : { ...prev, [key]: original }));
           setUnsaved(true);
         }
+        return;
+      }
+      if (reply.givenUp) {
+        set(i, { status: "unknown", error: `${UNKNOWN_OUTCOME} ${sentence(reply.error)}` });
         return;
       }
       if (reply.stop === null) {

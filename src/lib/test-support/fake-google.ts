@@ -143,6 +143,22 @@ export class FakeGoogle {
 }
 
 /**
+ * Waits a hundred times as short for the tests of a file. How long it is
+ * between two tries doesn't matter to them, only what comes of it.
+ */
+export function quickWaits(): void {
+  const real = globalThis.setTimeout;
+  before(() => {
+    const quick = (work: (...args: unknown[]) => void, ms = 0, ...args: unknown[]) =>
+      real(work, ms / 100, ...args);
+    globalThis.setTimeout = Object.assign(quick, real) as unknown as typeof setTimeout;
+  });
+  after(() => {
+    globalThis.setTimeout = real;
+  });
+}
+
+/**
  * Install the stand-in for the whole test file and make a tenant whose key
  * file is real enough to sign with. Call once, at the top level of a test
  * file; `tenant()` is valid from the first `before` hook onwards.

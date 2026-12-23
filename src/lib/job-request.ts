@@ -8,7 +8,9 @@
  * or, worse, put down every step after it as failed in a matter of seconds.
  *
  * So a step waits out what passes by itself. What does not pass by itself
- * comes back as a reason to stop, with the rest of the job still to do.
+ * comes back as a reason to stop, with the rest of the job still to do. And
+ * when it is only this one step that never gets an answer (one person's Drive,
+ * say), it is given up on and the job goes on: see Others.
  *
  * For requests that are safe to repeat only.
  */
@@ -18,11 +20,44 @@ export const PATIENCE_MS: readonly number[] = [
   2_000, 5_000, 10_000, 20_000, 30_000, 60_000, 60_000, 60_000,
 ];
 
+/** A step that itself takes minutes to fail is not asked for that many times. */
+const GIVE_UP_AFTER_MS = 6 * 60_000;
+
+/**
+ * Tries after which the others are looked at, or fewer when they took this
+ * long: the server has asked Google a few times itself by then.
+ */
+const LOOK_AFTER_TRIES = 3;
+const LOOK_AFTER_MS = 10_000;
+
+/**
+ * What the steps of a job know of each other, when they have nothing to do
+ * with each other: one person's Drive and the next one's. One object for the
+ * whole job.
+ */
+export class Others {
+  /** When a step was last answered. */
+  answeredAt = -Infinity;
+  /** Steps given up on since then. */
+  givenUp = 0;
+  /**
+   * How many may be given up on in a row. For a job that changes things, where
+   * only reading can be tried out: reading may work when nothing can be
+   * changed, and then it is not about this one step after all.
+   */
+  constructor(readonly inARow = Infinity) {}
+}
+
 export type JobReply<T> =
   | { ok: true; data: T }
   | {
       ok: false;
       error: string;
+      /**
+       * It was never answered, while others were: whether it was done is not
+       * known. Without this, it was refused.
+       */
+      givenUp?: true;
       /**
        * null: this one step was refused, and the next may be fine.
        * "signed-out": nothing more until somebody signs in again.
@@ -85,10 +120,43 @@ export async function askForStep<T>(
     keepAnswer?: boolean;
     onWait?: (note: string | null) => void;
     patience?: readonly number[];
+    /** For a job whose steps don't depend on each other. */
+    others?: Others;
+    /**
+     * Ask for one of the other steps, only to see whether it is answered: it
+     * must not change anything. `nth` counts up, so that it can be another one
+     * each time. Null when there is none.
+     */
+    askOther?: (nth: number) => Promise<Response> | null;
   }
 ): Promise<JobReply<T>> {
   const patience = opts.patience ?? PATIENCE_MS;
+  const { others } = opts;
+  const startedAt = Date.now();
+  let failedAt = 0;
+
+  /** Whether others are being answered while this one is not. */
+  const othersAreFine = async (tries: number): Promise<boolean> => {
+    if (!others || others.givenUp >= others.inARow) return false;
+    if (tries < LOOK_AFTER_TRIES && Date.now() - startedAt < LOOK_AFTER_MS) return false;
+    if (others.answeredAt > failedAt) return true;
+    try {
+      const res = await opts.askOther?.(tries);
+      const body = await res?.json().catch(() => null);
+      if (body?.success !== true) return false;
+      others.answeredAt = Date.now();
+      return true;
+    } catch (e) {
+      if (opts.signal.aborted) throw e;
+      return false;
+    }
+  };
+
   for (let tries = 0; ; tries++) {
+    // Looked at before it is asked for again. An answer to somebody else that
+    // came before this failed the last time may be from before everything
+    // went, and one that comes while this is on its way from after it is back.
+    const alone = tries > 0 && (await othersAreFine(tries));
     let error: string;
     try {
       const res = await send();
@@ -99,7 +167,13 @@ export async function askForStep<T>(
       if (opts.signal.aborted && !opts.keepAnswer) {
         throw new DOMException("Aborted", "AbortError");
       }
-      if (body?.success) return { ok: true, data: body.data as T };
+      if (body?.success) {
+        if (others) {
+          others.answeredAt = Date.now();
+          others.givenUp = 0;
+        }
+        return { ok: true, data: body.data as T };
+      }
       if (body && body.retry !== true && res.status !== 429) {
         return { ok: false, error: body.error || `The server answered ${res.status}.`, stop: null };
       }
@@ -109,7 +183,13 @@ export async function askForStep<T>(
       if (opts.signal.aborted) throw e;
       error = "Could not reach the server.";
     }
-    if (tries >= patience.length) return { ok: false, error, stop: "unreachable" };
+    failedAt = Date.now();
+    if (alone && others) {
+      others.givenUp++;
+      return { ok: false, error, stop: null, givenUp: true };
+    }
+    const tooLong = tries > 0 && failedAt - startedAt > GIVE_UP_AFTER_MS;
+    if (tries >= patience.length || tooLong) return { ok: false, error, stop: "unreachable" };
     const ms = patience[tries];
     opts.onWait?.(`${sentence(error)} Trying again in ${Math.round(ms / 1000)} s…`);
     await wait(ms, opts.signal);

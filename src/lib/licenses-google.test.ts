@@ -21,8 +21,10 @@ import {
   installFakeGoogle,
   json,
   networkError,
+  quickWaits,
 } from "./test-support/fake-google";
 
+quickWaits();
 const fake = installFakeGoogle();
 const google = fake.google;
 let tenant: Tenant;

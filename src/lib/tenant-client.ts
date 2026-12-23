@@ -33,6 +33,25 @@ function notify() {
   for (const fn of listeners) fn(_currentTenantId);
 }
 
+const TENANT_PARAM = "tenant";
+
+/** The tenant the page's address names, when it was opened from another tab. */
+function tenantInAddress(): string | null {
+  if (typeof window === "undefined") return null;
+  return new URLSearchParams(window.location.search).get(TENANT_PARAM);
+}
+
+/**
+ * `path` with the tenant it is about, for a link that opens a new tab. A new
+ * tab has no tenant yet and takes the one the server has active, which need
+ * not be the one of the tab with the link: "Offboard…" next to one tenant's
+ * account opened the page on another tenant.
+ */
+export function forTenant(path: string, tenantId: string | null): string {
+  if (!tenantId) return path;
+  return `${path}${path.includes("?") ? "&" : "?"}${TENANT_PARAM}=${encodeURIComponent(tenantId)}`;
+}
+
 /**
  * Set the current tenant id and full object together, then notify subscribers.
  *
@@ -46,6 +65,12 @@ export function setCurrentTenantState(
   id: string | null,
   tenant: Tenant | null
 ) {
+  // Moved on from the tenant the address names: a reload must not go back.
+  if (tenantInAddress() && tenantInAddress() !== id) {
+    const url = new URL(window.location.href);
+    url.searchParams.delete(TENANT_PARAM);
+    window.history.replaceState(window.history.state, "", url);
+  }
   _currentTenantId = id;
   _currentTenant = tenant;
   _generation++;
@@ -118,7 +143,9 @@ export function syncCurrentTenant(
     return;
   }
   if (_generation !== genBefore) return;
-  const next = tenants.find((t) => t.id === serverActiveId) ?? null;
+  const named = _generation === 0 ? tenantInAddress() : null;
+  const next =
+    tenants.find((t) => t.id === named) ?? tenants.find((t) => t.id === serverActiveId) ?? null;
   // The first answer is always written: it is what marks the state as known.
   if (_generation === 0 || (next?.id ?? null) !== _currentTenantId) {
     setCurrentTenantState(next?.id ?? null, next);

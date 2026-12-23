@@ -11,6 +11,7 @@ import { audit, boundedParams } from "@/lib/audit";
 import { readCappedJson, BODY_TOO_LARGE } from "@/lib/request-body";
 import { actorFromRequest } from "@/lib/session";
 import { errorResponse } from "@/lib/api-errors";
+import { answersInTime } from "@/lib/slow-answer";
 
 // The largest legitimate body is a continuation cursor: a queue capped at
 // 20,000 ids (~90 chars each) ≈ 2 MB. 4 MB leaves headroom while still
@@ -33,7 +34,7 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
  * stops between items and still answers with the progress made plus the cursor
  * for the untouched remainder, so a re-run resumes instead of restarting.
  */
-export async function POST(request: NextRequest) {
+async function transferChunk(request: NextRequest) {
   const noSession = await sessionRefusal(request);
   if (noSession) return noSession;
   const actor = await actorFromRequest(request);
@@ -128,6 +129,8 @@ export async function POST(request: NextRequest) {
     // Cap the error detail captured in the audit log so a pathological batch
     // can't blow up the line size. Full set is still in the JSON response.
     const FAILURE_DETAIL_CAP = 50;
+    const unopened = progress.errors.filter((e) => e.unopened);
+    const failed = progress.errors.filter((e) => !e.unopened);
     audit({
       action: "drive_transfer.chunk",
       tenantId: tenant?.id ?? null,
@@ -139,8 +142,8 @@ export async function POST(request: NextRequest) {
         transferred: progress.transferred,
         alreadyOwned: progress.alreadyOwned,
         notOwned: progress.notOwned,
-        errorCount: progress.errors.length,
-        unopenedCount: progress.unopened.length,
+        errorCount: failed.length,
+        unopenedCount: unopened.length,
         hasMore: progress.nextCursor !== null,
         // Google could not be used for the rest of the chunk, which is to be
         // taken up again from the same place.
@@ -148,21 +151,14 @@ export async function POST(request: NextRequest) {
         // Distinguishes "stopped early because the caller went away" from a
         // completed chunk — the counters and cursor above are still accurate.
         ...(progress.aborted ? { aborted: true } : {}),
-        ...(progress.errors.length > 0
-          ? { errors: progress.errors.slice(0, FAILURE_DETAIL_CAP) }
-          : {}),
-        ...(progress.unopened.length > 0
-          ? { unopened: progress.unopened.slice(0, FAILURE_DETAIL_CAP) }
-          : {}),
+        ...(failed.length > 0 ? { errors: failed.slice(0, FAILURE_DETAIL_CAP) } : {}),
+        ...(unopened.length > 0 ? { unopened: unopened.slice(0, FAILURE_DETAIL_CAP) } : {}),
       },
-      outcome:
-        progress.errors.length > 0 || progress.unopened.length > 0 || progress.stalled
-          ? "error"
-          : "success",
+      outcome: progress.errors.length > 0 || progress.stalled ? "error" : "success",
       error:
         [
-          progress.errors.length > 0 ? `${progress.errors.length} items failed during this chunk` : "",
-          progress.unopened.length > 0 ? `${progress.unopened.length} folders could not be opened` : "",
+          failed.length > 0 ? `${failed.length} items failed during this chunk` : "",
+          unopened.length > 0 ? `${unopened.length} folders could not be opened` : "",
           progress.stalled ? `Interrupted: ${progress.stalled.reason}` : "",
         ]
           .filter(Boolean)
@@ -188,3 +184,5 @@ export async function POST(request: NextRequest) {
     return errorResponse(e, "Transfer failed");
   }
 }
+
+export const POST = answersInTime(transferChunk);

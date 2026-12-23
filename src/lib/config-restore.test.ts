@@ -185,6 +185,11 @@ describe("a settings file edited by hand", () => {
       assert.equal(readJsonObjectFile(file), null);
       const text = String(said.mock.calls[0]?.arguments[0]);
       assert.match(text, /is not valid JSON/);
+      // Not with the parser's own words, which quote what is in the file.
+      const secret = path.join(TEST_DATA_DIR, "broken-secret.json");
+      fs.writeFileSync(secret, '{"clientSecret": GOCSPX-S3cret}');
+      assert.equal(readJsonObjectFile(secret), null);
+      assert.doesNotMatch(said.mock.calls.map((c) => c.arguments.join(" ")).join("\n"), /GOCSPX|S3c/);
       const kept = /kept as (\S+):/.exec(text)?.[1];
       assert.ok(kept && fs.readFileSync(kept, "utf-8") === '{"tenants": [');
     } finally {

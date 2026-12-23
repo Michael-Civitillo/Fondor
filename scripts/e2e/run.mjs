@@ -395,10 +395,10 @@ try {
   await tile("Inactive accounts").click();
   const offboard = rows().first().getByRole("link", { name: "Offboard…" });
   const offboardHref = await offboard.getAttribute("href");
-  check("the link names the account", /^\/offboarding\?user=user\d+%40example\.com$/.test(offboardHref ?? ""), offboardHref);
+  check("the link names the account and the tenant it is in", /^\/offboarding\?user=user\d+%40example\.com&tenant=[^&]+$/.test(offboardHref ?? ""), offboardHref);
   const [offboarding] = await Promise.all([page.waitForEvent("popup"), offboard.click()]);
   await offboarding.waitForURL(/\/offboarding\?user=/);
-  await offboarding.waitForFunction((v) => [...document.querySelectorAll("input")].some((i) => i.value === v), decodeURIComponent(offboardHref.split("=")[1]));
+  await offboarding.waitForFunction((v) => [...document.querySelectorAll("input")].some((i) => i.value === v), new URL(offboardHref, BASE).searchParams.get("user"));
   check("Offboarding opens with the account filled in and nothing run", (await control("/__log?clear=true")).every((x) => x.method === "GET"));
   await offboarding.close();
   check("and the results stay where they were", (await rows().count()) > 0);
@@ -502,6 +502,7 @@ try {
 
   console.log("\nSharing Audit: shared drives");
   await page.goto(`${BASE}/sharing-audit`);
+  await page.waitForLoadState("networkidle");
   await control("/__log?clear=true");
   await page.getByRole("button", { name: "Scan shared drives" }).click();
   const driveStatus = page.getByTestId("shared-drives-status");
@@ -540,6 +541,51 @@ try {
   // One drive couldn't be read in full: the file says so at the top, and
   // names the drive, so it can't pass for a complete picture.
   eq("and says it is incomplete, naming the drive it couldn't read", [driveCsvData.length, driveCsvData[0].startsWith('"INCOMPLETE"'), driveCsvData.filter((l) => l.includes('"drive not fully read"')).length], [5, true, 1]);
+
+  // One drive Google always has a fault with, and the first of them at that:
+  // the others are read all the same.
+  await control("/__settings?faultyDrive=0AEsalesDrive0001");
+  await page.getByRole("button", { name: "Scan again" }).click();
+  await driveStatus.filter({ hasText: /Complete\.|Stopped/ }).waitFor({ timeout: 90_000 });
+  check("a drive Google can't serve is named, and the rest is scanned", /Complete\. 3 of 3/.test(await driveStatus.innerText()) && (await driveRow("Sales").innerText()).includes("not fully read") && (await driveRow("HR").innerText()).includes("nothing outside"), `${await driveStatus.innerText()} | ${await driveRow("Sales").innerText()}`);
+  await control("/__settings?faultyDrive=");
+
+  console.log("\nLeaving a page with something to lose");
+  await control("/__settings?latencyMs=400");
+  await page.goto(`${BASE}/groups`);
+  await page.waitForLoadState("networkidle");
+  await page.getByRole("link", { name: "Delegate Lookup" }).first().click();
+  await page.waitForURL("**/delegation-lookup");
+  await page.fill("#delegate", "user002@example.com");
+  await page.getByRole("button", { name: "Search" }).click();
+  await page.getByRole("button", { name: "Cancel" }).waitFor();
+  // Asked, and answered with "stay", each time.
+  let asked = 0;
+  const stay = (dialog) => { asked++; return dialog.dismiss(); };
+  page.on("dialog", stay);
+  await page.goBack({ timeout: 1_500 }).catch(() => {});
+  eq("the Back button asks first", [asked, new URL(page.url()).pathname], [1, "/delegation-lookup"]);
+  await page.getByRole("button", { name: /^Active tenant/ }).click();
+  await page.getByRole("menuitem", { name: "Manage tenants" }).click();
+  await page.getByRole("button", { name: "Sign out" }).click();
+  eq("and so do Manage tenants and Sign out", [asked, new URL(page.url()).pathname], [3, "/delegation-lookup"]);
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("button", { name: "Cancel" }).waitFor({ state: "detached" });
+  page.off("dialog", stay);
+  await control("/__settings?latencyMs=0");
+
+  console.log("\nOffboarding: a successor for Drive alone");
+  await page.goto(`${BASE}/offboarding`);
+  await page.waitForLoadState("networkidle");
+  await page.fill("#user", "user005@example.com");
+  await page.getByRole("button", { name: "Look up" }).click();
+  const successor = page.locator("#successor");
+  await successor.waitFor();
+  for (const step of ["vacation", "forward", "calendar"]) await page.locator(`#step-${step}`).uncheck();
+  // Key by key: half-way through, the address is at a domain that isn't theirs.
+  await successor.pressSequentially("user002@example.com");
+  eq("the whole address can be typed", await successor.inputValue(), "user002@example.com");
+  check("and Drive is still to be handed over", await page.locator("#step-drive").isChecked());
 
   // ------------------------------------------------------------------ New User
   console.log("\nDelegate Lookup");

@@ -4,6 +4,7 @@ import { listExternallySharedDriveFiles } from "@/lib/admin-sdk";
 import { tenantFromRequest } from "@/lib/gws";
 import { requireEmail, ValidationError } from "@/lib/validate";
 import { errorResponse } from "@/lib/api-errors";
+import { answersInTime } from "@/lib/slow-answer";
 
 /**
  * Sharing audit: files in one shared drive that are shared outside the
@@ -20,7 +21,7 @@ import { errorResponse } from "@/lib/api-errors";
  */
 const MAX_AS = 5;
 
-export async function GET(request: NextRequest) {
+async function scanFiles(request: NextRequest) {
   const noSession = await sessionRefusal(request);
   if (noSession) return noSession;
   try {
@@ -65,3 +66,5 @@ export async function GET(request: NextRequest) {
     return errorResponse(e, "Could not scan the shared drive");
   }
 }
+
+export const GET = answersInTime(scanFiles);

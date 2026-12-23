@@ -23,7 +23,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { downloadCsv, type CsvRow } from "@/lib/csv-download";
-import { askForStep, sentence } from "@/lib/job-request";
+import { askForStep, Others, sentence } from "@/lib/job-request";
 import { cn } from "@/lib/utils";
 import { tfetch, tenantPinProblem } from "@/lib/tenant-client";
 import { useLeaveGuard } from "@/lib/use-leave-guard";
@@ -255,9 +255,12 @@ export function SharedDrivesAudit({ tenantId }: { tenantId: string | null }) {
     const ac = new AbortController();
     abortRef.current = ac;
     const pinned = tenantId;
-    const ask = <T,>(url: string) =>
+    const others = new Others();
+    const ask = <T,>(url: string, askOther?: (nth: number) => Promise<Response> | null) =>
       askForStep<T>(() => tfetch(url, { signal: ac.signal }, pinned), {
         signal: ac.signal,
+        others: askOther && others,
+        askOther,
         onWait: (note) => {
           if (abortRef.current === ac) setWaiting(note);
         },
@@ -275,6 +278,23 @@ export function SharedDrivesAudit({ tenantId }: { tenantId: string | null }) {
     setScanning(true);
     // Why the scan can't go on, when it can't.
     let halted: string | null = null;
+
+    const filesUrl = (d: DriveResult, from: DriveResult["resume"]) => {
+      const qs = new URLSearchParams({
+        driveId: d.id,
+        as: from ? from.as : d.scanCandidates.join(","),
+      });
+      if (from) qs.set("pageToken", from.token);
+      return `/api/admin/sharing-audit/shared-drives/files?${qs.toString()}`;
+    };
+    /** The files of another drive: one that was read, or whose turn it would be. */
+    const askForOther = (i: number, nth: number) => {
+      const readable = list.filter((d, j) => j !== i && d.scanCandidates.length > 0 && !d.filesError);
+      const read = readable.filter((d) => d.scannedAs !== null);
+      const from = read.length > 0 ? read : readable;
+      if (from.length === 0) return null;
+      return tfetch(filesUrl(from[nth % from.length], null), { signal: ac.signal }, pinned);
+    };
 
     /** Read one drive's files, on from where an earlier scan got to. */
     const scanDrive = async (i: number) => {
@@ -294,14 +314,7 @@ export function SharedDrivesAudit({ tenantId }: { tenantId: string | null }) {
       patch(list, i, (x) => ({ ...x, state: "scanning", notFinished: false }));
       let from = d.resume;
       for (;;) {
-        const qs = new URLSearchParams({
-          driveId: d.id,
-          as: from ? from.as : d.scanCandidates.join(","),
-        });
-        if (from) qs.set("pageToken", from.token);
-        const reply = await ask<FilesPage>(
-          `/api/admin/sharing-audit/shared-drives/files?${qs.toString()}`
-        );
+        const reply = await ask<FilesPage>(filesUrl(d, from), (nth) => askForOther(i, nth));
         if (!reply.ok) {
           if (reply.stop) halted = sentence(reply.error);
           else patch(list, i, (x) => ({ ...x, state: "done", files: x.files ?? [], filesError: reply.error }));
@@ -385,7 +398,7 @@ export function SharedDrivesAudit({ tenantId }: { tenantId: string | null }) {
 
   const cancel = () => abortRef.current?.abort();
 
-  const finished = drives.filter((d) => d.state === "done").length;
+  const finished = drives.filter((d) => d.state === "done" && !d.notFinished).length;
   const filesScanned = drives.reduce((n, d) => n + d.scannedFiles, 0);
   const externalMembers = drives.reduce((n, d) => n + d.externalMembers.length, 0);
   const externalFiles = drives.reduce((n, d) => n + (d.files?.length ?? 0), 0);

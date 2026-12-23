@@ -36,7 +36,7 @@ import {
   X,
 } from "lucide-react";
 import { downloadCsv } from "@/lib/csv-download";
-import { askForStep, sentence } from "@/lib/job-request";
+import { askForStep, Others, sentence } from "@/lib/job-request";
 import { tfetch, useCurrentTenant, tenantPinProblem } from "@/lib/tenant-client";
 import { isValidEmail } from "@/lib/validate-email";
 import {
@@ -169,6 +169,12 @@ export default function Licenses() {
       // the page never mixes "not shown" with half a list.
       const setupProblem: { value: SetupProblem | null } = { value: null };
       let readSoFar = 0;
+      const others = new Others();
+      const askForOther = (id: string, nth: number) => {
+        const rest = LICENSE_PRODUCTS.filter((p) => p.id !== id);
+        const query = new URLSearchParams({ product: rest[nth % rest.length].id });
+        return tfetch(`/api/admin/licenses?${query}`, { signal: ac.signal }, pinnedTenantId);
+      };
       const readProduct = async (
         product: (typeof LICENSE_PRODUCTS)[number]
       ): Promise<
@@ -205,7 +211,12 @@ export default function Licenses() {
               }
               return res;
             },
-            { signal: ac.signal, onWait: whileReading("Reading licences…") }
+            {
+              signal: ac.signal,
+              onWait: whileReading("Reading licences…"),
+              others,
+              askOther: (nth) => askForOther(product.id, nth),
+            }
           );
           if (!live() || setupProblem.value) return null;
           if (!reply.ok) return { kind: "failed", error: reply.error };

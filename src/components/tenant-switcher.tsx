@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Check, ChevronsUpDown, Building2, PlusCircle, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -110,13 +111,13 @@ export function TenantSwitcher() {
 
   if (tenants.length === 0) {
     return (
-      <button
-        onClick={() => router.push("/tenants")}
+      <Link
+        href="/tenants"
         className="flex w-full items-center gap-2.5 rounded-lg border border-dashed border-sidebar-border px-3 py-2 text-left text-xs text-muted-foreground outline-none focus-visible:ring-3 focus-visible:ring-ring/40 transition-colors hover:border-foreground/25 hover:bg-sidebar-accent/60 hover:text-foreground"
       >
         <PlusCircle className="size-3.5 shrink-0" />
         <span className="flex-1 truncate">Add a tenant</span>
-      </button>
+      </Link>
     );
   }
 
@@ -191,17 +192,15 @@ export function TenantSwitcher() {
             })}
           </div>
           <div className="border-t border-border p-1">
-            <button
+            <Link
               role="menuitem"
-              onClick={() => {
-                setOpen(false);
-                router.push("/tenants");
-              }}
+              href="/tenants"
+              onClick={() => setOpen(false)}
               className="flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-xs text-muted-foreground outline-none focus-visible:ring-3 focus-visible:ring-ring/40 transition-colors hover:bg-muted hover:text-foreground"
             >
               <Building2 className="size-3.5" />
               Manage tenants
-            </button>
+            </Link>
           </div>
         </div>
       )}

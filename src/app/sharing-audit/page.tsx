@@ -41,7 +41,7 @@ import { tfetch, useCurrentTenant, tenantPinProblem } from "@/lib/tenant-client"
 import { useLeaveGuard } from "@/lib/use-leave-guard";
 import { useLiveList } from "@/lib/use-live-list";
 import { googleLink } from "@/lib/google-links";
-import { askForStep, sentence, type JobReply } from "@/lib/job-request";
+import { askForStep, Others, sentence, type JobReply } from "@/lib/job-request";
 import { SharedDrivesAudit } from "./shared-drives";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 
@@ -830,6 +830,24 @@ export default function SharingAudit() {
     let next = 0;
     let stopped: string | null = null;
     const waits = new Map<number, string>();
+    const askFor = (i: number) =>
+      tfetch(
+        `/api/admin/sharing-audit?user=${encodeURIComponent(targets[i].primaryEmail)}`,
+        { signal: ac.signal },
+        pinnedTenantId
+      );
+    const others = new Others();
+    /** Somebody else's Drive: the smallest one read so far, or whose turn it would be. */
+    const askForOther = (i: number, nth: number) => {
+      let smallest = -1;
+      list.forEach((p, j) => {
+        if (j === i || p.status !== "done") return;
+        if (smallest < 0 || (p.scannedFiles ?? 0) < (list[smallest].scannedFiles ?? 0)) smallest = j;
+      });
+      if (smallest >= 0) return askFor(smallest);
+      const untried = todo.filter((j) => j !== i);
+      return untried.length > 0 ? askFor(untried[nth % untried.length]) : null;
+    };
     const worker = async (_: unknown, w: number) => {
       while (next < todo.length && !ac.signal.aborted) {
         const i = todo[next++];
@@ -838,14 +856,11 @@ export default function SharingAudit() {
         let reply: JobReply<AuditResult>;
         try {
           reply = await askForStep<AuditResult>(
-            () =>
-              tfetch(
-                `/api/admin/sharing-audit?user=${encodeURIComponent(target.primaryEmail)}`,
-                { signal: ac.signal },
-                pinnedTenantId
-              ),
+            () => askFor(i),
             {
               signal: ac.signal,
+              others,
+              askOther: (nth) => askForOther(i, nth),
               onWait: (note) => {
                 if (note === null) waits.delete(w);
                 else waits.set(w, note);

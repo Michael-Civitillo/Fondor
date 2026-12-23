@@ -28,7 +28,7 @@ const secureContext = tls.createSecureContext({ key: fs.readFileSync(leaf.key), 
 
 // --- state the driver can change and read ----------------------------------
 let tenant = buildTenant();
-let settings = { latencyMs: 0, failAllTokens: false, failDirectoryAfterPages: 0, failReports: false, noDelegation: false, groupDelayMs: 0, failSignOut: false, refuseLicensing: false, licensingApiOff: false, failProduct: 0, licensePageSize: 500 };
+let settings = { latencyMs: 0, failAllTokens: false, failDirectoryAfterPages: 0, failReports: false, noDelegation: false, groupDelayMs: 0, failSignOut: false, refuseLicensing: false, licensingApiOff: false, failProduct: 0, licensePageSize: 500, faultyDrive: "" };
 const LICENSING_SCOPE = "https://www.googleapis.com/auth/apps.licensing";
 // What a new install gets wrong, for the setup checks:
 //   authorised     the scopes the Admin console lists for the key; null means
@@ -123,6 +123,8 @@ async function handle(req, res) {
     if (url.searchParams.get("useDomainAdminAccess") !== "true") return send(res, 200, { drives: [] });
     return send(res, 200, { drives: SHARED_DRIVES.map((d) => ({ id: d.id, name: d.name })) });
   }
+  // A fault of Google's own that never goes away, with one thing only.
+  if (settings.faultyDrive && url.searchParams.get("driveId") === settings.faultyDrive) return googleError(res, 500, "Internal error encountered.", "backendError");
   if (p === "/drive/v3/files") {
     const drive = SHARED_DRIVES.find((d) => d.id === url.searchParams.get("driveId"));
     if (!drive || url.searchParams.get("corpora") !== "drive") return send(res, 200, { files: [] });
@@ -386,7 +388,7 @@ const proxy = http.createServer((req, res) => {
   // Plain requests are the driver's control channel.
   const url = new URL(req.url, "http://control");
   if (url.pathname === "/__settings") {
-    settings = { ...settings, ...Object.fromEntries([...url.searchParams].map(([k, v]) => [k, v === "true" ? true : v === "false" ? false : Number(v)])) };
+    settings = { ...settings, ...Object.fromEntries([...url.searchParams].map(([k, v]) => [k, v === "true" ? true : v === "false" ? false : v === "" || Number.isNaN(Number(v)) ? v : Number(v)])) };
     directoryPages = 0;
     return send(res, 200, settings);
   }

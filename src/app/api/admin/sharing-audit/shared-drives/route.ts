@@ -4,6 +4,7 @@ import { listSharedDrives, SHARED_DRIVES_MAX_PAGE } from "@/lib/admin-sdk";
 import { tenantFromRequest } from "@/lib/gws";
 import { ValidationError } from "@/lib/validate";
 import { errorResponse } from "@/lib/api-errors";
+import { answersInTime } from "@/lib/slow-answer";
 
 /**
  * Sharing audit: the tenant's shared drives and who outside the organisation
@@ -15,7 +16,7 @@ import { errorResponse } from "@/lib/api-errors";
  * `nextPageToken`, then scans each drive's files through the sibling
  * /files route.
  */
-export async function GET(request: NextRequest) {
+async function listDrives(request: NextRequest) {
   const noSession = await sessionRefusal(request);
   if (noSession) return noSession;
   try {
@@ -51,3 +52,5 @@ export async function GET(request: NextRequest) {
     return errorResponse(e, "Could not list shared drives");
   }
 }
+
+export const GET = answersInTime(listDrives);

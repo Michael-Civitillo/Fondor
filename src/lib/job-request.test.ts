@@ -3,7 +3,7 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
-import { askForStep, PATIENCE_MS, SIGNED_OUT } from "./job-request";
+import { askForStep, Others, PATIENCE_MS, SIGNED_OUT } from "./job-request";
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const settle = async () => {
@@ -12,26 +12,34 @@ const settle = async () => {
 type Step = () => Response | Promise<Response>;
 
 /** Run one step against these answers (the last one stays), letting time pass. */
-async function run(steps: Step[], opts: { forMs?: number; signal?: AbortSignal } = {}) {
+async function run(
+  steps: Step[],
+  opts: { forMs?: number } & Partial<Parameters<typeof askForStep>[1]> & { each?: (ms: number) => void } = {}
+) {
   let sent = 0;
   const notes: string[] = [];
   let done = false;
   const reply = askForStep<string>(async () => steps[Math.min(sent++, steps.length - 1)](), {
     signal: opts.signal ?? new AbortController().signal,
     onWait: (note) => note && notes.push(note),
+    others: opts.others,
+    askOther: opts.askOther,
   }).finally(() => (done = true));
   reply.catch(() => {});
-  for (let t = 0; !done && t <= (opts.forMs ?? 10 * 60_000); t += 1_000) {
+  let took = 0;
+  for (; !done && took <= (opts.forMs ?? 30 * 60_000); took += 1_000) {
     await settle();
-    mock.timers.tick(1_000);
+    opts.each?.(took);
+    await settle();
+    if (!done) mock.timers.tick(1_000);
   }
   await settle();
-  return { reply: done ? await reply.catch((e) => e as Error) : null, sent: () => sent, notes };
+  return { reply: done ? await reply.catch((e) => e as Error) : null, sent: () => sent, notes, seconds: took / 1000 };
 }
 const fine: Step = () => json({ success: true, data: "x" });
 const offline: Step = () => Promise.reject(new TypeError("Failed to fetch"));
 
-beforeEach(() => mock.timers.enable({ apis: ["setTimeout"] }));
+beforeEach(() => mock.timers.enable({ apis: ["setTimeout", "Date"] }));
 afterEach(() => mock.timers.reset());
 
 describe("askForStep", () => {
@@ -73,5 +81,78 @@ describe("askForStep", () => {
     await settle();
     ac.abort();
     await assert.rejects(reply, { name: "AbortError" });
+  });
+});
+
+describe("a step that is never answered, among others that have nothing to do with it", () => {
+  const faulty: Step = () => json({ success: false, error: "Backend Error", retry: true }, 502);
+  const GIVEN_UP = { ok: false, error: "Backend Error", stop: null, givenUp: true };
+  const answered = (others: Others) => (others.answeredAt = Date.now());
+
+  it("is given up on within half a minute while the others are answered", async () => {
+    const others = new Others();
+    const r = await run([faulty], { others, each: () => answered(others) });
+    assert.deepEqual(r.reply, GIVEN_UP);
+    assert.equal(r.sent(), 4);
+    assert.ok(r.seconds < 30, `${r.seconds} s`);
+  });
+
+  it("is told from everything being away by asking for one of the others", async () => {
+    // Nobody else is at work: the first, the last, or the only one left.
+    const asked: number[] = [];
+    const r = await run([faulty], { others: new Others(), askOther: async (nth) => (asked.push(nth), fine()) });
+    assert.deepEqual([r.reply, asked], [GIVEN_UP, [3]]);
+
+    // The next one is no better, and the one after that is.
+    const two = await run([faulty], { others: new Others(), askOther: async (nth) => (nth < 5 ? faulty() : fine()) });
+    assert.deepEqual([two.reply, two.sent()], [GIVEN_UP, 6]);
+  });
+
+  it("is waited for, and stops the job, when nobody is answered", async () => {
+    for (const askOther of [async () => faulty(), async () => offline(), () => null, undefined]) {
+      const others = new Others();
+      // Answered until just before, which says nothing about now.
+      answered(others);
+      const r = await run([faulty], { others, askOther });
+      assert.deepEqual(r.reply, { ok: false, error: "Backend Error", stop: "unreachable" });
+      assert.equal(r.sent(), PATIENCE_MS.length + 1);
+    }
+  });
+
+  it("is not blamed for an outage that ends while it waits", async () => {
+    const others = new Others();
+    const start = Date.now();
+    const isBack = () => Date.now() - start > 40_000;
+    const r = await run([() => (isBack() ? fine() : faulty())], {
+      others,
+      askOther: async () => (isBack() ? fine() : faulty()),
+      each: () => isBack() && answered(others),
+    });
+    assert.deepEqual(r.reply, { ok: true, data: "x" });
+  });
+
+  it("stops a job that changes things once a few in a row went that way", async () => {
+    const others = new Others(3);
+    const askOther = async () => fine();
+    for (let i = 0; i < 3; i++) assert.deepEqual((await run([faulty], { others, askOther })).reply, GIVEN_UP);
+    const fourth = await run([faulty], { others, askOther });
+    assert.deepEqual(fourth.reply, { ok: false, error: "Backend Error", stop: "unreachable" });
+    // One that goes through shows that it can be done.
+    await run([fine], { others });
+    assert.deepEqual((await run([faulty], { others, askOther })).reply, GIVEN_UP);
+  });
+
+  it("is not asked for many times when it takes minutes to fail", async () => {
+    // The server has tried for ten seconds each time.
+    const steady: Step = () => new Promise((resolve) => setTimeout(() => resolve(faulty() as Response), 10_000));
+    const twice = await run([steady], { others: new Others(), askOther: async () => fine() });
+    assert.deepEqual([twice.reply, twice.sent()], [GIVEN_UP, 2]);
+    // Behind a proxy that cuts a long answer off, or with a message that hangs.
+    const slow: Step = () => new Promise((resolve) => setTimeout(() => resolve(faulty() as Response), 120_000));
+    const alone = await run([slow], { others: new Others(), askOther: async () => fine() });
+    assert.deepEqual([alone.reply, alone.sent()], [GIVEN_UP, 2]);
+    const away = await run([slow]);
+    assert.deepEqual(away.reply, { ok: false, error: "Backend Error", stop: "unreachable" });
+    assert.ok(away.seconds < 9 * 60, `${away.seconds} s`);
   });
 });

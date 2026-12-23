@@ -109,6 +109,20 @@ export class GoogleTimeoutError extends Error {
 }
 
 /**
+ * A call that keeps failing as if Google were away, while Google answers
+ * others like it: the trouble is with this one message, file or account.
+ */
+export class OwnFaultError extends Error {
+  /** Google's status, so that routes answer as they do for any refusal. */
+  readonly status?: number;
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "OwnFaultError";
+    this.status = httpStatusOf(cause) ?? undefined;
+  }
+}
+
+/**
  * True for our own cancellation and for the shapes an aborted fetch reaches us
  * as through gaxios (which copies the DOMException name into `code`).
  * Deliberately does NOT match GoogleTimeoutError: that is our own per-call
@@ -278,6 +292,18 @@ function failedAtTokenRequest(e: unknown): boolean {
   return false;
 }
 
+/**
+ * Failures of a call that had been sent before, and may have been carried out
+ * then. The last try can fail in a way that surely did nothing (the name no
+ * longer resolves), and by itself said that nothing had been changed.
+ */
+const sentBefore = new WeakSet<object>();
+
+/** Note that an earlier try of the call that ended with `e` may have gone through. */
+export function noteEarlierTry(e: unknown): void {
+  if (typeof e === "object" && e !== null) sentBefore.add(e);
+}
+
 /** What a failed call says about the calls that were to come after it. */
 export interface FailureVerdict {
   /**
@@ -301,6 +327,13 @@ export interface FailureVerdict {
  * finished with most of a mailbox missing.
  */
 export function judgeFailure(e: unknown): FailureVerdict {
+  const verdict = judgeLastTry(e);
+  if (typeof e === "object" && e !== null && sentBefore.has(e)) verdict.applied = "unknown";
+  return verdict;
+}
+
+function judgeLastTry(e: unknown): FailureVerdict {
+  if (e instanceof OwnFaultError) return { ...judgeFailure(e.cause), about: "item" };
   if (failedAtTokenRequest(e)) {
     const answer = tokenAnswerOf(e);
     return { about: answer === "none" ? "moment" : "access", applied: "no" };
@@ -333,14 +366,112 @@ export function isPassingFailure(e: unknown): boolean {
   return judgeFailure(e).about === "moment";
 }
 
+/** Does Google answer this? A refusal is an answer too. */
+export async function isAnswered(ask: () => Promise<unknown>): Promise<boolean> {
+  try {
+    await ask();
+    return true;
+  } catch (e) {
+    if (isAbortError(e)) throw e;
+    return !isPassingFailure(e);
+  }
+}
+
 /**
- * The failure behind all these failures, when they are not about what was
- * asked. Many accounts are read side by side, and one that can't be read is
- * reported against that account. But when half of them fail in a way that
- * passes by itself, it is the connection that went, or Google asking for a
- * pause, and the same page asked for again later has all the answers.
+ * Read one of many things, telling a fault of its own from Google being away.
+ *
+ * A server error or a timeout usually means that Google is out of reach for a
+ * moment, and that the same request is worth making again. For some messages,
+ * files and accounts it is all Google ever answers, and a job that waited for
+ * a better answer never got past them. So `other`, the same kind of question
+ * about something else, is asked as well: when that is answered, and this one
+ * fails again, and that is answered again, it is thrown as an OwnFaultError.
  */
-export function outageAmong(failures: readonly unknown[], asked: number): unknown | null {
-  const passing = failures.filter(isPassingFailure);
-  return passing.length >= Math.max(3, asked / 2) ? passing[0] : null;
+export async function readSurely<T>(
+  read: () => Promise<T>,
+  other: () => Promise<unknown>
+): Promise<T> {
+  for (let again = false; ; again = true) {
+    try {
+      return await read();
+    } catch (e) {
+      if (isAbortError(e) || !isPassingFailure(e) || !(await isAnswered(other))) throw e;
+      // One that sat out its time limit has done so twice by now.
+      if (again || e instanceof GoogleTimeoutError) throw new OwnFaultError(e);
+    }
+  }
+}
+
+/**
+ * Ask about each of many accounts, side by side, and hand every answer to
+ * `take`. Resolves with those that could not be read, each with its reason.
+ *
+ * One that fails as if Google were away is asked about again once the others
+ * are through. If it fails again while a question that was answered before
+ * still is, the trouble is with that account. If not, Google is away, and that
+ * is thrown: nothing is said about any account, and the caller asks for all of
+ * them again later.
+ */
+export async function askAboutEach<T, R>(
+  items: readonly T[],
+  ask: (item: T) => Promise<R>,
+  take: (item: T, answer: R) => void,
+  opts: {
+    concurrency: number;
+    signal?: AbortSignal;
+    /** A question of the same kind, for when none of the items was answered. */
+    other: () => Promise<unknown>;
+  }
+): Promise<Array<{ item: T; error: unknown }>> {
+  const unread: Array<{ item: T; error: unknown }> = [];
+  let known: { item: T } | null = null;
+  const ofOther = () => (known ? ask(known.item) : opts.other());
+
+  /** Those of `list` that failed in a way that may pass. */
+  const round = async (list: readonly T[]) => {
+    const passing: Array<{ item: T; error: unknown }> = [];
+    let next = 0;
+    // Faults since the last answer. Once every worker has met one, find out
+    // whether Google is there at all before going through the rest.
+    let inARow = 0;
+    let checking: Promise<boolean> | null = null;
+    const worker = async () => {
+      while (next < list.length) {
+        if (opts.signal?.aborted) throw new RequestAbortedError();
+        const item = list[next++];
+        try {
+          const answer = await ask(item);
+          known ??= { item };
+          inARow = 0;
+          take(item, answer);
+        } catch (error) {
+          if (isAbortError(error)) throw error;
+          if (!isPassingFailure(error)) {
+            inARow = 0;
+            unread.push({ item, error });
+            continue;
+          }
+          passing.push({ item, error });
+          if (++inARow < opts.concurrency) continue;
+          checking ??= isAnswered(ofOther).finally(() => (checking = null));
+          if (!(await checking)) {
+            next = list.length;
+            throw error;
+          }
+          inARow = 0;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(opts.concurrency, list.length) }, worker));
+    return passing;
+  };
+
+  const once = await round(items);
+  // One that sat out its time limit has done so twice by now.
+  const satOut = once.filter((f) => f.error instanceof GoogleTimeoutError);
+  const others = once.filter((f) => !satOut.includes(f)).map((f) => f.item);
+  const twice = [...satOut, ...(others.length > 0 ? await round(others) : [])];
+  if (twice.length === 0) return unread;
+  if (!(await isAnswered(ofOther))) throw twice[0].error;
+  return [...unread, ...twice];
 }

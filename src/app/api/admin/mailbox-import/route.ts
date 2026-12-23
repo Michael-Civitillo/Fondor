@@ -108,6 +108,16 @@ export const POST = ownGate(async (request: NextRequest) => {
       signal: request.signal,
       probe: body.probe === true,
     });
+    if (result.interrupted && typeof body.probe !== "boolean") {
+      // From a page that was opened before `interrupted` existed. It takes any
+      // answer for the whole batch, so what was not sent is told as failed.
+      const told = new Set([...(result.insertedIndexes ?? []), ...result.errors.map((e) => e.index)]);
+      for (let index = 0; index < batchSize; index++) {
+        if (told.has(index)) continue;
+        result.failed++;
+        result.errors.push({ index, message: `Not added: ${result.interrupted.reason}` });
+      }
+    }
 
     audit({
       action: "mailbox_import.batch",

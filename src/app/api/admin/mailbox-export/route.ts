@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { sessionRefusal } from "@/lib/route-guard";
 import { exportMailboxPage, isAbortError } from "@/lib/admin-sdk";
+import { RequestAbortedError } from "@/lib/google-errors";
 import { tenantFromRequest } from "@/lib/gws";
 import { requireEmail, ValidationError } from "@/lib/validate";
 import { audit } from "@/lib/audit";
@@ -8,6 +9,7 @@ import { actorFromRequest } from "@/lib/session";
 import { acquireSlot, BusyError } from "@/lib/concurrency";
 import { errorResponse } from "@/lib/api-errors";
 import { exportPageResponse } from "@/lib/mailbox-export-response";
+import { answersInTime } from "@/lib/slow-answer";
 
 // When each (tenant, operator, mailbox) export was last written to the audit
 // log. The log records who read whose mail. Every request that starts an
@@ -58,7 +60,7 @@ function claimExportAudit(key: string, startsExport: boolean, now = Date.now()):
  * page of large messages can't blow the response size. The client chains
  * `nextPageToken` to walk the rest of the mailbox.
  */
-export async function GET(request: NextRequest) {
+async function exportPage(request: NextRequest) {
   const noSession = await sessionRefusal(request);
   if (noSession) return noSession;
   // Resolved before the try so the error path can attribute the failure too.
@@ -160,6 +162,8 @@ export async function GET(request: NextRequest) {
     // Not for a HEAD request, which the framework also brings here: its body
     // is never read, so nothing would ever give the slot back.
     if (request.method === "HEAD") return new Response(null);
+    // Nor for somebody who has gone already: "abort" does not come twice.
+    if (request.signal.aborted) throw new RequestAbortedError();
     const sent = release;
     release = null;
     request.signal.addEventListener("abort", sent, { once: true });
@@ -184,3 +188,5 @@ export async function GET(request: NextRequest) {
     release?.();
   }
 }
+
+export const GET = answersInTime(exportPage);

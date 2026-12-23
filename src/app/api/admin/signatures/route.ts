@@ -7,6 +7,7 @@ import { audit } from "@/lib/audit";
 import { errorResponse } from "@/lib/api-errors";
 import { actorFromRequest } from "@/lib/session";
 import { readCappedJson, BODY_TOO_LARGE } from "@/lib/request-body";
+import { answersInTime } from "@/lib/slow-answer";
 
 /**
  * Set one person's email signature from a template.
@@ -23,7 +24,7 @@ import { readCappedJson, BODY_TOO_LARGE } from "@/lib/request-body";
  */
 const MAX_BODY_BYTES = 32 * 1024;
 
-export async function POST(request: NextRequest) {
+async function setSignature(request: NextRequest) {
   const noSession = await sessionRefusal(request);
   if (noSession) return noSession;
   const actor = await actorFromRequest(request);
@@ -77,3 +78,5 @@ export async function POST(request: NextRequest) {
     return errorResponse(e);
   }
 }
+
+export const POST = answersInTime(setSignature);

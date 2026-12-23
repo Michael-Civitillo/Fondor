@@ -4,6 +4,7 @@ import { listExternallySharedFiles } from "@/lib/admin-sdk";
 import { tenantFromRequest } from "@/lib/gws";
 import { requireEmail, ValidationError } from "@/lib/validate";
 import { errorResponse } from "@/lib/api-errors";
+import { answersInTime } from "@/lib/slow-answer";
 
 /**
  * Per-user external-sharing audit.
@@ -19,7 +20,7 @@ import { errorResponse } from "@/lib/api-errors";
  * includes `nextPageToken` so the client can chain a follow-up call to
  * continue from where this one stopped.
  */
-export async function GET(request: NextRequest) {
+async function scanUser(request: NextRequest) {
   const noSession = await sessionRefusal(request);
   if (noSession) return noSession;
   try {
@@ -47,3 +48,5 @@ export async function GET(request: NextRequest) {
     return errorResponse(e, "Sharing audit failed");
   }
 }
+
+export const GET = answersInTime(scanUser);

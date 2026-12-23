@@ -14,8 +14,10 @@ import {
   json,
   networkError,
   type Call,
+  quickWaits,
 } from "./test-support/fake-google";
 
+quickWaits();
 const fake = installFakeGoogle();
 const google = fake.google;
 let tenant: Tenant;
@@ -214,6 +216,23 @@ describe("applySignature", () => {
     const again = await applySignature(tenant, JANE, DEFAULT_SIGNATURE_TEMPLATE, "run-3");
     assert.deepEqual([again.changed, again.previous], [true, "<div>Sent from my phone</div>"]);
     assert.equal(writes().length, 0);
+  });
+
+  it("has it when Gmail keeps the new signature in words of its own", async () => {
+    sendAs[JANE] = [{ sendAsEmail: JANE, isPrimary: true, signature: "<b>The original</b>" }];
+    google.reset((call) => {
+      const res = handler(call);
+      // Google says it sanitizes the HTML before it saves it.
+      const own = sendAs[JANE][0];
+      if (call.method === "PATCH") own.signature = own.signature!.replace("<a ", '<a target="_blank" ');
+      return res;
+    });
+    const first = await applySignature(tenant, JANE, DEFAULT_SIGNATURE_TEMPLATE, "run-4");
+    const again = await applySignature(tenant, JANE, DEFAULT_SIGNATURE_TEMPLATE, "run-4");
+    assert.deepEqual([first.previous, again.previous], ["<b>The original</b>", "<b>The original</b>"]);
+    // Another run starts from what is there now.
+    const later = await applySignature(tenant, JANE, DEFAULT_SIGNATURE_TEMPLATE, "run-5");
+    assert.match(later.previous, /target="_blank"/);
   });
 
   it("leaves a mailbox that already has exactly this signature untouched", async () => {

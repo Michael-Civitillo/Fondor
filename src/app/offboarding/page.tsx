@@ -361,6 +361,9 @@ export default function Offboarding() {
   const mailStops = runs("suspend") && (runs("forward") || runs("vacation"));
   const canStillSignIn = !runs("suspend") && !(runs("password") && runs("signOut"));
   const needsSuccessor = selectedSteps.some((s) => s.needsSuccessor);
+  // The box goes by what is ticked, not by what would run: a domain that is
+  // half typed counts as outside, and Drive, for one, is then left out.
+  const asksForSuccessor = STEPS.some((s) => s.needsSuccessor && enabled[s.id]);
   // Compared with the account the lookup found, not with what was typed in
   // the Leaver box: that may be an alias, or edited since the lookup.
   const leaverAddress = preflight?.user.primaryEmail.toLowerCase() ?? "";
@@ -654,7 +657,7 @@ export default function Offboarding() {
                 )}
 
                 {/* Successor */}
-                {needsSuccessor && (
+                {asksForSuccessor && (
                   <div className="space-y-2">
                     <Label htmlFor="successor">Successor</Label>
                     <Input

@@ -33,7 +33,7 @@ import {
 } from "lucide-react";
 import { askForStep, MAY_BE_DONE, sentence } from "@/lib/job-request";
 import { useLeaveGuard } from "@/lib/use-leave-guard";
-import { tenantPinProblem, tfetch, useCurrentTenant } from "@/lib/tenant-client";
+import { forTenant, tenantPinProblem, tfetch, useCurrentTenant } from "@/lib/tenant-client";
 import { cn } from "@/lib/utils";
 
 /** Mailboxes that couldn't be checked, listed by name; the rest are counted. */
@@ -650,7 +650,7 @@ export default function DelegationLookup() {
                   Admin knows the exact date for delegations granted through
                   it (from the{" "}
                   <Link
-                    href="/audit-log"
+                    href={forTenant("/audit-log", tenantId)}
                     target="_blank"
                     className="underline underline-offset-2"
                   >

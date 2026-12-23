@@ -229,7 +229,28 @@ describe("readBulkInput", () => {
   });
 
   it("takes any name for the only column there is", () => {
-    assert.deepEqual(bodies(`E-mail address\n${A}\n${B}`, OPERATIONS.suspend).map((b) => b.user), [A, B]);
+    for (const name of ["E-mail address", "user", "Primary email", "UPN"]) {
+      const { rows, note } = readBulkInput(`${name}\n${A}\n${B}`, OPERATIONS.suspend);
+      assert.deepEqual([rows.map((r) => r[0]), note], [[A, B], undefined], name);
+    }
+    // A name not known for one: said, in case it was somebody.
+    const { rows, note } = readBulkInput(`Benutzer\n${A}`, OPERATIONS.suspend);
+    assert.deepEqual(rows, [[A]]);
+    assert.match(note ?? "", /"Benutzer", was taken for the name of the column/);
+  });
+
+  it("does not take a mistyped first address for the name of the column", () => {
+    const { rows } = readBulkInput(`alice.example.com\n${B}`, OPERATIONS.suspend);
+    assert.equal(rows.length, 2);
+    assert.ok(rowProblem(rows[0], OPERATIONS.suspend));
+  });
+
+  it("refuses a row with more on it than the columns named", () => {
+    for (const header of ["user,delegate", "user,delegate,"]) {
+      const { rows } = readBulkInput(`${header}\n${A},${B},${G}\n${A},${B},`, add);
+      assert.match(rowProblem(rows[0], add) ?? "", /more than the 2 columns/, header);
+      assert.equal(rowProblem(rows[1], add), null, header);
+    }
   });
 
   it("without names, goes by position and drops no address on the way", () => {

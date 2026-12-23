@@ -14,6 +14,7 @@ import { audit, boundedParams } from "@/lib/audit";
 import { errorResponse } from "@/lib/api-errors";
 import { actorFromRequest } from "@/lib/session";
 import { readCappedJson, BODY_TOO_LARGE } from "@/lib/request-body";
+import { answersInTime } from "@/lib/slow-answer";
 
 /**
  * Licences.
@@ -55,7 +56,7 @@ function failure(e: unknown): NextResponse {
   );
 }
 
-export async function GET(request: NextRequest) {
+async function listLicenses(request: NextRequest) {
   const noSession = await sessionRefusal(request);
   if (noSession) return noSession;
   try {
@@ -136,3 +137,5 @@ async function change(request: NextRequest, kind: "assign" | "remove") {
 
 export const POST = (request: NextRequest) => change(request, "assign");
 export const DELETE = (request: NextRequest) => change(request, "remove");
+
+export const GET = answersInTime(listLicenses);

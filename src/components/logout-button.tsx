@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { LogOut, Loader2 } from "lucide-react";
 import { useRouter } from "next/navigation";
+import { mayLeave } from "@/lib/use-leave-guard";
 import { cn } from "@/lib/utils";
 
 export function LogoutButton({ className }: { className?: string }) {
@@ -13,7 +14,7 @@ export function LogoutButton({ className }: { className?: string }) {
   const [failed, setFailed] = useState(false);
 
   async function logout() {
-    if (busy) return;
+    if (busy || !mayLeave()) return;
     setBusy(true);
     setFailed(false);
     const done = await fetch("/api/auth/logout", { method: "POST" }).then(

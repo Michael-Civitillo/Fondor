@@ -11,6 +11,7 @@ import { isValidEmail, requireEmail, ValidationError } from "@/lib/validate";
 import { errorResponse } from "@/lib/api-errors";
 import { readCappedJson, BODY_TOO_LARGE } from "@/lib/request-body";
 import type { Tenant } from "@/lib/tenant-types";
+import { answersInTime } from "@/lib/slow-answer";
 
 /**
  * Reverse delegation lookup: every mailbox a user has delegate access to.
@@ -148,7 +149,7 @@ export async function GET(request: NextRequest) {
   }
 }
 
-export async function POST(request: NextRequest) {
+async function lookUpPage(request: NextRequest) {
   const noSession = await sessionRefusal(request);
   if (noSession) return noSession;
   const body = await readCappedJson(request, MAX_BODY_BYTES);
@@ -184,3 +185,5 @@ export async function POST(request: NextRequest) {
     return errorResponse(e, "Delegation lookup failed");
   }
 }
+
+export const POST = answersInTime(lookUpPage);

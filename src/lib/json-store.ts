@@ -98,7 +98,13 @@ export function readJsonObjectFile(
     }
     return parsed as Record<string, unknown>;
   } catch (e) {
-    quarantineFile(storePath, `is not valid JSON (${e instanceof Error ? e.message : String(e)})`);
+    // Only where: the parser's own message quotes what is there, and that may
+    // be part of a secret.
+    const at = /line (\d+) column (\d+)/.exec(e instanceof Error ? e.message : "");
+    quarantineFile(
+      storePath,
+      `is not valid JSON${at ? ` (line ${at[1]}, character ${at[2]})` : ""}`
+    );
     return null;
   }
 }

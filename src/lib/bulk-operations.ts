@@ -232,6 +232,10 @@ export const OPERATIONS: Record<OperationId, OperationDef> = {
   },
 };
 
+/** What people call the one column of an operation on accounts. */
+const ACCOUNT_COLUMN =
+  /^(users?|(user|primary|work)?e?mails?(address(es)?)?|address(es)?|accounts?|members?|username|login|upn|userprincipalname)$/;
+
 /** A column's name as people write it, without case, spaces or "(optional)". */
 const plainName = (name: string) =>
   name.replace(/\(.*?\)/g, "").toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -268,8 +272,16 @@ export function readBulkInput(text: string, def: OperationDef): BulkInput {
   }
   const header = parsed[0].map(plainName);
   const body = parsed.slice(1);
-  // One column needs no name to be told from the others.
-  if (names.length === 1 && header.filter(Boolean).length === 1 && header[0]) return { rows: body };
+  // One column needs no name to be told from the others. But the first row may
+  // also be an address typed without its @, and somebody would be left out.
+  if (names.length === 1 && header.filter(Boolean).length === 1 && header[0]) {
+    if (ACCOUNT_COLUMN.test(header[0])) return { rows: body };
+    if (parsed[0][0].includes(".")) return { rows: parsed };
+    return {
+      rows: body,
+      note: `The first row, "${parsed[0][0]}", was taken for the name of the column.`,
+    };
+  }
 
   const at = names.map((name) => header.indexOf(name));
   const missing = def.columns.slice(0, required).filter((_, i) => at[i] === -1);
@@ -288,7 +300,11 @@ export function readBulkInput(text: string, def: OperationDef): BulkInput {
   }
   const ignored = parsed[0].filter((cell, i) => cell && !at.includes(i));
   return {
-    rows: body.map((cells) => at.map((i) => (i === -1 ? "" : cells[i] ?? ""))),
+    // A cell in a column without a name stays on the row, as one too many.
+    rows: body.map((cells) => [
+      ...at.map((i) => (i === -1 ? "" : cells[i] ?? "")),
+      ...cells.filter((cell, i) => cell && !header[i]),
+    ]),
     ...(ignored.length > 0
       ? { note: `Columns not used by this operation: ${ignored.join(", ")}.` }
       : {}),

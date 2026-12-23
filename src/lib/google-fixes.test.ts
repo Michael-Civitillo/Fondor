@@ -40,8 +40,10 @@ import {
   networkError,
   type Call,
   type Handler,
+  quickWaits,
 } from "./test-support/fake-google";
 
+quickWaits();
 const fake = installFakeGoogle();
 const google = fake.google;
 let tenant: Tenant;
@@ -351,8 +353,8 @@ describe("Drive folder transfer", () => {
       totals.transferred += out.transferred;
       totals.alreadyOwned += out.alreadyOwned;
       totals.notOwned += out.notOwned;
-      totals.errors += out.errors.length;
-      totals.unopened += out.unopened.length;
+      totals.errors += out.errors.filter((e) => !e.unopened).length;
+      totals.unopened += out.errors.filter((e) => e.unopened).length;
       stalled = out.stalled;
       cursor = out.nextCursor;
     }
@@ -378,7 +380,8 @@ describe("Drive folder transfer", () => {
         if (path === "/drive/v3/files" && call.url.searchParams.get("q")?.includes("folderSub001")) {
           return json({ files: names.map((id) => ({ id, name: id, mimeType: "text/plain", ownedByMe: owners[id] === undefined, owners: [{ emailAddress: owners[id] ?? "alice@example.com" }], permissions: [perm(owners[id] ?? "alice@example.com", { role: "owner" })] })) });
         }
-        if (call.method === "POST" && path.includes("fileMany") && left-- <= 0) return networkError("ENOTFOUND");
+        if (left <= 0 && path !== "/drive/v3/files") return networkError("ENOTFOUND");
+        if (call.method === "POST" && path.includes("fileMany")) left--;
         return tree(call, path, owners);
       })
     );
@@ -396,10 +399,14 @@ describe("Drive folder transfer", () => {
   it("asks again for a folder it could not list, and names one Drive won't open", async () => {
     const owners: Record<string, string> = {};
     let answer: (() => Response) | null = () => networkError("ECONNRESET");
+    let reached = false;
+    let onlyThere = false;
     google.reset(
-      withDirectory((call, path) =>
-        answer && path === "/drive/v3/files" && call.url.searchParams.get("q")?.includes("folderSub001") ? answer() : tree(call, path, owners)
-      )
+      withDirectory((call, path) => {
+        const asked = path === "/drive/v3/files" && Boolean(call.url.searchParams.get("q")?.includes("folderSub001"));
+        reached ||= asked;
+        return answer && (onlyThere ? asked : reached) ? answer() : tree(call, path, owners);
+      })
     );
     const first = await runAll(buildInitialTransferCursor(["folderTop001"]));
     assert.equal(first.stalled?.retry, true);
@@ -407,9 +414,127 @@ describe("Drive folder transfer", () => {
     answer = null;
     assert.equal((await runAll(first.cursor)).totals.transferred, 2, "the file in it, and the selected folder");
 
+    onlyThere = true;
     answer = () => googleError(403, "The user does not have sufficient permissions for this file.", "insufficientFilePermissions");
     const refused = await runAll(buildInitialTransferCursor(["folderTop001"]));
     assert.deepEqual([refused.totals.unopened, refused.totals.errors, refused.cursor], [1, 0, null]);
+    // Drive has a fault with that one folder, every time, and with no other.
+    answer = () => networkError("ECONNRESET");
+    const faulty = await runAll(buildInitialTransferCursor(["folderTop001"]));
+    assert.deepEqual([faulty.totals.unopened, faulty.stalled, faulty.cursor], [1, undefined, null]);
+  });
+
+  /** As the page does: chunk after chunk, asking again after a stall, `patience` times without progress. */
+  const runOn = async (cursor: DriveTransferCursor | null, patience = 8) => {
+    const done = { moved: 0, errors: [] as DriveTransferProgress["errors"], waits: 0, stalled: undefined as DriveTransferProgress["stalled"] };
+    for (let waits = 0; cursor; ) {
+      const out: DriveTransferProgress = await transferDriveFoldersOwnership(tenant, "alice@example.com", "bob@example.com", sanitizeTransferCursor(JSON.parse(JSON.stringify(cursor))));
+      done.moved += out.transferred;
+      done.errors.push(...out.errors);
+      done.stalled = out.stalled;
+      cursor = out.nextCursor;
+      if (!out.stalled) continue;
+      if (out.transferred + out.alreadyOwned + out.notOwned + out.errors.length > 0) waits = 0;
+      if (waits++ >= patience) break;
+      done.waits++;
+    }
+    return { ...done, cursor };
+  };
+  /** The subfolder holds 60 files; `fault` is what comes of moving one. */
+  const manyFiles = (owners: Record<string, string>, fault: (id: string) => Response | null) => {
+    const names = Array.from({ length: 60 }, (_, i) => `fileMany${String(i).padStart(4, "0")}`);
+    return withDirectory((call, path) => {
+      if (path === "/drive/v3/about") return json({ user: { emailAddress: "alice@example.com" } });
+      if (path === "/drive/v3/files" && call.url.searchParams.get("q")?.includes("folderSub001")) {
+        return json({ files: names.map((id) => ({ id, name: `${id}.txt`, mimeType: "text/plain", ownedByMe: owners[id] === undefined, owners: [{ emailAddress: owners[id] ?? "alice@example.com" }], permissions: [perm(owners[id] ?? "alice@example.com", { role: "owner" })] })) });
+      }
+      return (call.method === "POST" ? fault(path.split("/")[4]) : null) ?? tree(call, path, owners);
+    });
+  };
+  const backendError = () => googleError(503, "Backend Error", "backendError");
+
+  it("moves everything else when Drive always has a fault with one file, and names that one", async () => {
+    const owners: Record<string, string> = {};
+    google.reset(manyFiles(owners, (id) => (id === "fileMany0003" ? backendError() : null)));
+    const run = await runOn(buildInitialTransferCursor(["folderTop001"]));
+    assert.equal(run.moved, 61, "59 files, the subfolder and the selected folder");
+    assert.deepEqual(run.errors, [{ id: "fileMany0003", name: "fileMany0003.txt", message: "Backend Error" }]);
+    assert.deepEqual([run.cursor, run.stalled], [null, undefined]);
+    assert.ok(run.waits <= 3, `the page waited ${run.waits} times`);
+  });
+
+  it("gets past any number of them in a row, and past a selected folder", async () => {
+    const owners: Record<string, string> = {};
+    const bad = (id: string) => id === "folderTop001" || (id.startsWith("fileMany") && Number(id.slice(-4)) < 25);
+    google.reset(manyFiles(owners, (id) => (bad(id) ? backendError() : null)));
+    const run = await runOn(buildInitialTransferCursor(["folderTop001"]));
+    assert.deepEqual([run.moved, run.errors.length, run.cursor], [36, 26, null]);
+  });
+
+  it("blames nothing for a fault that passes, however many items it met", async () => {
+    const owners: Record<string, string> = {};
+    let faults = 40;
+    google.reset(manyFiles(owners, () => (faults-- > 0 ? backendError() : null)));
+    const run = await runOn(buildInitialTransferCursor(["folderTop001"]));
+    assert.deepEqual([run.moved, run.errors, run.cursor], [62, [], null]);
+    assert.equal(new Set(Object.values(owners)).size, 1);
+  });
+
+  it("names a long last stretch of files that can't be moved, once the folder could", async () => {
+    const owners: Record<string, string> = {};
+    google.reset(manyFiles(owners, (id) => (id.startsWith("fileMany") && Number(id.slice(-4)) >= 20 ? backendError() : null)));
+    const run = await runOn(buildInitialTransferCursor(["folderTop001"]));
+    assert.deepEqual([run.moved, run.errors.length, run.cursor], [22, 40, null]);
+  });
+
+  it("stops with the reason, and not a list of every file, when none can be moved", async () => {
+    const owners: Record<string, string> = {};
+    google.reset(manyFiles(owners, () => backendError()));
+    const run = await runOn(buildInitialTransferCursor(["folderTop001"]));
+    assert.deepEqual([run.moved, run.errors, run.stalled], [0, [], { reason: "Backend Error", retry: true }]);
+    // Carried on with once it can be done.
+    google.reset(manyFiles(owners, () => null));
+    const rest = await runOn(run.cursor);
+    assert.deepEqual([rest.moved, rest.errors, rest.cursor], [62, [], null]);
+  });
+
+  it("is not held up by more files Drive has a fault with than it can set aside", async () => {
+    // 700 of them, and as many that can be moved, page after page.
+    const owners: Record<string, string> = {};
+    const bad = (id: string) => /^fileMany/.test(id) && Number(id.slice(-4)) % 2 === 0;
+    google.reset(
+      withDirectory((call, path) => {
+        if (path === "/drive/v3/about") return json({ user: { emailAddress: "alice@example.com" } });
+        if (path === "/drive/v3/files" && call.url.searchParams.get("q")?.includes("folderSub001")) {
+          const from = Number(call.url.searchParams.get("pageToken") ?? 0);
+          const size = Number(call.url.searchParams.get("pageSize"));
+          const files = Array.from({ length: Math.min(size, 1400 - from) }, (_, i) => `fileMany${String(from + i).padStart(4, "0")}`).map((id) => ({ id, name: id, mimeType: "text/plain", ownedByMe: owners[id] === undefined, owners: [{ emailAddress: owners[id] ?? "alice@example.com" }], permissions: [perm(owners[id] ?? "alice@example.com", { role: "owner" })] }));
+          return json({ files, ...(from + size < 1400 ? { nextPageToken: String(from + size) } : {}) });
+        }
+        return call.method === "POST" && bad(path.split("/")[4]) ? backendError() : tree(call, path, owners);
+      })
+    );
+    const run = await runOn(buildInitialTransferCursor(["folderTop001"]));
+    assert.deepEqual([run.moved, run.errors.length, run.cursor], [702, 700, null]);
+    assert.equal(new Set(run.errors.map((e) => e.id)).size, 700, "each named once");
+  });
+
+  it("waits, with everything still to do, while Drive does not answer at all", async () => {
+    const owners: Record<string, string> = {};
+    let away = false;
+    const files = manyFiles(owners, () => null);
+    google.reset((call) => (away && call.url.pathname.startsWith("/drive/") ? backendError() : files(call)));
+    const first = await transferDriveFoldersOwnership(tenant, "alice@example.com", "bob@example.com", buildInitialTransferCursor(["folderSub001"]));
+    assert.equal(first.nextCursor, null);
+    for (const id of Object.keys(owners)) delete owners[id];
+    // It goes while the last few are being tried again.
+    away = true;
+    const aside = Array.from({ length: 40 }, (_, i) => ({ id: `fileMany${String(i).padStart(4, "0")}`, name: null, tries: 3, othersMoved: true }));
+    const cursor = sanitizeTransferCursor({ queue: [], current: null, selected: ["folderSub001"], rootsLeft: [], aside });
+    const out = await transferDriveFoldersOwnership(tenant, "alice@example.com", "bob@example.com", cursor);
+    assert.deepEqual([out.errors, out.stalled?.retry], [[], true]);
+    assert.equal(out.nextCursor?.aside?.length, 40);
+    assert.ok(out.nextCursor?.aside?.every((a) => a.tries === 3), "no try is counted against an item while Drive is away");
   });
 
   it("lists folders at the top whoever owns them", async () => {
@@ -556,6 +681,11 @@ describe("removing somebody from a group", () => {
   it("says so when they were not in it to begin with", async () => {
     removal([gone]);
     assert.deepEqual(await removeGroupMember(tenant, "team@example.com", "alice@example.com"), { removed: false });
+    // Tries that surely did nothing change nothing about that.
+    removal([() => googleError(429, "Quota exceeded", "rateLimitExceeded"), () => networkError("ENOTFOUND"), gone]);
+    assert.deepEqual(await removeGroupMember(tenant, "team@example.com", "alice@example.com"), { removed: false });
+    removal([() => googleError(429, "Quota exceeded", "rateLimitExceeded"), gone]);
+    await assert.rejects(removeGroupMember(tenant, "tema@example.com", "alice@example.com"), /tema@example\.com" was not found/);
   });
 });
 
@@ -611,9 +741,10 @@ async function withoutWindow<T>(work: () => Promise<T>): Promise<T> {
 
 describe("mailbox export", () => {
   const LIST = "/gmail/v1/users/me/messages";
-  const mailbox = (get: (id: string) => Response) =>
+  const mailbox = (get: (id: string) => Response, isDown = () => false) =>
     google.reset((call) => {
       const path = call.url.pathname;
+      if (path !== "/gmail/v1/users/me/labels" && isDown()) return networkError("ECONNRESET");
       if (path === LIST) return json({ messages: ["a", "b", "c", "d", "e", "f"].map((id) => ({ id })) });
       if (path === "/gmail/v1/users/me/labels") return json({ labels: [] });
       return path.startsWith(`${LIST}/`) ? get(path.split("/").pop()!) : undefined;
@@ -629,15 +760,36 @@ describe("mailbox export", () => {
   });
 
   it("asks again for what a passing fault kept it from reading", async () => {
-    let down = true;
-    mailbox((id) => (down && id > "b" ? networkError("ECONNRESET") : mail(id)));
+    let down = false;
+    let sent = 0;
+    mailbox(
+      (id) => {
+        down = ++sent >= 2;
+        return mail(id);
+      },
+      () => down
+    );
     const first = await exportMailboxPage(tenant, "alice@example.com");
     assert.deepEqual([first.skipped, first.pendingIds], [[], ["c", "d", "e", "f"]]);
     // Still down, and nothing to hand over: that is the answer then.
     await assert.rejects(exportMailboxPage(tenant, "alice@example.com", { pendingIds: first.pendingIds! }), isPassingFailure);
-    down = false;
+    mailbox(mail);
     const rest = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: first.pendingIds! });
     assert.deepEqual(rest.messages.map((m) => m.id), ["c", "d", "e", "f"]);
+  });
+
+  it("leaves out messages Gmail can't serve, however many are together, and gets the others", async () => {
+    const lost = new Set(["c", "d", "e"]);
+    mailbox((id) => (lost.has(id) ? networkError("ECONNRESET") : mail(id)));
+    const page = await exportMailboxPage(tenant, "alice@example.com");
+    assert.deepEqual(page.messages.map((m) => m.id), ["a", "b", "f"]);
+    assert.deepEqual([page.skipped.map((s) => s.id).sort(), page.pendingIds], [["c", "d", "e"], null]);
+    // Also when nothing else is left to go by: other messages are asked for.
+    const alone = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"] });
+    assert.deepEqual([alone.skipped.map((s) => s.id), alone.pendingIds], [["c"], null]);
+    // Not to be sent again whole, only to see whether Gmail answers.
+    const asked = google.calls.filter((c) => c.url.searchParams.get("fields") === "id");
+    assert.ok(asked.length > 0 && asked.every((c) => !lost.has(c.url.pathname.split("/").pop()!)));
   });
 });
 

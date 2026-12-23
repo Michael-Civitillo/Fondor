@@ -78,7 +78,7 @@ export default function BulkOperations() {
   // For the tenant effect, which must leave a run and its results alone.
   const runningRef = useRef(false);
   // The tenant the run in progress, or the last one, belongs to.
-  const [runTenant, setRunTenant] = useState<string | null>(null);
+  const [runTenant, setRunTenant] = useState<{ id: string | null; name: string } | null>(null);
   const [ran, setRan] = useState(false);
   // Cancel asked for: the row in flight finishes, no new row starts.
   const [stopping, setStopping] = useState(false);
@@ -120,7 +120,10 @@ export default function BulkOperations() {
     setRunTenant(null);
     setParseError(null);
     setParseNote(null);
+    setMessage(null);
   }, [tenantId]);
+  // By id: two tenants may well have the same name.
+  const switchedAway = runTenant !== null && runTenant.id !== tenantId;
 
   const op = OPERATIONS[operation];
 
@@ -206,6 +209,11 @@ export default function BulkOperations() {
     buildPreview(csvText, v);
   };
 
+  const now =
+    tenant && tenant.name === runTenant?.name
+      ? `another tenant called ${tenant.name}`
+      : (tenant?.name ?? "no tenant");
+
   const validCount = rows.filter((r) => r.status === "pending").length;
   const invalidCount = rows.filter((r) => r.status === "invalid").length;
   const successCount = rows.filter((r) => r.status === "success").length;
@@ -226,7 +234,7 @@ export default function BulkOperations() {
     setConfirmOpen(false);
     runningRef.current = true;
     setRunning(true);
-    setRunTenant(tenant?.name ?? null);
+    setRunTenant({ id: tenantId, name: tenant?.name ?? "the server's own account" });
     setStopping(false);
     setMessage(null);
     cancelRef.current = false;
@@ -290,9 +298,13 @@ export default function BulkOperations() {
         );
         if (ac.signal.aborted) break;
         if (stop) {
+          const left = status === "pending" || snapshot.slice(i + 1).some((r) => r.status === "pending");
           setMessage({
             type: "error",
-            text: `${stop} The run was stopped, and the rows after this one have not run. Press Run to go on with them.`,
+            text:
+              `${stop} The run was stopped` +
+              (left ? ", and the rows that are left have not run." : ".") +
+              (left && tenantIdRef.current === pinnedTenantId ? " Press Run to go on with them." : ""),
           });
           break;
         }
@@ -450,13 +462,13 @@ export default function BulkOperations() {
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              {runTenant && tenant && tenant.name !== runTenant && (
+              {runTenant && switchedAway && (
                 <Alert variant="warning" data-testid="bulk-other-tenant">
                   <AlertTriangle />
                   <AlertDescription>
                     {running
-                      ? `You have since switched to ${tenant.name}. This run carries on in ${runTenant}.`
-                      : `This run was in ${runTenant}, and you have since switched to ${tenant.name}. To run rows there, paste them again.`}
+                      ? `You have since switched to ${now}. This run carries on in ${runTenant.name}.`
+                      : `This run was in ${runTenant.name}, and you have since switched to ${now}. To run rows there, paste them again.`}
                   </AlertDescription>
                 </Alert>
               )}
@@ -466,9 +478,7 @@ export default function BulkOperations() {
                     setMessage(null);
                     setConfirmOpen(true);
                   }}
-                  disabled={
-                    validCount === 0 || running || (!!runTenant && !!tenant && tenant.name !== runTenant)
-                  }
+                  disabled={validCount === 0 || running || switchedAway}
                 >
                   {running ? <Loader2 className="animate-spin" /> : <Play />}
                   Run {validCount} row{validCount === 1 ? "" : "s"}

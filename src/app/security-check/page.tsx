@@ -39,7 +39,7 @@ import {
 import { downloadCsv, type CsvRow } from "@/lib/csv-download";
 import { askForStep, sentence } from "@/lib/job-request";
 import { cn } from "@/lib/utils";
-import { tfetch, useCurrentTenant, tenantPinProblem } from "@/lib/tenant-client";
+import { forTenant, tfetch, useCurrentTenant, tenantPinProblem } from "@/lib/tenant-client";
 import { useLeaveGuard } from "@/lib/use-leave-guard";
 import {
   accessOf,
@@ -1540,7 +1540,7 @@ export default function SecurityCheck() {
                       An unused account keeps its password and its licence, and
                       nobody would notice it being used. If the person has left,{" "}
                       <Link
-                        href="/offboarding"
+                        href={forTenant("/offboarding", tenantId)}
                         target="_blank"
                         className="underline underline-offset-2"
                       >
@@ -1607,7 +1607,7 @@ export default function SecurityCheck() {
                           {/* A new tab: a big tenant's results took a while to
                               gather, and leaving this page drops them. */}
                           <Link
-                            href={`/offboarding?user=${encodeURIComponent(f.user)}`}
+                            href={forTenant(`/offboarding?user=${encodeURIComponent(f.user)}`, tenantId)}
                             target="_blank"
                             className={buttonVariants({ variant: "outline", size: "sm" })}
                           >
@@ -1652,7 +1652,11 @@ export default function SecurityCheck() {
                     </p>
                     <p>
                       Ask the owner about anything you don&apos;t recognise.{" "}
-                      <Link href="/audit" target="_blank" className="underline underline-offset-2">
+                      <Link
+                        href={forTenant("/audit", tenantId)}
+                        target="_blank"
+                        className="underline underline-offset-2"
+                      >
                         User Audit
                       </Link>{" "}
                       shows everything else that has access to a mailbox.
@@ -1910,7 +1914,7 @@ export default function SecurityCheck() {
                       <p>
                         This check needs the service account to be granted the
                         reports permission (admin.reports.audit.readonly).{" "}
-                        <Link href="/tenants" target="_blank">
+                        <Link href={forTenant("/tenants", tenantId)} target="_blank">
                           Tenants
                         </Link> → Check connection
                         shows whether it is.

@@ -68,6 +68,8 @@ interface FailedItem {
   id: string;
   name: string | null;
   message: string;
+  /** A folder Drive would not open: nothing in it was looked at. */
+  unopened?: true;
 }
 
 interface TransferProgress {
@@ -75,8 +77,6 @@ interface TransferProgress {
   alreadyOwned: number;
   notOwned: number;
   errors: FailedItem[];
-  /** Folders Drive would not open: nothing in them was looked at. */
-  unopened: FailedItem[];
   /** Google could not be used for the rest; `nextCursor` carries on from there. */
   stalled?: { reason: string; retry: boolean };
   nextCursor: TransferCursor | null;
@@ -606,14 +606,16 @@ export default function DriveTransfer() {
         }
         const p = reply.data;
         cursor = p.nextCursor;
+        const unopened = p.errors.filter((e) => e.unopened);
+        const failed = p.errors.filter((e) => !e.unopened);
         totals = {
           transferred: totals.transferred + p.transferred,
           alreadyOwned: totals.alreadyOwned + p.alreadyOwned,
           notOwned: totals.notOwned + p.notOwned,
-          errors: [...totals.errors, ...p.errors].slice(0, ERROR_LIST_CAP),
-          errorCount: totals.errorCount + p.errors.length,
-          unopened: [...totals.unopened, ...p.unopened].slice(0, ERROR_LIST_CAP),
-          unopenedCount: totals.unopenedCount + p.unopened.length,
+          errors: [...totals.errors, ...failed].slice(0, ERROR_LIST_CAP),
+          errorCount: totals.errorCount + failed.length,
+          unopened: [...totals.unopened, ...unopened].slice(0, ERROR_LIST_CAP),
+          unopenedCount: totals.unopenedCount + unopened.length,
           done: cursor === null,
         };
         if (!alive.current) break;
@@ -651,14 +653,15 @@ export default function DriveTransfer() {
 
     const where = pinnedTenantName ? ` (in ${pinnedTenantName})` : "";
     if (stoppedBy) {
-      if (cursor && tenantIdRef.current === pinnedTenantId) {
+      const canCarryOn = cursor !== null && tenantIdRef.current === pinnedTenantId;
+      if (cursor && canCarryOn) {
         setStopped({ cursor, from, to, tenantId: pinnedTenantId, tenantName: pinnedTenantName, totals });
       }
       setCompletion({
         tone: "error",
         message:
           `Transfer stopped${where}: ${sentence(stoppedBy)} Not everything was transferred: ${from} still owns the rest, ` +
-          `and the folders you picked. ${cursor ? "Carry on below, or" : "To go on,"} transfer the same folders again at any time.`,
+          `and the folders you picked. ${canCarryOn ? "Carry on below, or" : "To go on,"} transfer the same folders again at any time.`,
       });
       return;
     }
@@ -672,7 +675,7 @@ export default function DriveTransfer() {
     ].filter(Boolean);
     setCompletion({
       tone: left.length > 0 ? "error" : "success",
-      message: left.length > 0 ? `Finished${where}, but ${left.join(", and ")}. They are listed below.` : `Transfer complete${where}.`,
+      message: left.length > 0 ? `Finished${where}, but ${left.join(", and ")}. ${totals.unopenedCount + totals.errorCount === 1 ? "It is" : "They are"} listed below.` : `Transfer complete${where}.`,
     });
   }
 

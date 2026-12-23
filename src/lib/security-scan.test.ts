@@ -33,6 +33,7 @@ import {
   installFakeGoogle,
   json,
   networkError,
+  quickWaits,
 } from "./test-support/fake-google";
 
 const BASIC_SETTINGS = "https://www.googleapis.com/auth/gmail.settings.basic";
@@ -42,6 +43,7 @@ const daysAgo = (n: number) => new Date(NOW - n * DAY).toISOString();
 const NEVER = "1970-01-01T00:00:00.000Z";
 const DOMAINS = new Set(["example.com"]);
 
+quickWaits();
 const fake = installFakeGoogle();
 const google = fake.google;
 let tenant: Tenant;
@@ -163,19 +165,48 @@ describe("scanSecurityPage", () => {
   });
 
   it("does not blame the accounts when it is the connection that went", async () => {
-    const users = ["a", "b", "c", "d", "e"].map((n) => user(`${n}@example.com`));
+    // Everything goes, some way into the page. However few accounts it met:
+    // the page is asked for again, and nobody is listed as unreadable.
+    for (const names of [["a"], ["a", "b"], ["a", "b", "c", "d", "e", "f", "g", "h", "i"]]) {
+      const whole = tenantOf(names.map((n) => user(`${n}@example.com`)));
+      let left = names.length > 2 ? 8 : 2;
+      google.reset((call) => (left-- > 0 ? whole(call) : networkError("ECONNREFUSED")));
+      await assert.rejects(scan(), /fetch failed|ECONNREFUSED/, `${names.length} accounts`);
+    }
+  });
+
+  it("names accounts Google always has a fault with, and reads the others", async () => {
     const lost = () => networkError("ECONNREFUSED");
     const box = { forwardingResponse: lost, filtersResponse: lost };
-    // Three of five: ask for the page again rather than list them as unreadable.
-    google.reset(tenantOf(users, { "a@example.com": box, "b@example.com": box, "c@example.com": box }));
-    await assert.rejects(scan(), /fetch failed|ECONNREFUSED/);
-    // Two of five may well be those two.
-    google.reset(tenantOf(users, { "a@example.com": box, "b@example.com": box }));
-    assert.deepEqual((await scan()).mailboxErrors.map((e) => e.user), ["a@example.com", "b@example.com"]);
+    const users = ["a", "b", "c", "d", "e"].map((n) => user(`${n}@example.com`));
+    google.reset(tenantOf(users, { "a@example.com": box, "b@example.com": box, "c@example.com": { ...box, tokensResponse: lost } }));
+    const page = await scan();
+    assert.deepEqual(page.mailboxErrors.map((e) => e.user), ["a@example.com", "b@example.com", "c@example.com"]);
+    assert.deepEqual([page.mailboxesChecked, page.appsChecked, page.appErrors.map((e) => e.user)], [2, 4, ["c@example.com"]]);
+    // The only account on its page: the admin's own mailbox answers.
+    google.reset(tenantOf([users[0]], { "a@example.com": box }));
+    assert.deepEqual((await scan()).mailboxErrors.map((e) => e.user), ["a@example.com"]);
     // And a refusal is about the mailbox, however many there are.
     const off = { forwardingResponse: () => googleError(400, "Mail service not enabled", "failedPrecondition") };
     google.reset(tenantOf(users, Object.fromEntries(users.map((u) => [u.primaryEmail, off]))));
     assert.equal((await scan()).mailboxErrors.length, 5);
+  });
+
+  it("puts nothing down twice for an account that was asked about again", async () => {
+    let first = true;
+    const once = (body: unknown) => () => {
+      if (!first) return json(body);
+      first = false;
+      return googleError(429, "Quota exceeded", "quotaExceeded");
+    };
+    const forwarding = { enabled: true, emailAddress: "x@gmail.com", disposition: "trash" };
+    // The setting is read, the filters are not, and then both are.
+    let filterCalls = 0;
+    const filtersResponse = () => (++filterCalls <= 3 ? networkError("ECONNRESET") : json({ filter: [] }));
+    google.reset(tenantOf([user("a@example.com"), user("b@example.com")], { "a@example.com": { forwardingResponse: once(forwarding), filtersResponse } }));
+    const page = await scan();
+    assert.deepEqual(page.externalForwarding.map((f) => f.user), ["a@example.com"]);
+    assert.deepEqual([page.mailboxesChecked, page.mailboxErrors], [2, []]);
   });
 
   it("finds each kind of problem and attributes it to the right account", async () => {

@@ -17,12 +17,15 @@ import {
   httpStatusOf,
   isAbortError,
   isConnectionFault,
+  isAnswered,
   isPassingFailure,
   isQuotaRefusal,
   judgeFailure,
+  noteEarlierTry,
+  readSurely,
   LicenseChangedError,
   networkErrorCode,
-  outageAmong,
+  askAboutEach,
   NEVER_SENT_CODES,
   NoSuchAccountError,
   quotaState,
@@ -294,11 +297,43 @@ function keyFingerprint(creds: ServiceAccountCreds): string {
  */
 const TOKEN_TIMEOUT_MS = 15_000;
 
+/**
+ * For a call whose answer can be large: the limit is on how long nothing at all
+ * arrives, not on the whole of it. A message with its attachments can be 70 MB,
+ * which takes minutes on an office line with others being fetched beside it.
+ */
+const LIMIT_ON_SILENCE = { limitOnSilence: true } as const;
+
+type GoogleRequest = NonNullable<Parameters<JWT["transporter"]["request"]>[0]>;
+
+/** Send a request and read its JSON answer as it comes in, calling `heard` at every piece. */
+async function readAsItComes<R extends { data: unknown }>(
+  send: (opts: GoogleRequest) => Promise<R>,
+  opts: GoogleRequest,
+  heard: () => void
+): Promise<R> {
+  let res: R;
+  try {
+    res = await send({ ...opts, responseType: "stream" });
+  } catch (e) {
+    // The client takes a refusal apart only when it is read the usual way.
+    if (httpStatusOf(e) === null) throw e;
+    return send(opts);
+  }
+  heard();
+  const pieces: Uint8Array[] = [];
+  for await (const piece of res.data as AsyncIterable<Uint8Array>) {
+    heard();
+    pieces.push(piece);
+  }
+  res.data = JSON.parse(Buffer.concat(pieces).toString("utf-8"));
+  return res;
+}
+
 function withPromptTimeouts(auth: JWT): JWT {
   const transporter = auth.transporter;
   const send = transporter.request.bind(transporter);
-  type Options = NonNullable<Parameters<typeof send>[0]>;
-  const request = async (opts: Options = {} as Options) => {
+  const request = async (opts: GoogleRequest = {} as GoogleRequest) => {
     const timeout =
       opts.timeout ?? (String(opts.url) === TOKEN_ENDPOINT ? TOKEN_TIMEOUT_MS : undefined);
     if (!timeout) return send(opts);
@@ -307,16 +342,22 @@ function withPromptTimeouts(auth: JWT): JWT {
 
     const controller = new AbortController();
     let timedOut = false;
-    const timer = setTimeout(() => {
+    const giveUp = () => {
       timedOut = true;
       controller.abort(
         new DOMException("The operation was aborted due to timeout", "TimeoutError")
       );
-    }, timeout);
+    };
+    let timer = setTimeout(giveUp, timeout);
+    const heard = () => {
+      clearTimeout(timer);
+      timer = setTimeout(giveUp, timeout);
+    };
     const onUpstreamAbort = () => controller.abort(upstream?.reason);
     upstream?.addEventListener("abort", onUpstreamAbort, { once: true });
     try {
-      return await send({ ...opts, timeout: undefined, signal: controller.signal });
+      const sent = { ...opts, timeout: undefined, signal: controller.signal };
+      return await ("limitOnSilence" in opts ? readAsItComes(send, sent, heard) : send(sent));
     } catch (e) {
       // The client's own error for this is the one it gives for a cancelled
       // call. Which of the two it was is only known here.
@@ -882,25 +923,26 @@ export async function findMailboxesDelegatedTo(
 
   const matches: DelegatedMailboxMatch[] = [];
   const sightings: DelegationSighting[] = [];
-  const unscanned: Array<{ owner: string; error: string }> = [];
-  const faults: unknown[] = [];
   let scannedUsers = 0;
 
-  const scanOne = async (u: ListedUser) => {
-    const gmail = buildGmailClient(tenant, u.primaryEmail, [
-      ...GMAIL_DELEGATION_SCOPES,
-    ]);
-    try {
-      const res = await withGoogleRetry(
-        () =>
-          gmail.users.settings.delegates.list(
-            { userId: "me" },
-            { timeout: ADMIN_API_TIMEOUT_MS, signal: opts.signal }
-          ),
-        { retryServerErrors: true, signal: opts.signal }
-      );
+  const delegatesOf = async (mailbox: string) => {
+    const gmail = buildGmailClient(tenant, mailbox, [...GMAIL_DELEGATION_SCOPES]);
+    const res = await withGoogleRetry(
+      () =>
+        gmail.users.settings.delegates.list(
+          { userId: "me" },
+          { timeout: ADMIN_API_TIMEOUT_MS, signal: opts.signal }
+        ),
+      { retryServerErrors: true, signal: opts.signal }
+    );
+    return res.data.delegates || [];
+  };
+  const unread = await askAboutEach(
+    targets,
+    (u) => delegatesOf(u.primaryEmail),
+    (u, delegates) => {
       scannedUsers++;
-      for (const d of res.data.delegates || []) {
+      for (const d of delegates) {
         const delegate = (d.delegateEmail || "").toLowerCase();
         if (!delegate) continue;
         const verificationStatus = d.verificationStatus || "unknown";
@@ -916,36 +958,17 @@ export async function findMailboxesDelegatedTo(
           });
         }
       }
-    } catch (e) {
-      // A cancelled request is the caller's doing, not a mailbox problem:
-      // let it propagate so the route answers 499 instead of reporting
-      // every remaining mailbox as unreadable.
-      if (isAbortError(e)) throw e;
-      faults.push(e);
-      const message = e instanceof Error ? e.message : String(e);
-      unscanned.push({
-        owner: u.primaryEmail,
-        error: message.slice(0, DELEGATION_LOOKUP_ERROR_CHARS),
-      });
+    },
+    {
+      concurrency: DELEGATION_LOOKUP_CONCURRENCY,
+      signal: opts.signal,
+      other: () => delegatesOf(getAdminClient(tenant).impersonatedAdmin),
     }
-  };
-
-  let next = 0;
-  const worker = async () => {
-    while (next < targets.length) {
-      if (opts.signal?.aborted) throw new RequestAbortedError();
-      await scanOne(targets[next++]);
-    }
-  };
-  await Promise.all(
-    Array.from(
-      { length: Math.min(DELEGATION_LOOKUP_CONCURRENCY, targets.length) },
-      worker
-    )
   );
-
-  const outage = outageAmong(faults, targets.length);
-  if (outage) throw outage;
+  const unscanned = unread.map(({ item, error }) => ({
+    owner: item.primaryEmail,
+    error: errorText(error).slice(0, DELEGATION_LOOKUP_ERROR_CHARS),
+  }));
 
   // Workers finish in whatever order Google answers; present a stable list.
   matches.sort((a, b) => a.owner.localeCompare(b.owner));
@@ -1201,8 +1224,11 @@ export async function applySignature(
     };
   }
   // Before the change, not after: it is when the change goes unanswered that
-  // this is needed.
-  if (key) rememberReplaced(key, previous);
+  // this is needed. What a run found first stays: Gmail may keep the signature
+  // in other words than it was sent in, and the one there when the request is
+  // repeated is then this run's own.
+  const first = key ? replacedSignatures.get(key) : undefined;
+  if (key && !first) rememberReplaced(key, previous);
   // Setting the same signature twice changes nothing, so a server error can retry.
   await withGoogleRetry(
     () =>
@@ -1212,7 +1238,13 @@ export async function applySignature(
       ),
     { retryServerErrors: true }
   );
-  return { user, address, changed: true, previous, html: rendered.html };
+  return {
+    user,
+    address,
+    changed: true,
+    previous: first?.previous ?? previous,
+    html: rendered.html,
+  };
 }
 
 // ---------------------------------------------------------------- Licences
@@ -1561,7 +1593,7 @@ export async function scanSecurityPage(
     Math.max(1, opts.pageSize ?? SECURITY_CHECK_DEFAULT_PAGE)
   );
   const now = opts.now ?? Date.now();
-  const { client } = getAdminClient(tenant);
+  const { client, impersonatedAdmin } = getAdminClient(tenant);
 
   const { accounts, nextPageToken } = await listDirectoryAccounts(tenant, {
     pageToken: opts.pageToken,
@@ -1613,21 +1645,18 @@ export async function scanSecurityPage(
   };
 
   const apps = new Map<string, AppGrant>();
-  // One per account that could not be read, to tell accounts Google won't
-  // open from a connection that went.
-  const mailboxFaults: unknown[] = [];
-  const appFaults: unknown[] = [];
 
-  const checkMailbox = async (account: DirectoryAccount) => {
-    if (!account.mailboxSetup) {
-      page.withoutMailbox++;
-      return;
-    }
-    const gmail = buildGmailClient(tenant, account.primaryEmail, [
-      ...GMAIL_SETTINGS_READ_SCOPES,
-    ]);
-    const call = { timeout: ADMIN_API_TIMEOUT_MS, signal: opts.signal };
-    const retry = { retryServerErrors: true, signal: opts.signal };
+  const call = { timeout: ADMIN_API_TIMEOUT_MS, signal: opts.signal };
+  const retry = { retryServerErrors: true, signal: opts.signal };
+
+  type MailboxAnswer = {
+    forwarding: PromiseSettledResult<{ data: gmail_v1.Schema$AutoForwarding }>;
+    filters: PromiseSettledResult<{ data: gmail_v1.Schema$ListFiltersResponse }>;
+  };
+  // What was read of a mailbox counts even when the other half could not be.
+  const lastRead = new Map<string, MailboxAnswer>();
+  const askMailbox = async (email: string): Promise<MailboxAnswer> => {
+    const gmail = buildGmailClient(tenant, email, [...GMAIL_SETTINGS_READ_SCOPES]);
     const [forwarding, filters] = await Promise.allSettled([
       withGoogleRetry(
         () => gmail.users.settings.getAutoForwarding({ userId: "me" }, call),
@@ -1638,21 +1667,20 @@ export async function scanSecurityPage(
         retry
       ),
     ]);
+    const reasons = [forwarding, filters].flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
     // A cancelled request is the caller's doing, not a mailbox problem.
-    for (const result of [forwarding, filters]) {
-      if (result.status === "rejected" && isAbortError(result.reason)) {
-        throw result.reason;
-      }
-    }
-
+    const cancelled = reasons.find(isAbortError);
+    if (cancelled) throw cancelled;
+    const answer = { forwarding, filters };
+    lastRead.set(email, answer);
+    if (reasons.length > 0) throw reasons.find(isPassingFailure) ?? reasons[0];
+    return answer;
+  };
+  const takeMailbox = (account: DirectoryAccount, { forwarding, filters }: MailboxAnswer) => {
     const found = forwardingFindings(
       account,
-      forwarding.status === "fulfilled"
-        ? (forwarding.value.data as RawAutoForwarding)
-        : null,
-      filters.status === "fulfilled"
-        ? ((filters.value.data.filter || []) as RawFilter[])
-        : [],
+      forwarding.status === "fulfilled" ? (forwarding.value.data as RawAutoForwarding) : null,
+      filters.status === "fulfilled" ? ((filters.value.data.filter || []) as RawFilter[]) : [],
       opts.verifiedDomains
     );
     page.externalForwarding.push(...found.external);
@@ -1666,8 +1694,6 @@ export async function scanSecurityPage(
       failed.push(`filters: ${errorText(filters.reason)}`);
     }
     if (failed.length > 0) {
-      const reasons = [forwarding, filters].flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
-      mailboxFaults.push(reasons.find(isPassingFailure) ?? reasons[0]);
       page.mailboxErrors.push({
         user: account.primaryEmail,
         error: failed.join("; ").slice(0, SECURITY_CHECK_ERROR_CHARS * 2),
@@ -1676,63 +1702,66 @@ export async function scanSecurityPage(
     if (failed.length < 2) page.mailboxesChecked++;
   };
 
-  const checkApps = async (account: DirectoryAccount) => {
-    try {
-      const res = await withGoogleRetry(
-        () =>
-          client.tokens.list(
-            {
-              userKey: account.primaryEmail,
-              fields: "items(clientId, displayText, scopes, anonymous, nativeApp)",
-            },
-            { timeout: ADMIN_API_TIMEOUT_MS, signal: opts.signal }
-          ),
-        { retryServerErrors: true, signal: opts.signal }
-      );
-      page.appsChecked++;
-      for (const token of res.data.items || []) {
-        const clientId = token.clientId || "";
-        if (!clientId) continue;
-        const grant = apps.get(clientId) ?? {
-          clientId,
-          name: token.displayText || "",
-          scopes: [],
-          anonymous: false,
-          nativeApp: false,
-          users: [],
-        };
-        grant.scopes = [...new Set([...grant.scopes, ...(token.scopes || [])])];
-        grant.anonymous = grant.anonymous || token.anonymous === true;
-        grant.nativeApp = grant.nativeApp || token.nativeApp === true;
-        if (!grant.name && token.displayText) grant.name = token.displayText;
-        grant.users.push(account.primaryEmail);
-        apps.set(clientId, grant);
-      }
-    } catch (e) {
-      if (isAbortError(e)) throw e;
-      appFaults.push(e);
-      page.appErrors.push({ user: account.primaryEmail, error: errorText(e) });
+  const askApps = async (email: string): Promise<admin_directory_v1.Schema$Token[]> => {
+    const res = await withGoogleRetry(
+      () =>
+        client.tokens.list(
+          {
+            userKey: email,
+            fields: "items(clientId, displayText, scopes, anonymous, nativeApp)",
+          },
+          call
+        ),
+      retry
+    );
+    return res.data.items || [];
+  };
+  const takeApps = (account: DirectoryAccount, tokens: admin_directory_v1.Schema$Token[]) => {
+    page.appsChecked++;
+    for (const token of tokens) {
+      const clientId = token.clientId || "";
+      if (!clientId) continue;
+      const grant = apps.get(clientId) ?? {
+        clientId,
+        name: token.displayText || "",
+        scopes: [],
+        anonymous: false,
+        nativeApp: false,
+        users: [],
+      };
+      grant.scopes = [...new Set([...grant.scopes, ...(token.scopes || [])])];
+      grant.anonymous = grant.anonymous || token.anonymous === true;
+      grant.nativeApp = grant.nativeApp || token.nativeApp === true;
+      if (!grant.name && token.displayText) grant.name = token.displayText;
+      grant.users.push(account.primaryEmail);
+      apps.set(clientId, grant);
     }
   };
 
-  let next = 0;
-  const worker = async () => {
-    while (next < active.length) {
-      if (opts.signal?.aborted) throw new RequestAbortedError();
-      const account = active[next++];
-      await Promise.all([checkMailbox(account), checkApps(account), checkSignIn(account)]);
-    }
-  };
-  await Promise.all(
-    Array.from(
-      { length: Math.min(SECURITY_CHECK_CONCURRENCY, active.length) },
-      worker
-    )
-  );
-
-  const outage =
-    outageAmong(mailboxFaults, active.length) ?? outageAmong(appFaults, active.length);
-  if (outage) throw outage;
+  const withMailbox = active.filter((account) => account.mailboxSetup);
+  page.withoutMailbox += active.length - withMailbox.length;
+  const each = { concurrency: SECURITY_CHECK_CONCURRENCY, signal: opts.signal };
+  const [mailboxes, appLists] = await Promise.all([
+    askAboutEach(withMailbox, (a) => askMailbox(a.primaryEmail), takeMailbox, {
+      ...each,
+      other: () => askMailbox(impersonatedAdmin),
+    }),
+    askAboutEach(active, (a) => askApps(a.primaryEmail), takeApps, {
+      ...each,
+      other: () => askApps(impersonatedAdmin),
+    }),
+    askAboutEach(active, checkSignIn, () => {}, {
+      ...each,
+      other: () => getDirectoryAccount(client, impersonatedAdmin, opts.signal),
+    }),
+  ]);
+  for (const { item } of mailboxes) {
+    const answer = lastRead.get(item.primaryEmail);
+    if (answer) takeMailbox(item, answer);
+  }
+  for (const { item, error } of appLists) {
+    page.appErrors.push({ user: item.primaryEmail, error: errorText(error) });
+  }
 
   // Workers finish in whatever order Google answers; present stable lists.
   const byUser = <T extends { user: string }>(a: T, b: T) =>
@@ -3008,24 +3037,21 @@ export async function removeGroupMember(
     throw new ValidationError("memberEmail must be a valid email address");
   }
   const { client } = getGroupsClient(tenant);
-  let asked = 0;
   try {
     await withGoogleRetry(
-      () => {
-        asked++;
-        return client.members.delete(
+      () =>
+        client.members.delete(
           { groupKey, memberKey: memberEmail },
           { timeout: ADMIN_API_TIMEOUT_MS }
-        );
-      },
+        ),
       { retryServerErrors: true }
     );
     return { removed: true };
   } catch (e) {
     if (!isNotFoundError(e)) throw e;
-    // The first request got no proper answer, and by the second there was
-    // nobody left to remove: it was the first that did it.
-    if (asked > 1) return { removed: true };
+    // An earlier try got no proper answer, and by this one there was nobody
+    // left to remove: it was the earlier one that did it.
+    if (judgeFailure(e).applied === "unknown") return { removed: true };
     // The delete's 404 doesn't say WHICH resource was missing. Check the
     // group: if it's gone too, this was a bad group address, not an
     // already-removed membership. Any error in the check itself degrades to
@@ -4902,12 +4928,28 @@ export interface DriveTransferCursor {
    * TRANSFER_FOLDER_SELECTION_CAP.
    */
   selected?: string[];
+  /**
+   * Items Drive had a fault with. It may have been Drive's, for a moment, or
+   * the item's, for good: they are tried again when everything else is done,
+   * and until then nothing waits for them.
+   */
+  aside?: AsideItem[];
+}
+
+interface AsideItem {
+  id: string;
+  name: string | null;
+  tries: number;
+  /** Another item has gone through since this one was first tried. */
+  othersMoved: boolean;
 }
 
 export interface DriveTransferErrorEntry {
   id: string;
   name: string | null;
   message: string;
+  /** A folder Drive would not open: nothing inside it has been looked at. */
+  unopened?: true;
 }
 
 export interface DriveTransferProgress {
@@ -4915,8 +4957,6 @@ export interface DriveTransferProgress {
   alreadyOwned: number;
   notOwned: number;
   errors: DriveTransferErrorEntry[];
-  /** Folders Drive would not open: nothing inside them has been looked at. */
-  unopened: DriveTransferErrorEntry[];
   /**
    * Google could not be used for the rest of the chunk: why, and whether to
    * try again shortly. `nextCursor` carries on from there.
@@ -4948,6 +4988,19 @@ const TRANSFER_FOLDER_SELECTION_CAP = 100;
 
 /** Hard cap on cursor queue depth to keep payloads bounded. */
 const TRANSFER_QUEUE_HARD_CAP = 20000;
+
+/** Items that may be set aside before the transfer waits for Drive instead. */
+const TRANSFER_ASIDE_CAP = 500;
+/**
+ * Tries before an item set aside is reported as failed: the first, and three
+ * at the end, with the page's own waits between them.
+ */
+const TRANSFER_ASIDE_TRIES = 4;
+/**
+ * More than this many, with nothing going through after any of them: that is
+ * no longer about the items, and they are not reported one by one.
+ */
+const TRANSFER_ASIDE_ALONE = 25;
 
 export function buildInitialTransferCursor(
   folderIds: string[]
@@ -5004,7 +5057,7 @@ function sanitizeCursor(cursor: unknown): DriveTransferCursor {
     return value.map((v) => id(v, `cursor.${name} entries`));
   };
 
-  const c = cursor as Record<"queue" | "current" | "selected" | "rootsLeft", unknown>;
+  const c = cursor as Record<"queue" | "current" | "selected" | "rootsLeft" | "aside", unknown>;
   const queue = ids(c.queue, "queue", TRANSFER_QUEUE_HARD_CAP);
   if (!queue) throw new ValidationError("cursor.queue must be an array");
 
@@ -5025,11 +5078,27 @@ function sanitizeCursor(cursor: unknown): DriveTransferCursor {
   }
   const selected = ids(c.selected, "selected", TRANSFER_FOLDER_SELECTION_CAP);
   const rootsLeft = ids(c.rootsLeft, "rootsLeft", TRANSFER_FOLDER_SELECTION_CAP);
+  let aside: DriveTransferCursor["aside"];
+  if (c.aside !== undefined && c.aside !== null) {
+    if (!Array.isArray(c.aside)) throw new ValidationError("cursor.aside must be an array");
+    // A chunk's own can come on top of a full list.
+    const cap = TRANSFER_ASIDE_CAP + TRANSFER_CHILD_CONCURRENCY + TRANSFER_FOLDER_SELECTION_CAP;
+    if (c.aside.length > cap) {
+      throw new ValidationError(`cursor.aside exceeds the cap of ${cap} entries`);
+    }
+    aside = (c.aside as Array<Record<keyof AsideItem, unknown> | null>).map((entry) => ({
+      id: id(entry?.id, "cursor.aside entries"),
+      name: typeof entry?.name === "string" ? entry.name.slice(0, 1_000) : null,
+      tries: Number.isInteger(entry?.tries) ? Math.max(1, Number(entry?.tries)) : 1,
+      othersMoved: entry?.othersMoved === true,
+    }));
+  }
   return {
     queue,
     current,
     ...(selected ? { selected } : {}),
     ...(rootsLeft ? { rootsLeft } : {}),
+    ...(aside ? { aside } : {}),
   };
 }
 
@@ -5109,6 +5178,7 @@ export async function transferDriveFoldersOwnership(
     ...(cursor.selected ? { selected: [...cursor.selected] } : {}),
     ...(cursor.rootsLeft ? { rootsLeft: [...cursor.rootsLeft] } : {}),
   };
+  const aside = (cursor.aside ?? []).map((item) => ({ ...item }));
   // Every folder known to this call — queued, in progress, dequeued during
   // the loop below, or part of the original selection (which earlier chunks
   // may already have walked to completion). Discovered subfolders already in
@@ -5125,12 +5195,105 @@ export async function transferDriveFoldersOwnership(
     alreadyOwned: 0,
     notOwned: 0,
     errors: [],
-    unopened: [],
     nextCursor: null,
   };
 
   let budget = TRANSFER_BATCH_BUDGET;
   const toUserLower = toPrimary;
+
+  /** Whether Drive answers this person at all. Nobody is asking any more: no. */
+  const isDriveThere = () =>
+    isAnswered(() =>
+      withGoogleRetry(
+        () =>
+          drive.about.get(
+            { fields: "user(emailAddress)" },
+            { timeout: ADMIN_API_TIMEOUT_MS, signal: opts.signal }
+          ),
+        { retryServerErrors: true, signal: opts.signal }
+      )
+    ).catch(() => false);
+  // Faults in a row, of the kind that passes by itself. Once every worker has
+  // met one and nothing has gone through since, find out whether it is Drive
+  // that is away: then going on would only put everything else aside too.
+  let faultsInARow = 0;
+  const isAway = async () => {
+    if (++faultsInARow < TRANSFER_CHILD_CONCURRENCY) return false;
+    if (!(await isDriveThere())) return true;
+    faultsInARow = 0;
+    return false;
+  };
+  /** Count what became of an item: Drive did, or refused, what it was asked. */
+  const count = (id: string, name: string | null, result: TransferOneOutcome) => {
+    faultsInARow = 0;
+    applyTransferResult(out, id, name, result);
+    if (result.kind === "transferred") for (const item of aside) item.othersMoved = true;
+  };
+  /**
+   * Count what became of an item, or set it aside. False when Drive can't be
+   * used for now, and the item is still to be done.
+   */
+  const settle = async (
+    id: string,
+    name: string | null,
+    result: TransferOneOutcome
+  ): Promise<boolean> => {
+    if (result.kind !== "error" || !result.stalled) {
+      count(id, name, result);
+      return true;
+    }
+    if (!result.stalled.retry || aside.length >= TRANSFER_ASIDE_CAP || (await isAway())) {
+      out.stalled = result.stalled;
+      return false;
+    }
+    aside.push({ id, name, tries: 1, othersMoved: false });
+    return true;
+  };
+  /**
+   * Try what was set aside once more, each item once. One that has had its
+   * tries while Drive was there is reported. The others stay for the next
+   * call, which the page makes after a pause.
+   */
+  const tryAside = async () => {
+    // By what it looks like now, before any of them is taken off the list.
+    const few = aside.length <= TRANSFER_ASIDE_ALONE;
+    const batch = aside.splice(0, budget);
+    let next = 0;
+    let fault: DriveTransferProgress["stalled"];
+    let away = false;
+    const worker = async () => {
+      while (next < batch.length && !away) {
+        if (opts.signal?.aborted) {
+          out.aborted = true;
+          return;
+        }
+        const item = batch[next++];
+        budget--;
+        const result = await transferOneItem(drive, item.id, toUserLower);
+        if (result.kind !== "error" || !result.stalled) {
+          count(item.id, item.name, result);
+          if (result.kind === "transferred") for (const other of batch) other.othersMoved = true;
+          continue;
+        }
+        fault = result.stalled;
+        const tries = item.tries + 1;
+        const isLastTry = tries >= TRANSFER_ASIDE_TRIES;
+        if (!fault.retry || (await isAway()) || (isLastTry && !(await isDriveThere()))) {
+          away = true;
+          aside.push(item);
+        } else if (isLastTry && (few || item.othersMoved)) {
+          out.errors.push({ id: item.id, name: item.name, message: result.message });
+        } else {
+          aside.push({ ...item, tries });
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(TRANSFER_CHILD_CONCURRENCY, batch.length) }, worker)
+    );
+    aside.push(...batch.slice(next));
+    if (aside.length > 0 && fault) out.stalled = fault;
+  };
   // The operator's own selection. Every other folder this walk reaches was
   // first met as a child of one of these, and was transferred then; only a
   // selected folder still needs its own transfer when its walk begins. A
@@ -5154,19 +5317,34 @@ export async function transferDriveFoldersOwnership(
       out.aborted = true;
       break;
     }
+    // No room for more: those come first, so that the walk can go on.
+    if (aside.length >= TRANSFER_ASIDE_CAP) {
+      await tryAside();
+      if (out.stalled || out.aborted) break;
+      continue;
+    }
     if (!local.current) {
       const next = local.queue.shift();
       if (!next) {
-        // Everything inside them is done: now the selected folders themselves.
-        // Drive treats a folder as just another file.
+        // Everything else is done: now what was set aside on the way, and
+        // then the selected folders themselves. Drive treats a folder as just
+        // another file.
         const root = local.rootsLeft?.[0];
+        if (aside.length > 0) {
+          await tryAside();
+          if (out.aborted) break;
+          // Many have had all their tries, and nothing has gone through since:
+          // whether anything still does, the next selected folder tells.
+          const isOpen =
+            aside.length > 0 &&
+            aside.every((item) => item.tries >= TRANSFER_ASIDE_TRIES && !item.othersMoved);
+          if (out.stalled && !(isOpen && root && out.stalled.retry)) break;
+          delete out.stalled;
+          if (!isOpen) continue;
+        }
         if (!root) break;
         const result = await transferOneItem(drive, root, toUserLower);
-        if (result.kind === "error" && result.stalled) {
-          out.stalled = result.stalled;
-          break;
-        }
-        applyTransferResult(out, root, null, result);
+        if (!(await settle(root, null, result))) break;
         local.rootsLeft!.shift();
         budget--;
         continue;
@@ -5183,7 +5361,7 @@ export async function transferDriveFoldersOwnership(
     // A cursor from before `rootsLeft`: the folder itself first, once.
     if (!local.current.selfTransferred) {
       const result = await transferOneItem(drive, local.current.folderId, toUserLower);
-      applyTransferResult(out, local.current.folderId, null, result);
+      if (!(await settle(local.current.folderId, null, result))) break;
       local.current.selfTransferred = true;
       budget--;
       if (budget === 0) break;
@@ -5201,13 +5379,12 @@ export async function transferDriveFoldersOwnership(
     const q = `'${escapedParent}' in parents and trashed = false`;
     const pageSize = Math.min(TRANSFER_LIST_PAGE, Math.max(1, budget));
 
-    let listRes;
-    try {
-      listRes = await withGoogleRetry(
+    const listPage = (query: string, size: number, pageToken?: string) =>
+      withGoogleRetry(
         () =>
           drive.files.list(
             {
-              q,
+              q: query,
               // ownedByMe + owners let us classify non-owned children straight
               // from the listing instead of spending a permissions.list plus a
               // guaranteed-failing ownership write on every item the source
@@ -5216,13 +5393,19 @@ export async function transferDriveFoldersOwnership(
               // separate permissions.list before their transfer.
               fields:
                 "nextPageToken, files(id, name, mimeType, ownedByMe, owners(emailAddress), permissions(id, type, role, emailAddress))",
-              pageSize,
-              pageToken: local.current!.pageToken ?? undefined,
+              pageSize: size,
+              pageToken,
               corpora: "user",
             },
             { timeout: ADMIN_API_TIMEOUT_MS, signal: opts.signal }
           ),
         { retryServerErrors: true, signal: opts.signal }
+      );
+    let listRes;
+    try {
+      listRes = await readSurely(
+        () => listPage(q, pageSize, local.current!.pageToken ?? undefined),
+        () => listPage("'root' in parents and trashed = false", 1)
       );
     } catch (e) {
       // A listing dropped by the cancellation is not a bad branch: leave
@@ -5242,10 +5425,11 @@ export async function transferDriveFoldersOwnership(
       }
       // Drive won't open it. Say so and move on, so the rest of the selection
       // isn't held up by one bad branch.
-      out.unopened.push({
+      out.errors.push({
         id: folderId,
         name: null,
         message: e instanceof Error ? e.message : String(e),
+        unopened: true,
       });
       local.current = null;
       continue;
@@ -5295,11 +5479,7 @@ export async function transferDriveFoldersOwnership(
         } else {
           result = await transferOneItem(drive, childId, toUserLower, child.permissions);
         }
-        if (result.kind === "error" && result.stalled) {
-          out.stalled = result.stalled;
-          return;
-        }
-        applyTransferResult(out, childId, child.name ?? null, result);
+        if (!(await settle(childId, child.name ?? null, result))) return;
         settled.add(childId);
         if (child.mimeType === DRIVE_FOLDER_MIME) {
           discoveredFolders.push({ id: childId, name: child.name ?? null });
@@ -5348,8 +5528,14 @@ export async function transferDriveFoldersOwnership(
     }
   }
 
-  if (local.current || local.queue.length > 0 || (local.rootsLeft?.length ?? 0) > 0) {
-    out.nextCursor = local;
+  if (
+    local.current ||
+    local.queue.length > 0 ||
+    aside.length > 0 ||
+    (local.rootsLeft?.length ?? 0) > 0
+  ) {
+    out.nextCursor = { ...local, ...(aside.length > 0 ? { aside } : {}) };
+    if (opts.signal?.aborted) out.aborted = true;
   }
   return out;
 }
@@ -5588,6 +5774,8 @@ const GMAIL_LABELS_SCOPES = ["https://www.googleapis.com/auth/gmail.labels"];
 // Raw messages (with attachments) can be large and slow to transfer, so the
 // per-call Gmail timeout is more generous than the Admin SDK default.
 const MAILBOX_API_TIMEOUT_MS = 60_000;
+/** How long nothing may arrive while a message is fetched. */
+const MAILBOX_SILENCE_MS = 45_000;
 /** Longer for one large message: up to 50 MB has to leave this server first. */
 const MAILBOX_UPLOAD_TIMEOUT_MS = 5 * 60_000;
 /** Above this much base64, a message is uploaded as a file and not as JSON. */
@@ -5617,6 +5805,8 @@ const MAILBOX_EXPORT_FETCH_CONCURRENCY = 3;
 // and the RAM a small host needs. Always fetch at least one id so a lone
 // oversized message still progresses.
 const MAILBOX_EXPORT_PAGE_BYTE_BUDGET = 16 * 1024 * 1024;
+/** No new message is started after this long, once there is something to return. */
+const MAILBOX_EXPORT_PAGE_TIME_MS = 40_000;
 
 /** Hard cap on messages accepted in a single import batch. */
 export const MAILBOX_IMPORT_BATCH_CAP = 25;
@@ -5784,6 +5974,8 @@ export async function withGoogleRetry<T>(
   const retries = opts.retries ?? 5;
   let attempt = 0;
   let unanswered = 0;
+  // A try before the last one may have been carried out (see noteEarlierTry).
+  let maybeDone = false;
   while (true) {
     // Before every attempt, not just the first: once the operator has cancelled
     // (or a proxy has timed out) another call only spends the tenant's API quota
@@ -5797,6 +5989,8 @@ export async function withGoogleRetry<T>(
       if (opts.signal?.aborted) throw new RequestAbortedError();
       if (isAbortError(e)) throw e;
       attempt++;
+      if (maybeDone) noteEarlierTry(e);
+      maybeDone ||= judgeFailure(e).applied === "unknown";
       const kind = retryKindOf(e, opts);
       if (attempt > retries || kind === "no") throw e;
       const allowed = e instanceof GoogleTimeoutError ? TIMED_OUT_RETRIES : NO_RESPONSE_RETRIES;
@@ -5917,6 +6111,43 @@ export async function exportMailboxPage(
   const settled = new Array<boolean>(ids.length).fill(false);
   let aborted = false;
   let failure: unknown = null;
+
+  const fetchRaw = (id: string, fields?: string) =>
+    withGoogleRetry(
+      () =>
+        gmail.users.messages.get(
+          { userId: "me", id, format: "raw", ...(fields ? { fields } : {}) },
+          { timeout: MAILBOX_SILENCE_MS, signal: opts.signal, ...LIMIT_ON_SILENCE }
+        ),
+      { retryServerErrors: true, signal: opts.signal }
+    );
+  const inTrouble = new Set<string>();
+  /** The same question about other messages, without having them sent. */
+  const askForOthers = async () => {
+    let others = ids.filter((_, i) => messages[i]);
+    if (others.length === 0) {
+      const list = await withGoogleRetry(
+        () =>
+          gmail.users.messages.list(
+            { userId: "me", maxResults: 10, includeSpamTrash: opts.includeSpamTrash ?? false },
+            { timeout: MAILBOX_API_TIMEOUT_MS, signal: opts.signal }
+          ),
+        { retryServerErrors: true, signal: opts.signal }
+      );
+      others = (list.data.messages || []).flatMap((m) => (m.id && !inTrouble.has(m.id) ? [m.id] : []));
+    }
+    let fault: unknown = null;
+    for (const id of others.slice(0, 3)) {
+      try {
+        return await fetchRaw(id, "id");
+      } catch (e) {
+        fault = e;
+      }
+    }
+    if (fault) throw fault;
+  };
+
+  const startedAt = Date.now();
   const worker = async () => {
     while (cursor < ids.length && !budgetReached && failure === null) {
       // A cancelled operator (or a proxy that gave up) must not keep pulling
@@ -5926,16 +6157,21 @@ export async function exportMailboxPage(
         aborted = true;
         break;
       }
+      // On a slow line, or with messages that keep failing: hand over what
+      // there is while whoever asked is still waiting for it.
+      if (Date.now() - startedAt > MAILBOX_EXPORT_PAGE_TIME_MS && settled.some(Boolean)) {
+        budgetReached = true;
+        break;
+      }
       const idx = cursor++;
       const id = ids[idx];
       try {
-        const r = await withGoogleRetry(
-          () =>
-            gmail.users.messages.get(
-              { userId: "me", id, format: "raw" },
-              { timeout: MAILBOX_API_TIMEOUT_MS, signal: opts.signal }
-            ),
-          { retryServerErrors: true, signal: opts.signal }
+        const r = await readSurely(
+          () => fetchRaw(id),
+          () => {
+            inTrouble.add(id);
+            return askForOthers();
+          }
         );
         // A message with no raw body (e.g. a Chat / structured item) can't be
         // re-imported, so record it as skipped rather than writing an empty,
@@ -5969,9 +6205,9 @@ export async function exportMailboxPage(
           break;
         }
         // Google is out of reach, or refuses this mailbox: that is no fault
-        // of the message. The page is asked for again as a whole, since a
-        // message left out of a backup for a passing fault is a gap nobody
-        // would find before they needed it.
+        // of the message (readSurely tells the two apart). The page is asked
+        // for again as a whole, since a message left out of a backup for a
+        // passing fault is a gap nobody would find before they needed it.
         if (judgeFailure(e).about !== "item") {
           failure ??= e;
           break;

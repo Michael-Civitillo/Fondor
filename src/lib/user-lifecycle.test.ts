@@ -20,8 +20,10 @@ import {
   installFakeGoogle,
   json,
   networkError,
+  quickWaits,
 } from "./test-support/fake-google";
 
+quickWaits();
 const fake = installFakeGoogle();
 const google = fake.google;
 let tenant: Tenant;
@@ -230,6 +232,16 @@ describe("resetUserPassword", () => {
     google.reset(directory(() => networkError("ECONNRESET")));
     await assert.rejects(resetUserPassword(tenant, "nick@example.com"), /one nobody has\. Reset it again/);
     google.reset(directory(() => googleError(403, "Not Authorized to access this resource/api", "forbidden")));
+    await assert.rejects(resetUserPassword(tenant, "nick@example.com"), (e: Error) => !/nobody has/.test(e.message));
+  });
+
+  it("says so as well when only an earlier try may have changed it", async () => {
+    // The change goes through, its answer is lost, and then the network is gone.
+    const answers = [() => networkError("ECONNRESET")];
+    google.reset(directory(() => (answers.shift() ?? (() => networkError("ENOTFOUND")))()));
+    await assert.rejects(resetUserPassword(tenant, "nick@example.com"), /one nobody has\. Reset it again/);
+    // Nothing was ever sent: then nothing has changed.
+    google.reset(directory(() => networkError("ENOTFOUND")));
     await assert.rejects(resetUserPassword(tenant, "nick@example.com"), (e: Error) => !/nobody has/.test(e.message));
   });
 

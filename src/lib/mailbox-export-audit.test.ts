@@ -46,6 +46,36 @@ const logged = (mailbox: string) =>
     .map((line) => JSON.parse(line) as { action: string; params: { user?: string; continued?: boolean } })
     .filter((e) => e.action === "mailbox_export" && e.params.user === mailbox);
 
+describe("an export somebody cancelled", () => {
+  it("does not hold on to its turn", async () => {
+    fake.google.reset((call) => {
+      const path = call.url.pathname;
+      if (path === "/gmail/v1/users/me/messages") return json({ messages: [{ id: "a" }, { id: "b" }] });
+      if (path === "/gmail/v1/users/me/labels") return json({ labels: [] });
+      return json({ id: path.split("/").pop(), raw: "UmF3".repeat(100_000) });
+    });
+    // Gone while the page was being put together, four times over: there are
+    // two turns, and a fifth export would find both taken.
+    for (let i = 0; i < 4; i++) {
+      const ac = new AbortController();
+      const request = new NextRequest("http://localhost:3000/api/admin/mailbox-export?user=carol@example.com", {
+        headers: { cookie },
+        signal: ac.signal,
+      });
+      const answer = exportPage(request);
+      setTimeout(() => ac.abort(), 5 + i);
+      const res = await answer;
+      assert.notEqual(res.status, 429);
+      if (res.status === 200) await res.body?.cancel();
+    }
+    const res = await exportPage(
+      new NextRequest("http://localhost:3000/api/admin/mailbox-export?user=carol@example.com", { headers: { cookie } })
+    );
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).data.messages.length, 2);
+  });
+});
+
 describe("the mailbox export's audit entries", () => {
   it("log the start of every export, and not each of its pages", async () => {
     await page("alice@example.com");

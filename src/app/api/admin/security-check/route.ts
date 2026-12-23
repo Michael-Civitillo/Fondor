@@ -8,6 +8,7 @@ import {
 } from "@/lib/admin-sdk";
 import { ValidationError } from "@/lib/validate";
 import { errorResponse } from "@/lib/api-errors";
+import { answersInTime } from "@/lib/slow-answer";
 
 /**
  * Security Check: one page of the tenant-wide scan.
@@ -20,7 +21,7 @@ import { errorResponse } from "@/lib/api-errors";
  * organisation, and outside apps holding access. The client chains calls on
  * `nextPageToken` until it is null, adding the pages up as it goes.
  */
-export async function GET(request: NextRequest) {
+async function checkPage(request: NextRequest) {
   const noSession = await sessionRefusal(request);
   if (noSession) return noSession;
   try {
@@ -77,3 +78,5 @@ export async function GET(request: NextRequest) {
     return errorResponse(e, "Security check failed");
   }
 }
+
+export const GET = answersInTime(checkPage);

@@ -7,8 +7,8 @@
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { before, beforeEach, describe, it, mock } from "node:test";
-import { listExternallySharedFiles, listUsers } from "./admin-sdk";
+import { after, before, beforeEach, describe, it, mock } from "node:test";
+import { exportMailboxPage, listExternallySharedFiles, listUsers } from "./admin-sdk";
 import { errorStatusFor } from "./api-errors";
 import { GoogleTimeoutError, isAbortError } from "./google-errors";
 import type { Tenant } from "./tenant-types";
@@ -21,6 +21,8 @@ let tenant: Tenant;
 let signals: AbortSignal[] = [];
 /** How many of the next API requests get no answer until their signal aborts. */
 let unanswered = 0;
+/** Told when a request is given up on: a real answer breaks off then. */
+let cutOff: ((why: unknown) => void) | null = null;
 /** Only requests to a path containing this are noted and left unanswered. */
 let watched = "";
 /** The same for requests for an access token. */
@@ -38,6 +40,7 @@ before(() => {
     const ours = !forToken && String(input).includes(watched);
     if (ours && init.signal) signals.push(init.signal);
     if (forToken) tokenSignals.push(init.signal ?? null);
+    init.signal?.addEventListener("abort", () => cutOff?.(init.signal?.reason));
     const leave = forToken ? tokensUnanswered-- > 0 : ours && unanswered-- > 0;
     if (leave) {
       return new Promise<Response>((_, reject) => {
@@ -227,5 +230,84 @@ describe("the timeout on the request for an access token", () => {
     } finally {
       mock.timers.reset();
     }
+  });
+});
+
+describe("a message that takes long to arrive", () => {
+  const RAW = "UmF3".repeat(200);
+  /** Answers with a message in pieces, one whenever `next` is called. */
+  const inPieces = () => {
+    const text = new TextEncoder().encode(JSON.stringify({ id: "big", raw: RAW, snippet: "é" }));
+    let send!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start: (c) => void (send = c) });
+    cutOff = (why) => send.error(why);
+    let at = 0;
+    const next = (bytes: number) => {
+      send.enqueue(text.slice(at, (at += bytes)));
+      if (at >= text.length) send.close();
+      return at >= text.length;
+    };
+    return { res: new Response(body, { headers: { "content-type": "application/json" } }), next };
+  };
+  const mailbox = (big: () => Response) =>
+    fake.google.reset((call) => {
+      const path = call.url.pathname;
+      if (path.endsWith("/messages")) return json({ messages: [{ id: "big" }] });
+      if (path.endsWith("/labels")) return json({ labels: [] });
+      return path.endsWith("/messages/big") ? big() : undefined;
+    });
+  after(() => (cutOff = null));
+  const settleAll = async () => {
+    for (let i = 0; i < 10; i++) await settle();
+  };
+
+  it("is waited for as long as something comes in", async () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const message = inPieces();
+      mailbox(() => message.res);
+      const page = exportMailboxPage(tenant, "alice@example.com");
+      await settleAll();
+      // A piece every 40 seconds, for well over a minute in all.
+      for (let whole = false; !whole; ) {
+        mock.timers.tick(40_000);
+        whole = message.next(200);
+        await settleAll();
+      }
+      const { messages, skipped } = await page;
+      assert.deepEqual([messages[0].raw, skipped], [RAW, []]);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it("is given up on when nothing comes any more", async () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      let asked = 0;
+      mailbox(() => {
+        asked++;
+        const { res, next } = inPieces();
+        next(50);
+        return res;
+      });
+      const page = exportMailboxPage(tenant, "alice@example.com").then((p) => p.skipped, (e) => e);
+      for (let i = 0; i < 40; i++) {
+        mock.timers.tick(5_000);
+        await settleAll();
+      }
+      const outcome = await page;
+      // Twice, and Gmail answered about the mailbox in between: it is this message.
+      assert.equal(asked, 2);
+      assert.deepEqual(outcome, [{ id: "big", error: "Google did not answer within 45 seconds." }]);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it("passes on Google's own words when it refuses", async () => {
+    mailbox(() => json({ error: { code: 404, message: "Requested entity was not found.", errors: [{ reason: "notFound" }] } }, 404));
+    const { skipped } = await exportMailboxPage(tenant, "alice@example.com");
+    assert.deepEqual(skipped, [{ id: "big", error: "Requested entity was not found." }]);
   });
 });

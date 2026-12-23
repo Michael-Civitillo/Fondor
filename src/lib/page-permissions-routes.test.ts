@@ -260,8 +260,8 @@ const PAGES: Record<string, Doing> = {
         const res = await send(driveTransfer, "POST", "/api/x", { fromUser: ANN, toUser: BOB, confirm: BOB, folderIds: ["folder-1"] });
         // What could not be done is in the answer, not an error.
         if (res.status >= 400) return false;
-        const { errors, unopened, stalled } = (await res.json()).data;
-        return errors.length === 0 && unopened.length === 0 && !stalled;
+        const { errors, stalled } = (await res.json()).data;
+        return errors.length === 0 && !stalled;
       },
     },
   },
