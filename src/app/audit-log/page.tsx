@@ -33,6 +33,7 @@ import {
   Search,
   X,
 } from "lucide-react";
+import { downloadCsv, type CsvRow } from "@/lib/csv-download";
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
 import { cn } from "@/lib/utils";
 
@@ -93,54 +94,20 @@ function formatWhen(iso: string | null): string | null {
   return Number.isNaN(d.getTime()) ? null : d.toLocaleString();
 }
 
-function csvCell(c: string): string {
-  let v = c;
-  // Guard against spreadsheet formula injection when the export is opened
-  // in Excel/Sheets: prefix risky leading characters with a quote.
-  if (/^[=+\-@\t\r]/.test(v)) v = `'${v}`;
-  return v.replace(/"/g, '""');
-}
-
-function toCsv(entries: AuditLogEntry[]): string {
-  const header = [
-    "ts",
-    "action",
-    "actor",
-    "tenantId",
-    "tenantName",
-    "outcome",
-    "error",
-    "params",
-  ];
-  const rows = entries.map((e) =>
-    [
-      e.ts ?? "",
-      e.action ?? "",
+function csvRows(entries: AuditLogEntry[]): CsvRow[] {
+  return [
+    ["ts", "action", "actor", "tenantId", "tenantName", "outcome", "error", "params"],
+    ...entries.map((e) => [
+      e.ts,
+      e.action,
       typeof e.actor === "string" ? e.actor : "",
-      e.tenantId ?? "",
-      e.tenantName ?? "",
-      e.outcome ?? "",
-      e.error ?? "",
+      e.tenantId,
+      e.tenantName,
+      e.outcome,
+      e.error,
       e.params === undefined ? "" : JSON.stringify(e.params),
-    ]
-      .map((c) => `"${csvCell(String(c))}"`)
-      .join(",")
-  );
-  return [header.map((c) => `"${csvCell(c)}"`).join(","), ...rows].join("\n");
-}
-
-function downloadCsv(filename: string, content: string) {
-  const blob = new Blob([content], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  // Released later, not straight after click(): some browsers start reading
-  // the blob only after the click handler returns.
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    ]),
+  ];
 }
 
 export default function AuditLog() {
@@ -374,7 +341,7 @@ export default function AuditLog() {
     // of part of the log is never mistaken for the whole of it.
     downloadCsv(
       `audit-log-${new Date().toISOString().slice(0, 10)}${done ? "" : "-PARTIAL"}.csv`,
-      toCsv(entries)
+      csvRows(entries)
     );
   };
 

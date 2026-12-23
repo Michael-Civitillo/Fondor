@@ -28,6 +28,7 @@ import {
   KeyRound,
   Loader2,
   MailCheck,
+  PlayCircle,
   Plug,
   ShieldAlert,
   ShieldCheck,
@@ -35,8 +36,11 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { downloadCsv, type CsvRow } from "@/lib/csv-download";
+import { askForStep, sentence } from "@/lib/job-request";
 import { cn } from "@/lib/utils";
 import { tfetch, useCurrentTenant, tenantPinProblem } from "@/lib/tenant-client";
+import { useLeaveGuard } from "@/lib/use-leave-guard";
 import {
   accessOf,
   compareApps,
@@ -59,6 +63,7 @@ import {
   type DelegationReport,
   type ForwardingFinding,
   type InactiveFinding,
+  type ScanSnapshot,
   type SecurityCheckPage,
   type TwoStepFinding,
   type UnreadAccount,
@@ -173,6 +178,29 @@ const ACCESS: Record<
   low: { label: "Sign-in only", variant: "outline" },
 };
 
+/** The checks by name, for saying which of them something is about. */
+const CHECK_NAME: Record<CheckId, string> = {
+  twoStep: "2-Step Verification",
+  inactive: "Inactive accounts",
+  forwarding: "Mail forwarding",
+  apps: "Connected apps",
+  delegation: "Domain-wide delegation",
+  emailAuth: "Email spoofing protection",
+};
+
+/** What a scan has gathered beside the lists on screen, and where it got to. */
+interface ScanProgress {
+  apps: Map<string, AppGrant>;
+  /** The page of accounts to ask for next. */
+  pageToken: string | null;
+  pages: number;
+  /** Every account that could not be read: the page shows the first few. */
+  unread: { forwarding: string[]; apps: string[] };
+}
+
+const LOST_ANSWER =
+  "No answer came back from the server, so this may already be done. Trying again is safe.";
+
 /** Baseline entries naming an account a check couldn't read in that scan. */
 const UNREAD_KEY = { forwarding: "unread|forwarding|", apps: "unread|apps|" } as const;
 
@@ -199,27 +227,7 @@ function formatIdle(days: number): string {
   return months > 0 ? `${y} ${months} month${months === 1 ? "" : "s"}` : y;
 }
 
-function csvCell(c: string): string {
-  let v = c ?? "";
-  // Guard against spreadsheet formula injection: app names, filter criteria
-  // and forwarding addresses are all text somebody else chose.
-  if (/^[=+\-@\t\r]/.test(v)) v = `'${v}`;
-  return v.replace(/"/g, '""');
-}
-
-function downloadCsv(filename: string, content: string) {
-  const blob = new Blob([content], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-}
-
-function toCsv(
+function csvRows(
   twoStep: TwoStepFinding[],
   inactive: InactiveFinding[],
   forwarding: ForwardingFinding[],
@@ -228,8 +236,8 @@ function toCsv(
   domains: DomainEmailAuth[],
   /** Why these results don't cover the whole tenant, when they don't. */
   incomplete: string | null = null
-): string {
-  const rows: string[][] = [
+): CsvRow[] {
+  const rows: CsvRow[] = [
     ["check", "account", "name", "administrator", "finding", "target", "detail"],
   ];
   // First, so a file passed on later can't be read as a full picture.
@@ -312,7 +320,7 @@ function toCsv(
       ]);
     }
   }
-  return rows.map((r) => r.map((c) => `"${csvCell(c)}"`).join(",")).join("\n");
+  return rows;
 }
 
 function Tile({
@@ -423,9 +431,15 @@ export default function SecurityCheck() {
     keys: Set<string>;
     covered: Set<string>;
   } | null>(null);
+  // Why there is no baseline when the server could not say whether there is one.
+  const [baselineError, setBaselineError] = useState<string | null>(null);
+  /** What the scan is waiting for before it tries again. */
+  const [waiting, setWaiting] = useState<string | null>(null);
   const [onlyNew, setOnlyNew] = useState(false);
 
-  const cancelRef = useRef(false);
+  const progressRef = useRef<ScanProgress | null>(null);
+  // Changes to the remembered scan go to the server one after another.
+  const remembering = useRef<Promise<unknown>>(Promise.resolve());
   // The run whose result has been stored as the next baseline, so a finished
   // scan is remembered once however often the page re-renders afterwards.
   const savedRunRef = useRef<AbortController | null>(null);
@@ -461,27 +475,30 @@ export default function SecurityCheck() {
     setFixBusy(false);
     setFixError(null);
     setBaseline(null);
+    setBaselineError(null);
+    setWaiting(null);
     setOnlyNew(false);
   };
 
   // Findings from tenant A must never be read as tenant B's: stop any scan in
   // flight and clear the page when the tenant changes.
   useEffect(() => {
-    cancelRef.current = true;
     abortRef.current?.abort();
     setScanning(false);
     setMessage(null);
     reset();
   }, [tenantId]);
 
-  useEffect(() => {
-    return () => {
-      cancelRef.current = true;
-      abortRef.current?.abort();
-    };
-  }, []);
+  useEffect(() => () => abortRef.current?.abort(), []);
 
-  const runCheck = async () => {
+  useLeaveGuard(
+    scanning
+      ? "The check is still running. Leave this page and it stops, and what it found so far is lost?"
+      : null
+  );
+
+  /** Check the whole tenant, or with `rest` go on where a check stopped. */
+  const runCheck = async (rest = false) => {
     // Not before the tenant list has loaded: a run with no tenant pinned
     // goes to whichever tenant the server has active.
     const pinProblem = tenantPinProblem(tenantId);
@@ -490,195 +507,195 @@ export default function SecurityCheck() {
       return;
     }
 
-    cancelRef.current = false;
     abortRef.current?.abort();
     const ac = new AbortController();
     abortRef.current = ac;
     const pinnedTenantId = tenantId;
 
     setMessage(null);
-    reset();
-    setTotals(NO_TOTALS);
+    let progress = progressRef.current;
+    if (rest && progress) {
+      setStopped(null);
+      setDone(false);
+      // Access revoked since the check stopped must not come back.
+      progress.apps = mergeAppGrants(new Map(), apps);
+    } else {
+      rest = false;
+      reset();
+      progress = {
+        apps: new Map(),
+        pageToken: null,
+        pages: 0,
+        unread: { forwarding: [], apps: [] },
+      };
+      progressRef.current = progress;
+      setTotals(NO_TOTALS);
+    }
+    const { unread } = progress;
     setScanning(true);
 
-    // Not awaited: the admin log is read while the accounts are scanned. The
-    // `abortRef.current === ac` checks keep a slow answer from an earlier run
-    // from landing in this one.
+    // False once another run has started or the tenant has changed: a slow
+    // answer from this run must not land in what is shown then.
     const current = () =>
       tenantIdRef.current === pinnedTenantId && abortRef.current === ac;
+    const ask = <T,>(url: string, onWait?: (note: string | null) => void) =>
+      askForStep<T>(() => tfetch(url, { signal: ac.signal }, pinnedTenantId), {
+        signal: ac.signal,
+        onWait: (note) => {
+          if (current()) onWait?.(note);
+        },
+      });
+
+    // Not awaited: the admin log is read while the accounts are scanned.
     const tenantWide = async <T,>(
       url: string,
       onData: (data: T) => void,
-      onError: (error: string) => void,
-      setLoading: (loading: boolean) => void,
-      fallback: string
+      onError: (error: string | null) => void,
+      setLoading: (loading: boolean) => void
     ) => {
       setLoading(true);
+      onError(null);
       try {
-        const res = await tfetch(url, { signal: ac.signal }, pinnedTenantId);
-        const result = await res.json();
+        const reply = await ask<T>(url);
         if (!current()) return;
-        if (result.success) onData(result.data as T);
-        else onError(result.error || fallback);
+        if (reply.ok) onData(reply.data);
+        else onError(sentence(reply.error));
       } catch {
-        if (current() && !ac.signal.aborted) onError("Could not reach the server.");
+        // Cancelled, or the tenant changed.
       } finally {
         if (current()) setLoading(false);
       }
     };
-    void tenantWide<DelegationReport>(
-      "/api/admin/security-check/delegation",
-      setDelegation,
-      setDelegationError,
-      setDelegationLoading,
-      "The admin log could not be read"
-    );
-    void tenantWide<EmailAuthReport>(
-      "/api/admin/security-check/email-auth",
-      setEmailAuth,
-      setEmailAuthError,
-      setEmailAuthLoading,
-      "The domains could not be checked"
-    );
+    if (!rest || !delegation) {
+      void tenantWide<DelegationReport>(
+        "/api/admin/security-check/delegation",
+        setDelegation,
+        setDelegationError,
+        setDelegationLoading
+      );
+    }
+    if (!rest || !emailAuth) {
+      void tenantWide<EmailAuthReport>(
+        "/api/admin/security-check/email-auth",
+        setEmailAuth,
+        setEmailAuthError,
+        setEmailAuthLoading
+      );
+    }
 
-    const allApps = new Map<string, AppGrant>();
-    const sortedApps = () => [...allApps.values()].map((a) => ({ ...a })).sort(compareApps);
-    let pageToken: string | null = null;
-    let pages = 0;
+    const addPage = (page: SecurityCheckPage) => {
+      setTotals((t) => {
+        const prev = t ?? NO_TOTALS;
+        return {
+          accounts: prev.accounts + page.accounts,
+          skippedSuspended: prev.skippedSuspended + page.skippedSuspended,
+          activeAccounts: prev.activeAccounts + page.activeAccounts,
+          admins: prev.admins + page.admins,
+          mailboxesChecked: prev.mailboxesChecked + page.mailboxesChecked,
+          withoutMailbox: prev.withoutMailbox + page.withoutMailbox,
+          internalForwards: prev.internalForwards + page.internalForwards,
+          appsChecked: prev.appsChecked + page.appsChecked,
+          mailboxErrors: prev.mailboxErrors + page.mailboxErrors.length,
+          appErrors: prev.appErrors + page.appErrors.length,
+        };
+      });
+      if (page.withoutTwoStep.length > 0) {
+        setTwoStep((prev) => mergeSorted(prev, page.withoutTwoStep, compareTwoStep));
+      }
+      if (page.inactive.length > 0) {
+        setInactive((prev) => mergeSorted(prev, page.inactive, compareInactive));
+      }
+      if (page.externalForwarding.length > 0) {
+        setForwarding((prev) => prev.concat(page.externalForwarding));
+      }
+      if (page.apps.length > 0) {
+        mergeAppGrants(progress.apps, page.apps);
+        // In the order found while the scan runs; sorted once it stops.
+        // Sorting every page made a large tenant's scan stutter.
+        setApps([...progress.apps.values()].map((a) => ({ ...a })));
+      }
+      const firstFew = (more: UnreadAccount[]) => (prev: UnreadAccount[]) =>
+        prev.length >= UNREAD_DETAIL_LIMIT || more.length === 0
+          ? prev
+          : [...prev, ...more].slice(0, UNREAD_DETAIL_LIMIT);
+      setMailboxErrors(firstFew(page.mailboxErrors));
+      setAppErrors(firstFew(page.appErrors));
+      for (const e of page.mailboxErrors) unread.forwarding.push(e.user);
+      for (const e of page.appErrors) unread.apps.push(e.user);
+    };
 
+    // Why the check can't go on, when it can't.
+    let halted: string | null = null;
     try {
       // What the last finished scan found, so this one can mark what is new.
-      // Local and quick; if it can't be read the scan simply has no markers.
-      try {
-        const res = await tfetch(
+      if (!rest) {
+        const last = await ask<ScanSnapshot | null>(
           "/api/admin/security-check/history",
-          { signal: ac.signal },
-          pinnedTenantId
+          setWaiting
         );
-        const result = await res.json();
-        if (tenantIdRef.current !== pinnedTenantId) return;
-        if (result.success && result.data) {
+        if (!current()) return;
+        if (!last.ok) {
+          setBaselineError(sentence(last.error));
+        } else if (last.data) {
           setBaseline({
-            completedAt: result.data.completedAt,
-            keys: new Set<string>(result.data.keys),
-            covered: new Set<string>(result.data.covered),
+            completedAt: last.data.completedAt,
+            keys: new Set<string>(last.data.keys),
+            covered: new Set<string>(last.data.covered),
           });
         }
-      } catch {
-        if (ac.signal.aborted) throw new Error("aborted");
       }
 
-      while (true) {
+      do {
         const qs = new URLSearchParams();
-        if (pageToken) qs.set("pageToken", pageToken);
-        const res = await tfetch(
+        if (progress.pageToken) qs.set("pageToken", progress.pageToken);
+        const reply = await ask<SecurityCheckPage>(
           `/api/admin/security-check?${qs.toString()}`,
-          { signal: ac.signal },
-          pinnedTenantId
+          setWaiting
         );
-        const result = await res.json();
-        if (tenantIdRef.current !== pinnedTenantId) return;
-        if (!result.success) {
-          setMessage({
-            type: "error",
-            text:
-              pages === 0
-                ? result.error || "Security check failed"
-                : `The check stopped part-way: ${result.error || "request failed"}. What was found before that is shown below.`,
-          });
-          if (pages > 0) {
-            setStopped("failed");
-            setDone(true);
-          } else {
-            setTotals(null);
-          }
-          return;
+        if (!current()) return;
+        if (!reply.ok) {
+          halted = sentence(reply.error);
+          break;
         }
-
-        const page = result.data as SecurityCheckPage;
-        pages++;
-        setTotals((t) => {
-          const prev = t ?? NO_TOTALS;
-          return {
-            accounts: prev.accounts + page.accounts,
-            skippedSuspended: prev.skippedSuspended + page.skippedSuspended,
-            activeAccounts: prev.activeAccounts + page.activeAccounts,
-            admins: prev.admins + page.admins,
-            mailboxesChecked: prev.mailboxesChecked + page.mailboxesChecked,
-            withoutMailbox: prev.withoutMailbox + page.withoutMailbox,
-            internalForwards: prev.internalForwards + page.internalForwards,
-            appsChecked: prev.appsChecked + page.appsChecked,
-            mailboxErrors: prev.mailboxErrors + page.mailboxErrors.length,
-            appErrors: prev.appErrors + page.appErrors.length,
-          };
-        });
-        if (page.withoutTwoStep.length > 0) {
-          setTwoStep((prev) => mergeSorted(prev, page.withoutTwoStep, compareTwoStep));
-        }
-        if (page.inactive.length > 0) {
-          setInactive((prev) => mergeSorted(prev, page.inactive, compareInactive));
-        }
-        if (page.externalForwarding.length > 0) {
-          setForwarding((prev) => prev.concat(page.externalForwarding));
-        }
-        if (page.apps.length > 0) {
-          mergeAppGrants(allApps, page.apps);
-          // In the order found while the scan runs; sorted once it stops.
-          // Sorting every page made a large tenant's scan stutter.
-          setApps([...allApps.values()].map((a) => ({ ...a })));
-        }
-        if (page.mailboxErrors.length > 0) {
-          setMailboxErrors((prev) =>
-            prev.length >= UNREAD_DETAIL_LIMIT
-              ? prev
-              : [...prev, ...page.mailboxErrors].slice(0, UNREAD_DETAIL_LIMIT)
-          );
-        }
-        if (page.appErrors.length > 0) {
-          setAppErrors((prev) =>
-            prev.length >= UNREAD_DETAIL_LIMIT
-              ? prev
-              : [...prev, ...page.appErrors].slice(0, UNREAD_DETAIL_LIMIT)
-          );
-        }
-
-        pageToken = page.nextPageToken;
-        if (cancelRef.current || !pageToken) break;
-      }
-      setApps(sortedApps());
-      if (cancelRef.current) setStopped("cancelled");
-      setDone(true);
+        addPage(reply.data);
+        progress.pages++;
+        progress.pageToken = reply.data.nextPageToken;
+      } while (progress.pageToken);
     } catch {
-      if (tenantIdRef.current !== pinnedTenantId) return;
-      setApps(sortedApps());
-      if (ac.signal.aborted) {
-        if (cancelRef.current) {
-          setStopped("cancelled");
-          setDone(true);
-        }
-      } else {
-        setMessage({
-          type: "error",
-          text:
-            pages === 0
-              ? "Could not reach the server."
-              : "The connection dropped part-way through. What was found before that is shown below.",
-        });
-        if (pages > 0) {
-          setStopped("failed");
-          setDone(true);
-        } else {
-          setTotals(null);
-        }
-      }
-    } finally {
-      if (tenantIdRef.current === pinnedTenantId) setScanning(false);
+      // Cancelled, or the tenant changed: nothing else ends up here.
     }
+
+    if (!current()) return;
+    setWaiting(null);
+    setScanning(false);
+    if (halted !== null && progress.pages === 0) {
+      // Not one account checked: an error, not a result.
+      setTotals(null);
+      setMessage({ type: "error", text: halted });
+      return;
+    }
+    setApps([...progress.apps.values()].map((a) => ({ ...a })).sort(compareApps));
+    if (halted !== null) {
+      setStopped("failed");
+      setMessage({
+        type: "error",
+        text: `The check stopped part-way. ${halted} What was found before that is shown below.`,
+      });
+    } else if (ac.signal.aborted) {
+      setStopped("cancelled");
+    }
+    setDone(true);
   };
 
-  const cancelCheck = () => {
-    cancelRef.current = true;
-    abortRef.current?.abort();
+  const cancelCheck = () => abortRef.current?.abort();
+
+  /** Change what the server remembers of the last scan, in the order asked. */
+  const remember = (change: Partial<ScanSnapshot> & { forget?: string[] }) => {
+    remembering.current = remembering.current
+      .then(() => postJson("/api/admin/security-check/history", change))
+      .catch(() => {
+        // Losing it costs the next scan its "new" markers, nothing more.
+      });
   };
 
   const postJson = (url: string, body: unknown) =>
@@ -717,6 +734,12 @@ export default function SecurityCheck() {
         return;
       }
       setForwarding((prev) => prev.filter((x) => x !== f));
+      // Put right, so no longer known: should it come back, it is new. Unless
+      // another filter still sends the same mail to the same address.
+      const key = findingKey.forwarding(f);
+      if (!forwarding.some((x) => x !== f && findingKey.forwarding(x) === key)) {
+        remember({ forget: [key] });
+      }
       setFix(null);
       setMessage({
         type: "success",
@@ -727,7 +750,7 @@ export default function SecurityCheck() {
             : `Turned off forwarding from ${f.user} to ${f.target}`,
       });
     } catch {
-      setFixError("Could not reach the server.");
+      setFixError(LOST_ANSWER);
     } finally {
       setFixBusy(false);
     }
@@ -744,6 +767,7 @@ export default function SecurityCheck() {
     const revoked: string[] = [];
     let firstError: string | null = null;
     let failed = 0;
+    let lost = false;
     try {
       for (let i = 0; i < users.length; i += REVOKE_APP_BATCH) {
         const batch = users.slice(i, i + REVOKE_APP_BATCH);
@@ -770,13 +794,15 @@ export default function SecurityCheck() {
       }
     } catch {
       failed += users.length - revoked.length - failed;
-      firstError ??= "Could not reach the server.";
+      lost = true;
     } finally {
       setFixBusy(false);
     }
 
     if (revoked.length > 0) {
       const gone = new Set(revoked);
+      // As above: nobody has it any more, so somebody who has is news.
+      if (app.users.every((u) => gone.has(u))) remember({ forget: [findingKey.app(app)] });
       setApps((prev) =>
         prev
           .map((a) =>
@@ -790,7 +816,11 @@ export default function SecurityCheck() {
     const name = app.name || app.clientId;
     if (failed > 0) {
       setFixError(
-        `${revoked.length > 0 ? `Revoked for ${plural(revoked.length, "account")}. ` : ""}${plural(failed, "account")} could not be revoked. ${firstError ?? ""}`
+        `${revoked.length > 0 ? `Revoked for ${plural(revoked.length, "account")}. ` : ""}${
+          lost
+            ? `Not confirmed for ${plural(failed, "account")}. ${LOST_ANSWER}`
+            : `${plural(failed, "account")} could not be revoked.`
+        }${firstError ? ` ${firstError}` : ""}`
       );
       return;
     }
@@ -851,6 +881,11 @@ export default function SecurityCheck() {
   const delegatedAll = useMemo(() => delegation?.clients ?? [], [delegation]);
   const domainsAll = useMemo(() => emailAuth?.domains ?? [], [emailAuth]);
 
+  const rememberRef = useRef(remember);
+  useEffect(() => {
+    rememberRef.current = remember;
+  });
+
   // Remember a scan that covered the whole tenant as the baseline for the next
   // one. Waits for the delegation request, which runs beside the account scan.
   useEffect(() => {
@@ -868,33 +903,19 @@ export default function SecurityCheck() {
       delegated: delegatedAll,
       domains: domainsAll,
     });
-    if (keys.length > SNAPSHOT_MAX_KEYS) return;
-    const covered: CheckName[] = ["twoStep", "inactive"];
     // An account that couldn't be read has no baseline: what is found there
-    // next time may have been there all along, so it must not be marked
-    // "new". The accounts are remembered with the scan; when there were more
-    // than the page keeps by name, the whole check goes without a baseline.
-    if ((totals?.mailboxErrors ?? 0) <= mailboxErrors.length) covered.push("forwarding");
-    if ((totals?.appErrors ?? 0) <= appErrors.length) covered.push("apps");
-    keys.push(
-      ...mailboxErrors.map((e) => `${UNREAD_KEY.forwarding}${e.user}`),
-      ...appErrors.map((e) => `${UNREAD_KEY.apps}${e.user}`)
-    );
-    if (delegation) covered.push("delegation");
+    // next time may have been there all along, so it can't be called new. The
+    // accounts are remembered with the scan.
+    const { unread } = progressRef.current ?? { unread: { forwarding: [], apps: [] } };
+    for (const user of unread.forwarding) keys.push(`${UNREAD_KEY.forwarding}${user}`);
+    for (const user of unread.apps) keys.push(`${UNREAD_KEY.apps}${user}`);
+    if (keys.length > SNAPSHOT_MAX_KEYS) return;
+    const covered: CheckName[] = ["twoStep", "inactive", "forwarding", "apps"];
+    if (delegation && !delegation.truncated) covered.push("delegation");
     // Only a run where every lookup was answered is a baseline: a record
     // that could not be looked up then must not look new when it can be.
     if (emailAuth && !domainsAll.some(emailAuthIncomplete)) covered.push("emailAuth");
-    tfetch(
-      "/api/admin/security-check/history",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ completedAt: new Date().toISOString(), keys, covered }),
-      },
-      tenantId
-    ).catch(() => {
-      // Losing the baseline costs the next scan its "new" markers, nothing more.
-    });
+    rememberRef.current({ completedAt: new Date().toISOString(), keys, covered });
   }, [
     done,
     scanning,
@@ -909,10 +930,6 @@ export default function SecurityCheck() {
     inactive,
     forwarding,
     apps,
-    totals,
-    mailboxErrors,
-    appErrors,
-    tenantId,
   ]);
 
   // What is new since the previous scan, for the checks that scan actually
@@ -925,6 +942,11 @@ export default function SecurityCheck() {
     const unreadBefore = (check: "forwarding" | "apps", user: string) =>
       baseline !== null && baseline.keys.has(`${UNREAD_KEY[check]}${user}`);
     return {
+      // Found where the last scan couldn't look: nobody can say.
+      forwardingMaybe: (f: ForwardingFinding) =>
+        isNew("forwarding", findingKey.forwarding(f)) && unreadBefore("forwarding", f.user),
+      appMaybe: (app: AppGrant) =>
+        isNew("apps", findingKey.app(app)) && app.users.every((u) => unreadBefore("apps", u)),
       twoStep: (f: TwoStepFinding) => isNew("twoStep", findingKey.twoStep(f)),
       inactive: (f: InactiveFinding) => isNew("inactive", findingKey.inactive(f, threshold)),
       forwarding: (f: ForwardingFinding) =>
@@ -965,26 +987,30 @@ export default function SecurityCheck() {
     const mailboxes = new Set<string>();
     const freshMailboxes = new Set<string>();
     let hidden = 0;
+    let maybe = 0;
     for (const f of forwarding) {
       mailboxes.add(f.user);
       if (f.hidesOriginal) hidden++;
       if (marks.forwarding(f)) freshMailboxes.add(f.user);
+      else if (marks.forwardingMaybe(f)) maybe++;
     }
-    return { mailboxes: mailboxes.size, hidden, fresh: freshMailboxes.size };
+    return { mailboxes: mailboxes.size, hidden, fresh: freshMailboxes.size, maybe };
   }, [forwarding, marks]);
   const appStats = useMemo(() => {
     let broad = 0;
     let freshBroad = 0;
     let anyNew = false;
+    let maybe = 0;
     for (const row of appRows) {
       const fresh = marks.app(row.app);
       if (fresh) anyNew = true;
+      else if (marks.appMaybe(row.app)) maybe++;
       if (row.access.level === "high") {
         broad++;
         if (fresh) freshBroad++;
       }
     }
-    return { broad, freshBroad, anyNew };
+    return { broad, freshBroad, anyNew, maybe };
   }, [appRows, marks]);
 
   const adminsWithoutTwoStep = twoStepStats.admins;
@@ -1003,11 +1029,15 @@ export default function SecurityCheck() {
     [onlyNew, inactiveShown, marks]
   );
   const forwardingList = useMemo(
-    () => (onlyNew ? forwarding.filter(marks.forwarding) : forwarding),
+    () =>
+      onlyNew
+        ? forwarding.filter((f) => marks.forwarding(f) || marks.forwardingMaybe(f))
+        : forwarding,
     [onlyNew, forwarding, marks]
   );
   const appList = useMemo(
-    () => (onlyNew ? appRows.filter((r) => marks.app(r.app)) : appRows),
+    () =>
+      onlyNew ? appRows.filter((r) => marks.app(r.app) || marks.appMaybe(r.app)) : appRows,
     [onlyNew, appRows, marks]
   );
   const delegatedClients = onlyNew ? delegatedAll.filter(newClient) : delegatedAll;
@@ -1032,6 +1062,24 @@ export default function SecurityCheck() {
     appStats.anyNew ||
     delegatedAll.some(newClient) ||
     domainsAll.some(newDomain);
+  // Findings on accounts the last scan could not read.
+  const maybeNew = forwardingStats.maybe + appStats.maybe;
+  // Checks with something to show that the last scan has nothing to hold it
+  // against: silence about them would read as "nothing new".
+  const uncompared = baseline
+    ? (
+        [
+          ["twoStep", twoStep.length],
+          ["inactive", inactiveShown.length],
+          ["forwarding", forwarding.length],
+          ["apps", apps.length],
+          ["delegation", delegatedAll.length],
+          ["emailAuth", domainsToReview],
+        ] as Array<[CheckId, number]>
+      )
+        .filter(([check, found]) => found > 0 && !baseline.covered.has(check))
+        .map(([check]) => check)
+    : [];
   const hasResults = totals !== null;
   const partial = stopped !== null;
 
@@ -1121,10 +1169,20 @@ export default function SecurityCheck() {
       (totals?.appErrors ?? 0) > 0
         ? `The app lists of ${plural(totals?.appErrors ?? 0, "account")} could not be read.`
         : "",
+      !delegation
+        ? `Domain-wide delegation was not checked${delegationError ? `: ${delegationError}` : "."}`
+        : delegation.truncated
+          ? "The admin log held more changes to domain-wide delegation than were read."
+          : "",
+      !emailAuth
+        ? `The domains' SPF, DKIM and DMARC records were not checked${emailAuthError ? `: ${emailAuthError}` : "."}`
+        : domainsUnchecked > 0
+          ? `The records of ${plural(domainsUnchecked, "domain")} could not all be looked up.`
+          : "",
     ].filter(Boolean);
     downloadCsv(
       `security-check-${new Date().toISOString().slice(0, 10)}.csv`,
-      toCsv(
+      csvRows(
         twoStep,
         inactiveShown,
         forwarding,
@@ -1173,6 +1231,10 @@ export default function SecurityCheck() {
   // accounts whose apps could not be read.
   const appsIncomplete = partial || (totals?.appErrors ?? 0) > 0;
 
+  const nothingNew = uncompared.includes(selected)
+    ? "The last scan did not cover this in full, so there is no telling what is new here."
+    : "Nothing new here since the last scan.";
+
   const emptyText = (clean: string, unread?: { count: number; what: string }) => {
     if (!hasResults) return "Run the check to see results.";
     if (scanning) return "Nothing found yet…";
@@ -1180,7 +1242,7 @@ export default function SecurityCheck() {
       unread && unread.count > 0
         ? ` ${unread.what} could not be read, so this is not a clean result: see "Some accounts couldn't be read" below.`
         : "";
-    if (onlyNew) return `Nothing new here since the last scan.${notRead}`;
+    if (onlyNew) return `${nothingNew}${notRead}`;
     if (partial) return `Nothing found in the part of the tenant that was checked.${notRead}`;
     return notRead ? `Nothing found in what could be read.${notRead}` : clean;
   };
@@ -1194,6 +1256,8 @@ export default function SecurityCheck() {
       domainsToReview >
     0;
   const unreadTotal = (totals?.mailboxErrors ?? 0) + (totals?.appErrors ?? 0);
+  // Stopped with accounts still to check, and some already checked.
+  const canGoOn = partial && (totals?.accounts ?? 0) > 0;
 
   return (
     <>
@@ -1216,10 +1280,21 @@ export default function SecurityCheck() {
                 Cancel
               </Button>
             ) : (
-              <Button onClick={() => void runCheck()}>
-                <ShieldCheck />
-                {hasResults ? "Run again" : "Run check"}
-              </Button>
+              <>
+                {canGoOn && (
+                  <Button onClick={() => void runCheck(true)}>
+                    <PlayCircle />
+                    Check the rest
+                  </Button>
+                )}
+                <Button
+                  variant={canGoOn ? "outline" : "default"}
+                  onClick={() => void runCheck()}
+                >
+                  <ShieldCheck />
+                  {hasResults ? "Run again" : "Run check"}
+                </Button>
+              </>
             )}
           </>
         }
@@ -1237,6 +1312,11 @@ export default function SecurityCheck() {
               {scanning && <Loader2 className="size-4 animate-spin" />}
               <span>{progressLine()}</span>
             </div>
+          )}
+          {scanning && waiting && (
+            <p className="text-xs text-warning-fg" role="status">
+              {waiting}
+            </p>
           )}
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
@@ -1338,11 +1418,17 @@ export default function SecurityCheck() {
                     Compared with the scan on {formatDate(baseline.completedAt)}:{" "}
                     {anythingNew
                       ? "what it didn't have is marked new."
-                      : scanning
-                        ? "nothing new so far."
-                        : "nothing new."}
+                      : maybeNew > 0
+                        ? "nothing that is certainly new."
+                        : scanning
+                          ? "nothing new so far."
+                          : "nothing new."}
+                    {maybeNew > 0 &&
+                      ` ${plural(maybeNew, "finding")} may be: that scan couldn't read the ${maybeNew === 1 ? "account" : "accounts"} in question.`}
+                    {uncompared.length > 0 &&
+                      ` Not compared: ${uncompared.map((c) => CHECK_NAME[c]).join(", ")}, which that scan did not cover in full.`}
                   </span>
-                  {(anythingNew || onlyNew) && (
+                  {(anythingNew || maybeNew > 0 || onlyNew) && (
                     <Button
                       size="xs"
                       variant={onlyNew ? "default" : "outline"}
@@ -1358,8 +1444,9 @@ export default function SecurityCheck() {
                 </>
               ) : (
                 <span>
-                  First scan on this install. The next one will mark what has
-                  changed since today.
+                  {baselineError
+                    ? `The last scan could not be read, so nothing is marked as new. ${baselineError}`
+                    : "First scan on this install. The next one will mark what has changed since today."}
                 </span>
               )}
             </div>
@@ -1452,7 +1539,11 @@ export default function SecurityCheck() {
                     <p>
                       An unused account keeps its password and its licence, and
                       nobody would notice it being used. If the person has left,{" "}
-                      <Link href="/offboarding" className="underline underline-offset-2">
+                      <Link
+                        href="/offboarding"
+                        target="_blank"
+                        className="underline underline-offset-2"
+                      >
                         Offboarding
                       </Link>{" "}
                       closes the account down properly.
@@ -1513,8 +1604,11 @@ export default function SecurityCheck() {
                         <div className="flex shrink-0 items-center gap-2">
                           {newInactive(f) && <Badge variant="accent">new</Badge>}
                           {f.admin && <Badge variant="warning">administrator</Badge>}
+                          {/* A new tab: a big tenant's results took a while to
+                              gather, and leaving this page drops them. */}
                           <Link
                             href={`/offboarding?user=${encodeURIComponent(f.user)}`}
+                            target="_blank"
                             className={buttonVariants({ variant: "outline", size: "sm" })}
                           >
                             Offboard…
@@ -1558,7 +1652,7 @@ export default function SecurityCheck() {
                     </p>
                     <p>
                       Ask the owner about anything you don&apos;t recognise.{" "}
-                      <Link href="/audit" className="underline underline-offset-2">
+                      <Link href="/audit" target="_blank" className="underline underline-offset-2">
                         User Audit
                       </Link>{" "}
                       shows everything else that has access to a mailbox.
@@ -1591,6 +1685,7 @@ export default function SecurityCheck() {
                               <Badge variant="destructive">hides the original</Badge>
                             )}
                             {newForwarding(f) && <Badge variant="accent">new</Badge>}
+                            {marks.forwardingMaybe(f) && <Badge variant="outline">may be new</Badge>}
                           </div>
                           <p className="text-sm">
                             <span className="text-muted-foreground">to </span>
@@ -1676,6 +1771,7 @@ export default function SecurityCheck() {
                                 </Badge>
                                 {app.anonymous && <Badge variant="warning">anonymous</Badge>}
                                 {newApp(app) && <Badge variant="accent">new</Badge>}
+                                {marks.appMaybe(app) && <Badge variant="outline">may be new</Badge>}
                               </div>
                               <p className="text-xs text-muted-foreground">
                                 {access.areas.length > 0
@@ -1814,7 +1910,9 @@ export default function SecurityCheck() {
                       <p>
                         This check needs the service account to be granted the
                         reports permission (admin.reports.audit.readonly).{" "}
-                        <Link href="/tenants">Tenants</Link> → Check connection
+                        <Link href="/tenants" target="_blank">
+                          Tenants
+                        </Link> → Check connection
                         shows whether it is.
                       </p>
                     </AlertDescription>
@@ -1826,7 +1924,7 @@ export default function SecurityCheck() {
                 ) : delegatedClients.length === 0 ? (
                   <EmptyState>
                     {onlyNew
-                      ? "Nothing new here since the last scan."
+                      ? nothingNew
                       : "No delegation was granted, changed or removed in the last six months. That says nothing about older entries."}
                   </EmptyState>
                 ) : (
@@ -2063,7 +2161,7 @@ export default function SecurityCheck() {
                 ) : domainList.length === 0 ? (
                   <EmptyState>
                     {onlyNew
-                      ? "Nothing new here since the last scan."
+                      ? nothingNew
                       : "This tenant has no verified domains to check."}
                   </EmptyState>
                 ) : (

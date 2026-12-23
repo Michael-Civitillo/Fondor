@@ -1,6 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { downloadCsv } from "@/lib/csv-download";
+import { askForStep, sentence, type JobReply } from "@/lib/job-request";
+import { useLeaveGuard } from "@/lib/use-leave-guard";
 import { useLiveList } from "@/lib/use-live-list";
 import {
   Card,
@@ -46,6 +49,8 @@ interface Preview {
   profile: SignatureProfile;
   rendered: RenderedSignature;
   current: string;
+  /** The address both are for: the one they send from by default. */
+  address: string;
 }
 
 type RowStatus = "pending" | "running" | "changed" | "unchanged" | "error" | "unknown";
@@ -56,7 +61,21 @@ interface Row {
   error?: string;
   /** The signature that was there before, as HTML. Kept so it can be exported. */
   previous?: string;
+  /** The address the signature is on, when that is known. */
+  address?: string;
 }
+
+/** A signature as it was before this page first replaced it. */
+interface Original {
+  user: string;
+  address: string;
+  /** As HTML. */
+  signature: string;
+  tenant: string;
+}
+
+const UNKNOWN_OUTCOME =
+  "No answer came back while this mailbox was being changed, so it may or may not have the new signature.";
 
 /** The most mailboxes one run takes. A run can be cancelled part-way. */
 const MAX_RECIPIENTS = 2000;
@@ -83,26 +102,6 @@ function parseRecipients(text: string): { users: string[]; bad: string[] } {
     else users.add(line);
   }
   return { users: [...users], bad };
-}
-
-function csvCell(c: string): string {
-  let v = c;
-  // Stop a spreadsheet treating a cell as a formula when the export is opened.
-  if (/^[=+\-@\t\r]/.test(v)) v = `'${v}`;
-  return `"${v.replace(/"/g, '""')}"`;
-}
-
-function downloadCsv(filename: string, rows: string[][]) {
-  const content = rows.map((r) => r.map(csvCell).join(",")).join("\n");
-  const blob = new Blob([content], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
 }
 
 /**
@@ -159,39 +158,66 @@ export default function Signatures() {
   const [ran, setRan] = useState(false);
   // Cancel asked for: no new mailbox starts, the ones in flight finish.
   const [stopping, setStopping] = useState(false);
-  const stopRef = useRef(false);
+  const stopRef = useRef<AbortController | null>(null);
+  const runningRef = useRef(false);
+  /** The tenant the rows below belong to, which need not be the one chosen now. */
+  const [runTenant, setRunTenant] = useState<{ id: string | null; name: string } | null>(null);
+  // Why a run stopped by itself, and what a run in progress is waiting for.
+  const [halted, setHalted] = useState<string | null>(null);
+  const [waiting, setWaiting] = useState<string | null>(null);
   /**
    * Each person's signature from before this page first replaced it, across
-   * every run since the page opened. The only copy there is to put one back,
-   * so a second run must not drop the first run's.
+   * every run since the page opened, whichever tenant it was for. The only
+   * copy there is to put one back, so neither a second run nor a look at
+   * another tenant may drop it.
    */
-  const [originals, setOriginals] = useState<Record<string, string>>({});
+  const [originals, setOriginals] = useState<Record<string, Original>>({});
+  /** Some of them have not been exported yet. */
+  const [unsaved, setUnsaved] = useState(false);
 
   const tenantIdRef = useRef(tenantId);
   tenantIdRef.current = tenantId;
-  const abortRef = useRef<AbortController | null>(null);
+  /** Ends the reading of the directory when the tenant changes. */
+  const listAbortRef = useRef<AbortController | null>(null);
   const previewSeq = useRef(0);
 
   // People, previews and results all belong to one tenant. The template is
-  // only text, so it is kept across a switch.
+  // only text, so it is kept across a switch. So is a run in progress: every
+  // request it makes names its tenant, and so does what it shows.
   useEffect(() => {
-    abortRef.current?.abort();
+    listAbortRef.current?.abort();
     previewSeq.current++;
     setPreview(null);
     setPreviewError(null);
     setPreviewing(false);
     setRecipientsText("");
     setRecipientsNote(null);
-    resetRows([]);
-    setRan(false);
-    setRunning(false);
-    setStopping(false);
-    setOriginals({});
     setConfirmOpen(false);
     setDialogError(null);
     setLoadingEveryone(false);
-    return () => abortRef.current?.abort();
+    if (runningRef.current) return;
+    resetRows([]);
+    setRan(false);
+    setHalted(null);
   }, [tenantId, resetRows]);
+
+  // Leaving the page starts no further mailbox; the ones in flight finish.
+  const stopRun = () => stopRef.current?.abort();
+  useEffect(
+    () => () => {
+      stopRef.current?.abort();
+      listAbortRef.current?.abort();
+    },
+    []
+  );
+  useLeaveGuard(
+    running
+      ? "Signatures are still being replaced. Leave this page and the run stops, and the signatures it has replaced so far are lost for good?"
+      : unsaved
+        ? "This page has the only copy of the signatures that were replaced. Leave without exporting them?"
+        : null,
+    stopRun
+  );
 
   const problem = useMemo(() => templateProblem(template), [template]);
   const recipients = useMemo(() => parseRecipients(recipientsText), [recipientsText]);
@@ -257,6 +283,8 @@ export default function Signatures() {
 
   async function addEveryone() {
     const pinnedTenantId = tenantId;
+    const ac = new AbortController();
+    listAbortRef.current = ac;
     setLoadingEveryone(true);
     setRecipientsNote(null);
     try {
@@ -265,22 +293,27 @@ export default function Signatures() {
       let pageToken: string | null = null;
       do {
         const query: string = pageToken ? `?pageToken=${encodeURIComponent(pageToken)}` : "";
-        const res = await tfetch(`/api/admin/accounts${query}`, {}, pinnedTenantId);
-        const result = await res.json();
-        if (tenantIdRef.current !== pinnedTenantId) return;
-        if (!result.success) {
+        const reply: JobReply<{ accounts: DirectoryAccount[]; nextPageToken: string | null }> =
+          await askForStep(
+            () => tfetch(`/api/admin/accounts${query}`, { signal: ac.signal }, pinnedTenantId),
+            {
+              signal: ac.signal,
+              onWait: (note) => setRecipientsNote(note ? { type: "info", text: note } : null),
+            }
+          );
+        if (!reply.ok) {
           setRecipientsNote({
             type: "error",
-            text: `The directory could not be read: ${result.error || res.status}`,
+            text: `The directory could not be read: ${sentence(reply.error)}`,
           });
           return;
         }
-        for (const a of result.data.accounts as DirectoryAccount[]) {
+        for (const a of reply.data.accounts) {
           // Only accounts that have a mailbox Google will open.
           if (a.suspended || a.archived || !a.mailboxSetup) skipped++;
           else found.push(a.primaryEmail);
         }
-        pageToken = result.data.nextPageToken;
+        pageToken = reply.data.nextPageToken;
       } while (pageToken);
       setRecipientsText(found.join("\n"));
       resetRows([]);
@@ -294,11 +327,9 @@ export default function Signatures() {
         }`,
       });
     } catch {
-      if (tenantIdRef.current === pinnedTenantId) {
-        setRecipientsNote({ type: "error", text: "Could not reach the server." });
-      }
+      // The tenant changed, and with it what this list would be for.
     } finally {
-      setLoadingEveryone(false);
+      if (listAbortRef.current === ac) setLoadingEveryone(false);
     }
   }
 
@@ -311,85 +342,119 @@ export default function Signatures() {
       return;
     }
 
+    if (runningRef.current) return;
+    runningRef.current = true;
+
     const pinnedTenantId = tenantId;
+    const tenantName = tenant?.name ?? "";
     const pinnedTemplate = template;
     const users = recipients.users;
-    const ac = new AbortController();
-    abortRef.current = ac;
-    stopRef.current = false;
+    // Names this run, so that a request sent again because its answer got
+    // lost is recognised, and answered with the signature that was replaced.
+    const runName = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    const stop = new AbortController();
+    stopRef.current = stop;
     setStopping(false);
     setConfirmOpen(false);
     setRunning(true);
     setRan(false);
+    setHalted(null);
+    setRunTenant({ id: pinnedTenantId, name: tenantName });
     const runRows = resetRows(users.map((user): Row => ({ user, status: "pending" })));
     const set = (i: number, patch: Partial<Row>) =>
       patchRow(runRows, i, (r) => ({ ...r, ...patch }));
-    const live = () => !ac.signal.aborted && tenantIdRef.current === pinnedTenantId;
 
-    const applyOne = async (i: number) => {
+    let why: string | null = null;
+    const waits = new Map<number, string>();
+    const applyOne = async (i: number, worker: number) => {
+      const user = users[i];
       set(i, { status: "running" });
+      let reply: JobReply<{ changed: boolean; previous?: string; address?: string }>;
       try {
-        const res = await tfetch(
-          "/api/admin/signatures",
+        reply = await askForStep(
+          () =>
+            tfetch(
+              "/api/admin/signatures",
+              {
+                ...JSON_POST,
+                body: JSON.stringify({
+                  user,
+                  template: pinnedTemplate,
+                  confirm: user,
+                  run: runName,
+                }),
+              },
+              pinnedTenantId
+            ),
           {
-            ...JSON_POST,
-            body: JSON.stringify({
-              user: users[i],
-              template: pinnedTemplate,
-              confirm: users[i],
-            }),
-            signal: ac.signal,
-          },
-          pinnedTenantId
-        );
-        const result = await res.json();
-        if (tenantIdRef.current !== pinnedTenantId) return;
-        if (result.success) {
-          const previous: string = result.data.previous ?? "";
-          set(i, { status: result.data.changed ? "changed" : "unchanged", previous });
-          if (result.data.changed) {
-            // The first signature seen for this person is the one to keep.
-            setOriginals((prev) => (users[i] in prev ? prev : { ...prev, [users[i]]: previous }));
+            signal: stop.signal,
+            keepAnswer: true,
+            onWait: (note) => {
+              if (note === null) waits.delete(worker);
+              else waits.set(worker, note);
+              setWaiting(waits.values().next().value ?? null);
+            },
           }
-        } else {
-          set(i, { status: "error", error: result.error || `The server answered ${res.status}` });
-        }
+        );
       } catch {
-        // Cut off mid-request (the tenant was switched, or the page left):
-        // the server may well have finished, so this is not "not run".
-        set(i, {
-          status: ac.signal.aborted ? "unknown" : "error",
-          error: ac.signal.aborted
-            ? "Cut off while this mailbox was being changed: it may or may not have the new signature."
-            : "Could not reach the server.",
-        });
+        // Cancelled while waiting to ask again: the last request was sent,
+        // and what became of it is not known.
+        set(i, { status: "unknown", error: UNKNOWN_OUTCOME });
+        return;
       }
+      if (reply.ok) {
+        const previous = reply.data.previous ?? "";
+        const address = reply.data.address ?? user;
+        set(i, { status: reply.data.changed ? "changed" : "unchanged", previous, address });
+        if (reply.data.changed) {
+          const key = `${pinnedTenantId ?? ""}|${user}`;
+          const original = { user, address, signature: previous, tenant: tenantName };
+          // The first signature seen for this person is the one to keep.
+          setOriginals((prev) => (key in prev ? prev : { ...prev, [key]: original }));
+          setUnsaved(true);
+        }
+        return;
+      }
+      if (reply.stop === null) {
+        set(i, { status: "error", error: reply.error });
+        return;
+      }
+      // No point in starting on another mailbox. A session that has ended is
+      // refused at the door, so that one was not touched.
+      why ??= sentence(reply.error);
+      set(
+        i,
+        reply.stop === "signed-out"
+          ? { status: "pending" }
+          : { status: "unknown", error: UNKNOWN_OUTCOME }
+      );
+      stop.abort();
     };
 
     try {
       let next = 0;
-      const worker = async () => {
-        while (next < users.length) {
-          // Between mailboxes only: Cancel lets the ones in flight finish, so
-          // what each row says is what happened.
-          if (stopRef.current || !live()) return;
-          await applyOne(next++);
-        }
+      const worker = async (_: unknown, w: number) => {
+        // Between mailboxes only: Cancel lets the ones in flight finish, so
+        // what each row says is what happened.
+        while (next < users.length && !stop.signal.aborted) await applyOne(next++, w);
       };
       await Promise.all(
         Array.from({ length: Math.min(RUN_CONCURRENCY, users.length) }, worker)
       );
-      if (tenantIdRef.current === pinnedTenantId) setRan(true);
+      setRan(true);
+      setHalted(why);
     } finally {
       // The last few outcomes, together with the run ending.
       flushRows();
+      runningRef.current = false;
+      setWaiting(null);
       setRunning(false);
       setStopping(false);
     }
   }
 
   function cancelRun() {
-    stopRef.current = true;
+    stopRun();
     setStopping(true);
   }
 
@@ -404,22 +469,42 @@ export default function Signatures() {
             : s === "unknown"
               ? "outcome unknown"
               : "not run";
-    const inRun = new Set(rows.map((r) => r.user));
+    const key = (user: string) => `${runTenant?.id ?? ""}|${user}`;
+    const inRun = new Set(rows.map((r) => key(r.user)));
     downloadCsv(`signatures-${new Date().toISOString().slice(0, 10)}.csv`, [
-      ["user", "result", "error", "signature_before_open_admin", "signature_before_this_run"],
+      [
+        "user",
+        "result",
+        "error",
+        "signature_before_open_admin",
+        "signature_before_this_run",
+        "address",
+        "tenant",
+      ],
       ...rows.map((r) => [
         r.user,
         label(r.status),
-        r.error ?? "",
-        originals[r.user] ?? "",
-        r.previous ?? "",
+        r.error,
+        originals[key(r.user)]?.signature,
+        r.previous,
+        r.address,
+        runTenant?.name,
       ]),
       // Replaced by an earlier run on this page, and not part of this one:
       // still the only copy of what they had.
       ...Object.entries(originals)
-        .filter(([user]) => !inRun.has(user))
-        .map(([user, original]) => [user, "replaced in an earlier run", "", original, ""]),
+        .filter(([k]) => !inRun.has(k))
+        .map(([, o]) => [
+          o.user,
+          "replaced in an earlier run",
+          "",
+          o.signature,
+          "",
+          o.address,
+          o.tenant,
+        ]),
     ]);
+    setUnsaved(false);
   }
 
   // Counted once per change to the rows, not once per status per render.
@@ -523,8 +608,9 @@ export default function Signatures() {
                   to make it bold. Web and email addresses become links.
                 </p>
                 <p>
-                  Job title, department and phone come from each person&apos;s
-                  directory profile in the Admin console.
+                  Job title, department and work phone come from each
+                  person&apos;s directory profile in the Admin console. A home
+                  number, or a mobile not marked as a work one, is never used.
                 </p>
               </MoreInfo>
             </CardContent>
@@ -593,6 +679,8 @@ export default function Signatures() {
                     </div>
                     <p className="text-xs text-muted-foreground">
                       Shown as plain text, without its formatting or images.
+                      {preview.address !== preview.profile.email &&
+                        ` It is the one on ${preview.address}, which they send from by default.`}
                     </p>
                   </div>
                 </div>
@@ -677,17 +765,32 @@ export default function Signatures() {
               <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
                 <AlertTriangle aria-hidden className="mt-px size-3.5 shrink-0 text-warning" />
                 The export holds the only copy of the signatures that were
-                replaced. It is lost when you leave this page.
+                replaced. {unsaved ? "It is lost when you leave this page." : "Keep the file."}
               </p>
             )}
 
+            {running && waiting && (
+              <p className="text-xs text-warning-fg" role="status">
+                {waiting}
+              </p>
+            )}
+            {halted && !running && (
+              <FeedbackAlert
+                message={{
+                  type: "error",
+                  text: `The run stopped. ${halted} To go on, apply it again: a mailbox that has the new signature is left as it is.`,
+                }}
+              />
+            )}
             {rows.length > 0 && (
               <div className="space-y-2" data-testid="signature-results">
                 <p role="status" className="text-sm text-muted-foreground" data-testid="signature-status">
                   {running
-                    ? `Working… ${(rows.length - count("pending") - count("running")).toLocaleString()} of ${rows.length.toLocaleString()}`
+                    ? `Working${runTenant && runTenant.id !== tenantId ? ` in ${runTenant.name}` : ""}… ${(rows.length - count("pending") - count("running")).toLocaleString()} of ${rows.length.toLocaleString()}`
                     : ran
-                      ? `${count("pending") > 0 ? "Stopped early. " : "Done. "}${count("changed")} replaced · ${count("unchanged")} already had it · ${count("error")} failed${
+                      ? `${count("pending") > 0 ? "Stopped early" : "Done"}${
+                          runTenant && runTenant.id !== tenantId ? ` (in ${runTenant.name})` : ""
+                        }. ${count("changed")} replaced · ${count("unchanged")} already had it · ${count("error")} failed${
                           count("unknown") > 0 ? ` · ${count("unknown")} outcome unknown` : ""
                         }${count("pending") > 0 ? ` · ${count("pending")} not run` : ""}`
                       : ""}
@@ -698,7 +801,12 @@ export default function Signatures() {
                       key={r.user}
                       className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border bg-muted/30 px-3 py-2"
                     >
-                      <span className="min-w-0 flex-1 text-sm break-all">{r.user}</span>
+                      <span className="min-w-0 flex-1 text-sm break-all">
+                        {r.user}
+                        {r.address && r.address !== r.user && (
+                          <span className="text-muted-foreground"> on {r.address}</span>
+                        )}
+                      </span>
                       {statusBadge(r.status)}
                       {r.error && (
                         <span className="basis-full text-xs text-danger-fg break-words">

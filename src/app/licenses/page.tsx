@@ -35,6 +35,8 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
+import { downloadCsv } from "@/lib/csv-download";
+import { askForStep, sentence } from "@/lib/job-request";
 import { tfetch, useCurrentTenant, tenantPinProblem } from "@/lib/tenant-client";
 import { isValidEmail } from "@/lib/validate-email";
 import {
@@ -62,39 +64,22 @@ interface Scan {
   /** Products Google answered for (including with nothing). */
   productsRead: number;
   /** Products that failed for a reason other than "you don't have this". */
-  failedProducts: Array<{ name: string; error: string }>;
+  failedProducts: Array<{ name: string; error: string; addOn: boolean }>;
   /** When the directory was read: the "now" idle time is measured from. */
   readAt: number;
 }
 
 type Change =
-  | { kind: "remove"; target: LicenseAssignment }
+  | { kind: "remove"; target: ReclaimableLicense }
   | { kind: "assign"; user: string; sku: SkuSummary };
+
+/** Whether every product that gives an account mail, files and calendar was read. */
+const baseProductsRead = (scan: Scan) => scan.failedProducts.every((p) => p.addOn);
 
 /** How many rows of a long list are drawn. The export always has them all. */
 const MAX_ROWS_SHOWN = 200;
 
 const skuValue = (s: { productId: string; skuId: string }) => `${s.productId}/${s.skuId}`;
-
-function csvCell(c: string): string {
-  let v = c;
-  // Stop a spreadsheet treating a cell as a formula when the export is opened.
-  if (/^[=+\-@\t\r]/.test(v)) v = `'${v}`;
-  return `"${v.replace(/"/g, '""')}"`;
-}
-
-function downloadCsv(filename: string, rows: string[][]) {
-  const content = rows.map((r) => r.map(csvCell).join(",")).join("\n");
-  const blob = new Blob([content], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-}
 
 const plural = (n: number, one: string, many: string) =>
   `${n.toLocaleString()} ${n === 1 ? one : many}`;
@@ -141,7 +126,7 @@ export default function Licenses() {
       scan
         ? summariseLicenses(scan.assignments, scan.accounts, {
             now: scan.readAt,
-            allProductsRead: scan.failedProducts.length === 0,
+            allProductsRead: baseProductsRead(scan),
           })
         : null,
     [scan]
@@ -168,6 +153,8 @@ export default function Licenses() {
     setFailure(null);
     setSetup(null);
     setMessage(null);
+    const whileReading = (what: string) => (note: string | null) =>
+      setProgress(note ? `${what} ${note}` : what);
     setProgress("Reading licences…");
 
     const assignments: LicenseAssignment[] = [];
@@ -196,31 +183,38 @@ export default function Licenses() {
           if (setupProblem.value || !live()) return null;
           const query = new URLSearchParams({ product: product.id });
           if (pageToken) query.set("pageToken", pageToken);
-          const res = await tfetch(
-            `/api/admin/licenses?${query}`,
-            { signal: ac.signal },
-            pinnedTenantId
+          const reply = await askForStep<{
+            assignments: LicenseAssignment[];
+            nextPageToken: string | null;
+            unavailable: boolean;
+          }>(
+            async () => {
+              const res = await tfetch(
+                `/api/admin/licenses?${query}`,
+                { signal: ac.signal },
+                pinnedTenantId
+              );
+              const problem = (await res.clone().json().catch(() => null)) as SetupProblem | null;
+              if (problem?.code === "scope_missing" || problem?.code === "api_disabled") {
+                // Nothing else will work until this is fixed, so stop here.
+                setupProblem.value = {
+                  code: problem.code,
+                  scope: problem.scope,
+                  detail: problem.detail ?? null,
+                };
+              }
+              return res;
+            },
+            { signal: ac.signal, onWait: whileReading("Reading licences…") }
           );
-          const result = await res.json();
-          if (!live()) return null;
-          if (!result.success) {
-            if (result.code === "scope_missing" || result.code === "api_disabled") {
-              // Nothing else will work until this is fixed, so stop here.
-              setupProblem.value = {
-                code: result.code,
-                scope: result.scope,
-                detail: result.detail ?? null,
-              };
-              return null;
-            }
-            return { kind: "failed", error: result.error || `The server answered ${res.status}` };
-          }
-          if (result.data.unavailable) return { kind: "unavailable" };
-          const page = result.data.assignments as LicenseAssignment[];
+          if (!live() || setupProblem.value) return null;
+          if (!reply.ok) return { kind: "failed", error: reply.error };
+          if (reply.data.unavailable) return { kind: "unavailable" };
+          const page = reply.data.assignments;
           rows.push(...page);
           readSoFar += page.length;
           setProgress(`Reading licences… ${readSoFar.toLocaleString()} so far`);
-          pageToken = result.data.nextPageToken;
+          pageToken = reply.data.nextPageToken;
         } while (pageToken);
         return { kind: "read", rows };
       };
@@ -237,14 +231,18 @@ export default function Licenses() {
           productsRead++;
           assignments.push(...outcome.rows);
         } else if (outcome?.kind === "failed") {
-          failedProducts.push({ name: product.name, error: outcome.error });
+          failedProducts.push({
+            name: product.name,
+            error: outcome.error,
+            addOn: product.addOn ?? false,
+          });
         }
       });
 
       if (productsRead === 0) {
         setFailure(
           failedProducts.length > 0
-            ? `Licences could not be read: ${failedProducts[0].error}`
+            ? `Licences could not be read: ${sentence(failedProducts[0].error)}`
             : "Google didn't recognise any licence product for this organisation."
         );
         setPhase("failed");
@@ -256,20 +254,21 @@ export default function Licenses() {
       do {
         setProgress(`Reading accounts… ${accounts.length.toLocaleString()} so far`);
         const query: string = pageToken ? `?pageToken=${encodeURIComponent(pageToken)}` : "";
-        const res = await tfetch(
-          `/api/admin/accounts${query}`,
-          { signal: ac.signal },
-          pinnedTenantId
+        const reply = await askForStep<{
+          accounts: DirectoryAccount[];
+          nextPageToken: string | null;
+        }>(
+          () => tfetch(`/api/admin/accounts${query}`, { signal: ac.signal }, pinnedTenantId),
+          { signal: ac.signal, onWait: whileReading("Reading accounts…") }
         );
-        const result = await res.json();
         if (!live()) return;
-        if (!result.success) {
-          setFailure(`Accounts could not be read: ${result.error || res.status}`);
+        if (!reply.ok) {
+          setFailure(`Accounts could not be read: ${sentence(reply.error)}`);
           setPhase("failed");
           return;
         }
-        accounts.push(...(result.data.accounts as DirectoryAccount[]));
-        pageToken = result.data.nextPageToken;
+        accounts.push(...reply.data.accounts);
+        pageToken = reply.data.nextPageToken;
       } while (pageToken);
 
       setScan({ assignments, accounts, productsRead, failedProducts, readAt: Date.now() });
@@ -316,6 +315,9 @@ export default function Licenses() {
             productId: target.productId,
             skuId: target.skuId,
             confirm: target.user,
+            // The date this goes by came from a list of accounts, and Google
+            // says those can lag behind: have the server look once more.
+            becauseIdle: change.kind === "remove" && change.target.reason === "idle",
           }),
         },
         pinnedTenantId
@@ -604,10 +606,10 @@ export default function Licenses() {
               )}
             </Card>
 
-            {scan.failedProducts.length === 0 && report.unlicensed.length > 0 && (
+            {report.unlicensed.length > 0 && (
               <Card data-testid="licenses-unlicensed">
                 <CardHeader>
-                  <CardTitle>Active accounts with no licence</CardTitle>
+                  <CardTitle>Active accounts without a Workspace licence</CardTitle>
                   <CardDescription>
                     {`${plural(report.unlicensed.length, "account", "accounts")} can sign in but can't use mail, files or calendar until a licence is assigned.`}
                   </CardDescription>

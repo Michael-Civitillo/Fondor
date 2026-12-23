@@ -3,32 +3,46 @@ import { sessionRefusal } from "@/lib/route-guard";
 import { generateObject } from "ai";
 import { z } from "zod";
 import {
+  aiProblem,
   getModel,
-  isTimeoutError,
   ADMIN_ACTIONS,
   ACTION_PARAM_SCHEMAS,
   isKnownAction,
   type ActionId,
 } from "@/lib/ai";
 import { tenantFromRequest } from "@/lib/gws";
+import { isExternalTarget } from "@/lib/admin-sdk";
 import { readCappedJson, BODY_TOO_LARGE } from "@/lib/request-body";
 import { chargeAiBudget } from "@/lib/ai-budget";
 import { errorStatusFor } from "@/lib/api-errors";
 
+/**
+ * What the model is asked to answer. It is told in words (see the prompt) and
+ * not held to a schema, so what it leaves out is filled in here, always with
+ * the cautious reading: no confidence given is low confidence.
+ */
 const ParsedCommandSchema = z.object({
-  action: z.string().describe("The action ID from the available actions list"),
+  action: z.string(),
   params: z
-    .record(z.string(), z.string())
-    .describe("Key-value pairs of parameters for the action"),
-  confidence: z
-    .number()
-    .min(0)
-    .max(1)
-    .describe("How confident you are this is the right interpretation (0-1)"),
-  explanation: z
-    .string()
-    .describe("Brief plain-English explanation of what this will do"),
+    .record(z.string(), z.unknown())
+    .catch({})
+    // A field given as null or as a list is a field not given.
+    .transform((raw) =>
+      Object.fromEntries(
+        Object.entries(raw)
+          .filter(([, v]) => typeof v === "string" || typeof v === "number")
+          .map(([k, v]) => [k, String(v)])
+      )
+    ),
+  confidence: z.coerce.number().min(0).max(1).catch(0),
+  explanation: z.string().catch(""),
 });
+
+/** The parameter of an action that names who is given access. */
+const WHO_GETS_ACCESS: Partial<Record<ActionId, string>> = {
+  group_member_add: "member",
+  calendar_delegation_add: "delegateEmail",
+};
 
 const MAX_BODY_BYTES = 16 * 1024; // commands are short — cap to keep AI bills bounded
 const MAX_COMMAND_CHARS = 4_000;
@@ -84,6 +98,17 @@ export async function POST(request: NextRequest) {
       providerOptions: { google: { structuredOutputs: false } },
       prompt: `You are a Google Workspace admin assistant. Parse the following natural language command into a structured action.
 
+Answer with one JSON object and nothing else, with exactly these four fields:
+{
+  "action": the id of the action, from the list below,
+  "params": an object with the parameters of that action, by the names shown for it, all values strings,
+  "confidence": a number from 0 to 1, how sure you are that this is what was asked for,
+  "explanation": one short plain-English sentence on what this will do
+}
+For example, for "Who can read ann@example.com's mail?":
+{"action": "email_delegation_list", "params": {"user": "ann@example.com"}, "confidence": 0.95, "explanation": "Lists who has access to ann@example.com's mailbox."}
+If the command matches none of the actions, or leaves out something an action needs, give the closest action with the parameters you do have, and a confidence below 0.3.
+
 Available actions:
 ${actionsDescription}
 
@@ -123,6 +148,12 @@ User command: ${JSON.stringify(command)}`,
 
     const actionDef = ADMIN_ACTIONS.find((a) => a.id === object.action);
 
+    // Somebody outside the organisation: the box says so, and has it typed
+    // where the action's own page does. Not known counts as outside.
+    const who = WHO_GETS_ACCESS[object.action as ActionId];
+    const address = parsed.success && who ? (parsed.data as Record<string, string>)[who] : null;
+    const external = address && (await isExternalTarget(tenant, address)) ? address : null;
+
     return NextResponse.json({
       success: true,
       data: {
@@ -133,6 +164,7 @@ User command: ${JSON.stringify(command)}`,
         // be forwarded to execution. Fall back to the raw params only when
         // validation failed (and validParams:false blocks execution anyway).
         params: parsed.success ? parsed.data : object.params,
+        external,
         validParams: parsed.success,
         validationError: parsed.success
           ? null
@@ -149,10 +181,11 @@ User command: ${JSON.stringify(command)}`,
       },
     });
   } catch (error) {
-    if (isTimeoutError(error)) {
+    const problem = aiProblem(error);
+    if (problem) {
       return NextResponse.json(
-        { success: false, error: "The AI request timed out — try again." },
-        { status: 504 }
+        { success: false, error: problem.error },
+        { status: problem.status }
       );
     }
     const message =

@@ -31,7 +31,7 @@ export const SIGNATURE_FIELDS: ReadonlyArray<{
   { key: "lastName", label: "Last name" },
   { key: "title", label: "Job title" },
   { key: "department", label: "Department" },
-  { key: "phone", label: "Phone" },
+  { key: "phone", label: "Work phone" },
   { key: "email", label: "Email address" },
 ];
 

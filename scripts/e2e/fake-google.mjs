@@ -28,7 +28,7 @@ const secureContext = tls.createSecureContext({ key: fs.readFileSync(leaf.key), 
 
 // --- state the driver can change and read ----------------------------------
 let tenant = buildTenant();
-let settings = { latencyMs: 0, failAllTokens: false, failDirectoryAfterPages: 0, failReports: false, noDelegation: false, groupDelayMs: 0, failSignOut: false, refuseLicensing: false, licensingApiOff: false, failVoice: false, licensePageSize: 500 };
+let settings = { latencyMs: 0, failAllTokens: false, failDirectoryAfterPages: 0, failReports: false, noDelegation: false, groupDelayMs: 0, failSignOut: false, refuseLicensing: false, licensingApiOff: false, failProduct: 0, licensePageSize: 500 };
 const LICENSING_SCOPE = "https://www.googleapis.com/auth/apps.licensing";
 // What a new install gets wrong, for the setup checks:
 //   authorised     the scopes the Admin console lists for the key; null means
@@ -195,7 +195,7 @@ async function handle(req, res) {
     if (list) {
       const productId = decodeURIComponent(list[1]);
       if (url.searchParams.get("customerId") !== CUSTOMER_ID) return googleError(res, 400, "Invalid customerId", "invalid");
-      if (productId === "101033" && settings.failVoice) return googleError(res, 403, "Not Authorized to access this resource/api", "forbidden");
+      if (productId === String(settings.failProduct)) return googleError(res, 403, "Not Authorized to access this resource/api", "forbidden");
       if (!["Google-Apps", "101034", "101033"].includes(productId)) return googleError(res, 400, "Invalid productId", "invalid");
       const all = licenses.filter(([, sku]) => sku.productId === productId);
       const size = Math.min(Number(url.searchParams.get("maxResults") ?? 100), settings.licensePageSize);
@@ -351,6 +351,7 @@ async function handle(req, res) {
     }
     if (p === "/gmail/v1/users/me/settings/autoForwarding") return send(res, 200, entry.box.forwarding);
     if (p === "/gmail/v1/users/me/settings/filters") return send(res, 200, { filter: entry.box.filters });
+    if (p === "/gmail/v1/users/me/settings/delegates") return send(res, 200, { delegates: entry.box.delegates ?? [] });
   }
   return googleError(res, 404, `fake Google has no ${req.method} ${host}${p}`, "notFound");
 }
@@ -364,6 +365,7 @@ const GMAIL_SHARING = [`${AUTH}gmail.settings.sharing`];
 function gmailScopesFor(method, p) {
   const read = method === "GET";
   if (p.endsWith("/settings/autoForwarding")) return read ? GMAIL_READ : GMAIL_SHARING;
+  if (p.endsWith("/settings/delegates")) return read ? GMAIL_READ : GMAIL_SHARING;
   if (p.endsWith("/settings/vacation")) return read ? GMAIL_READ : GMAIL_BASIC;
   if (/\/settings\/filters(\/[^/]+)?$/.test(p)) return read ? GMAIL_READ : GMAIL_BASIC;
   if (/\/settings\/sendAs(\/[^/]+)?$/.test(p)) {

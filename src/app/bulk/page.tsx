@@ -34,6 +34,7 @@ import {
   Circle,
   AlertTriangle,
 } from "lucide-react";
+import { downloadCsv } from "@/lib/csv-download";
 import { tfetch, useCurrentTenant, tenantPinProblem } from "@/lib/tenant-client";
 import { sentence, SIGNED_OUT } from "@/lib/job-request";
 import { useLeaveGuard } from "@/lib/use-leave-guard";
@@ -63,26 +64,6 @@ interface BulkRow {
   cells: string[];
   status: RowStatus;
   error?: string;
-}
-
-function csvCell(c: string): string {
-  let v = c;
-  // Guard against spreadsheet formula injection when the export is opened
-  // in Excel/Sheets: prefix risky leading characters with a quote.
-  if (/^[=+\-@\t\r]/.test(v)) v = `'${v}`;
-  return v.replace(/"/g, '""');
-}
-
-function downloadCsv(filename: string, content: string) {
-  const blob = new Blob([content], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
 }
 
 export default function BulkOperations() {
@@ -333,16 +314,10 @@ export default function BulkOperations() {
   };
 
   const exportResults = () => {
-    const header = [...op.columns.map((c) => c.split(" ")[0]), "status", "error"];
-    const lines = rows.map((r) =>
-      [...op.columns.map((_, ci) => r.cells[ci] ?? ""), r.status, r.error ?? ""]
-        .map((c) => `"${csvCell(String(c))}"`)
-        .join(",")
-    );
-    downloadCsv(
-      `bulk-${operation}-${new Date().toISOString().slice(0, 10)}.csv`,
-      [header.map((c) => `"${csvCell(c)}"`).join(","), ...lines].join("\n")
-    );
+    downloadCsv(`bulk-${operation}-${new Date().toISOString().slice(0, 10)}.csv`, [
+      [...op.columns.map((c) => c.split(" ")[0]), "status", "error"],
+      ...rows.map((r) => [...op.columns.map((_, ci) => r.cells[ci]), r.status, r.error]),
+    ]);
   };
 
   // One indicator per row. An invalid row has its badge, so no icon as well.

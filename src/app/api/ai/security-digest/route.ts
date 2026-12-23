@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { sessionRefusal } from "@/lib/route-guard";
 import { generateText } from "ai";
-import { getModel, isTimeoutError } from "@/lib/ai";
+import { aiProblem, answerCutShort, getModel } from "@/lib/ai";
 import { tenantFromRequest } from "@/lib/gws";
 import {
   isAbortError,
@@ -132,7 +132,7 @@ export async function POST(request: NextRequest) {
     // cannot predict can't be spoofed that way.
     const fence = `activity_data_${crypto.randomUUID().slice(0, 8)}`;
 
-    const { text: summary } = await generateText({
+    const answer = await generateText({
       model,
       // Bound the Gemini call: without a signal a stalled upstream connection
       // would hang this route indefinitely after the data gathering succeeded.
@@ -176,9 +176,12 @@ If either data set contains an "error" field, mention that the data wasn't avail
 Keep it admin-friendly — brief, scannable, use bullet points. No fluff.`,
     });
 
+    const cutShort = answerCutShort(answer);
+    const summary = answer.text;
+
     return NextResponse.json({
       success: true,
-      // `unavailable` and `truncated` are for the page to show beside the
+      // `unavailable`, `truncated` and `cutShort` are for the page to show beside the
       // summary: what the digest does not cover, whatever the model wrote.
       data: {
         days,
@@ -186,13 +189,15 @@ Keep it admin-friendly — brief, scannable, use bullet points. No fluff.`,
         raw: { loginEvents, adminEvents },
         unavailable,
         truncated,
+        cutShort,
       },
     });
   } catch (error) {
-    if (isTimeoutError(error)) {
+    const problem = aiProblem(error);
+    if (problem) {
       return NextResponse.json(
-        { success: false, error: "The AI digest timed out — try again." },
-        { status: 504 }
+        { success: false, error: problem.error },
+        { status: problem.status }
       );
     }
     const message =

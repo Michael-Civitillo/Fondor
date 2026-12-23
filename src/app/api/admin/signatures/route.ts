@@ -11,14 +11,15 @@ import { readCappedJson, BODY_TOO_LARGE } from "@/lib/request-body";
 /**
  * Set one person's email signature from a template.
  *
- * POST /api/admin/signatures  { user, template, confirm }
+ * POST /api/admin/signatures  { user, template, confirm, run? }
  *
  * The template is filled in on the server from that person's directory
  * profile; the browser never sends finished HTML, so what lands in a mailbox
  * is always what the template rules produce. Replacing a signature overwrites
  * the one the person has, so `confirm` must equal `user`, checked here and
  * not only in the browser. The response carries the previous signature so a
- * run can be exported and put back by hand.
+ * run can be exported and put back by hand. With `run`, any text that names
+ * the run, the same request can be sent again when its answer was lost.
  */
 const MAX_BODY_BYTES = 32 * 1024;
 
@@ -50,13 +51,15 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const result = await applySignature(tenant, user, body.template);
+    const run = typeof body.run === "string" && body.run.length <= 100 ? body.run : undefined;
+
+    const result = await applySignature(tenant, user, body.template, run);
 
     audit({
       action: "signatures.apply",
       tenantId: tenant?.id ?? null,
       tenantName: tenant?.name ?? null,
-      params: { user: result.user, changed: result.changed },
+      params: { user: result.user, address: result.address, changed: result.changed },
       outcome: "success",
       actor,
     });

@@ -10,22 +10,24 @@ import {
   assertNotImpersonatedAdmin,
   buildInitialTransferCursor,
   changePrimaryDomain,
+  type DriveTransferCursor,
+  type DriveTransferProgress,
   exportMailboxPage,
   getUser,
   importMessageBatch,
   isAlreadyExistsError,
+  listActivityEvents,
   listDriveFolders,
   listExternallySharedDriveFiles,
   listExternallySharedFiles,
   NoSuchAccountError,
+  removeGroupMember,
   resolveImportLabels,
   revokeAllOAuthTokens,
   revokeExternalPermissions,
   sanitizeTransferCursor,
   transferDriveFoldersOwnership,
   withGoogleRetry,
-  type DriveTransferCursor,
-  type DriveTransferProgress,
 } from "./admin-sdk";
 import { isPassingFailure } from "./google-errors";
 import { ValidationError } from "./validate";
@@ -35,6 +37,7 @@ import {
   googleError,
   installFakeGoogle,
   json,
+  networkError,
   type Call,
   type Handler,
 } from "./test-support/fake-google";
@@ -500,6 +503,78 @@ describe("Domain Change", () => {
       delete USERS["alice@example.org"];
     }
   });
+
+  it("reports a rename that worked, while Google doesn't know the new address yet", async () => {
+    google.reset(
+      withDirectory((call: Call) => (call.method === "PUT" ? json({ primaryEmail: "alice@example.org" }) : undefined))
+    );
+    const result = await changePrimaryDomain(tenant, "alice@example.com", "example.org");
+    assert.equal(result.verifiedNewPrimary, "alice@example.org");
+  });
+
+  it("looks for itself when Google's answer to the rename got lost", async () => {
+    let went = true;
+    google.reset(
+      withDirectory((call: Call) => {
+        if (call.method !== "PUT") return undefined;
+        // The old address stays on the account as an alias.
+        if (went) USERS["alice@example.com"] = { id: "2", primaryEmail: "alice@example.org" };
+        return networkError("ECONNRESET");
+      })
+    );
+    const before = USERS["alice@example.com"];
+    try {
+      const result = await changePrimaryDomain(tenant, "alice@example.com", "example.org");
+      assert.equal(result.verifiedNewPrimary, "alice@example.org");
+      USERS["alice@example.com"] = before;
+      went = false;
+      await assert.rejects(
+        changePrimaryDomain(tenant, "alice@example.com", "example.org"),
+        /did not confirm the change, and the address is still alice@example\.com/
+      );
+    } finally {
+      USERS["alice@example.com"] = before;
+    }
+  });
+});
+
+describe("removing somebody from a group", () => {
+  const MEMBER = "/admin/directory/v1/groups/team@example.com/members/alice@example.com";
+  const gone = () => googleError(404, "Resource Not Found: memberKey", "notFound");
+  const removal = (answers: Array<() => Response>) =>
+    google.reset((call) => {
+      const path = decodeURIComponent(call.url.pathname);
+      if (call.method === "DELETE" && path === MEMBER) return (answers.shift() ?? gone)();
+      return path === "/admin/directory/v1/groups/team@example.com" ? json({ id: "g" }) : undefined;
+    });
+
+  it("counts as done when the first request did it and only its answer got lost", async () => {
+    removal([() => networkError("ECONNRESET"), gone]);
+    assert.deepEqual(await removeGroupMember(tenant, "team@example.com", "alice@example.com"), { removed: true });
+  });
+
+  it("says so when they were not in it to begin with", async () => {
+    removal([gone]);
+    assert.deepEqual(await removeGroupMember(tenant, "team@example.com", "alice@example.com"), { removed: false });
+  });
+});
+
+describe("activity details", () => {
+  it("says what it leaves out", async () => {
+    const parameters = [
+      { name: "long", value: "x".repeat(1_500) },
+      ...Array.from({ length: 24 }, (_, i) => ({ name: `p${i}`, value: `${i}` })),
+    ];
+    google.reset(() =>
+      json({ items: [{ id: { time: "2026-12-01T00:00:00Z" }, actor: { email: "a@x.com" }, events: [{ type: "t", name: "N", parameters }] }] })
+    );
+    const { events } = await listActivityEvents(tenant, { app: "admin", startTime: "2026-12-01T00:00:00Z" });
+    const params = events[0].params ?? {};
+    assert.equal(params.long, `${"x".repeat(1_000)}… (500 more characters)`);
+    assert.equal(params["(not shown)"], "5 more details");
+    assert.equal(params.p18, "18");
+    assert.equal(params.p19, undefined);
+  });
 });
 
 describe("token revoke", () => {
@@ -533,10 +608,6 @@ async function withoutWindow<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
-/** The connection breaks before an answer comes. */
-const networkError = (code: string) => {
-  throw Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error(code), { code }) });
-};
 
 describe("mailbox export", () => {
   const LIST = "/gmail/v1/users/me/messages";

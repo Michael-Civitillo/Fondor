@@ -15,10 +15,11 @@ import { ValidationError } from "./validate";
 import type { Tenant } from "./tenant-types";
 import {
   ADMIN,
+  type Call,
   googleError,
   installFakeGoogle,
   json,
-  type Call,
+  networkError,
 } from "./test-support/fake-google";
 
 const fake = installFakeGoogle();
@@ -191,6 +192,30 @@ describe("createUser", () => {
     assert.equal(writes().length, 1);
   });
 
+  it("hands over the password when the account was created and only the answer got lost", async () => {
+    let password = "";
+    google.reset(
+      directory((call) => {
+        password = (call.body as { password: string }).password;
+        USERS["jane.doe@example.com"] = { primaryEmail: "jane.doe@example.com" };
+        return networkError("ECONNRESET");
+      })
+    );
+    try {
+      const created = await createUser(tenant, jane);
+      assert.equal(created.temporaryPassword, password);
+      assert.equal(writes().length, 1);
+    } finally {
+      delete USERS["jane.doe@example.com"];
+    }
+  });
+
+  it("says what to do when nobody can tell whether the account was created", async () => {
+    google.reset(directory(() => networkError("ECONNRESET")));
+    await assert.rejects(createUser(tenant, jane), /may still appear.*reset its password/);
+    assert.equal(writes().length, 1);
+  });
+
   it("hands back Google's own refusal, such as no licences left", async () => {
     google.reset(
       directory(() => googleError(412, "Domain user limit reached.", "limitExceeded"))
@@ -201,6 +226,13 @@ describe("createUser", () => {
 });
 
 describe("resetUserPassword", () => {
+  it("says so when the password may have changed to one nobody has", async () => {
+    google.reset(directory(() => networkError("ECONNRESET")));
+    await assert.rejects(resetUserPassword(tenant, "nick@example.com"), /one nobody has\. Reset it again/);
+    google.reset(directory(() => googleError(403, "Not Authorized to access this resource/api", "forbidden")));
+    await assert.rejects(resetUserPassword(tenant, "nick@example.com"), (e: Error) => !/nobody has/.test(e.message));
+  });
+
   it("sets a new password that must be changed, on the account's primary address", async () => {
     const result = await resetUserPassword(tenant, "Nick@example.com");
     const [update] = writes();

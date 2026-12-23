@@ -23,6 +23,8 @@ interface ParsedAction {
   params: Record<string, string>;
   confidence: number;
   explanation: string;
+  /** Who would be given access, when they are outside the organisation. */
+  external: string | null;
   validParams: boolean;
   validationError: string | null;
   actionDetails: {
@@ -47,11 +49,12 @@ const READ_ONLY_ACTIONS = new Set([
   "group_members_list",
 ]);
 
-const CALENDAR_ROLE_WORDS: Record<string, string> = {
-  freeBusyReader: "see when they are free or busy",
-  reader: "see every event's details",
-  writer: "change events",
-  owner: "manage the calendar and its sharing",
+/** What a calendar role lets somebody do, to finish "… will be able to". */
+const CALENDAR_ROLE_WORDS: Record<string, (whose: string) => string> = {
+  freeBusyReader: (whose) => `see when ${whose} is free or busy`,
+  reader: (whose) => `see every event in ${whose}'s calendar`,
+  writer: (whose) => `see and change every event in ${whose}'s calendar`,
+  owner: (whose) => `manage ${whose}'s calendar and who it is shared with`,
 };
 
 /**
@@ -65,7 +68,10 @@ function describeAction(p: ParsedAction): string {
     case "email_delegation_add":
       return `${v.delegate} will be able to read, send and delete mail in ${v.user}'s mailbox.`;
     case "calendar_delegation_add":
-      return `${v.delegateEmail} will be able to ${CALENDAR_ROLE_WORDS[v.role] ?? `use "${v.role}" access on`} ${v.calendarId}'s calendar.`;
+      return `${v.delegateEmail} will be able to ${
+        CALENDAR_ROLE_WORDS[v.role]?.(v.calendarId) ??
+        `use "${v.role}" access on ${v.calendarId}'s calendar`
+      }.`;
     case "group_member_add":
       return v.role
         ? `${v.member} will be in ${v.group} as ${v.role.toLowerCase()}. If they are already in it, their role becomes ${v.role.toLowerCase()}.`
@@ -87,7 +93,9 @@ function describeAction(p: ParsedAction): string {
  * one click.
  */
 function requiredPhrase(p: ParsedAction): string | null {
-  if (p.action === "group_member_add" && p.params.role === "OWNER") return p.params.member;
+  if (p.action === "group_member_add" && (p.params.role === "OWNER" || p.external)) {
+    return p.params.member;
+  }
   return null;
 }
 
@@ -154,7 +162,7 @@ export function AICommandPanel() {
         setMessage({ type: "error", text: result.error || "Failed to parse" });
       }
     } catch {
-      if (current()) setMessage({ type: "error", text: "Failed to connect to the API" });
+      if (current()) setMessage({ type: "error", text: "Could not reach the server." });
     } finally {
       if (current()) setParsing(false);
     }
@@ -195,7 +203,11 @@ export function AICommandPanel() {
       } else {
         const phrase = requiredPhrase(ran);
         // The route checks the typed phrase itself; the dialog collected it.
-        fetchOptions.body = JSON.stringify({ ...ran.params, ...(phrase ? { confirm: phrase } : {}) });
+        fetchOptions.body = JSON.stringify({
+          ...ran.params,
+          ...(phrase ? { confirm: phrase } : {}),
+          ...(phrase && ran.external ? { confirmExternal: phrase } : {}),
+        });
       }
 
       const res = await tfetch(url, fetchOptions, pinned);
@@ -211,7 +223,14 @@ export function AICommandPanel() {
           // Surface the actual answer (delegates / ACL list) instead of just a
           // "Done!" toast with the data thrown away.
           if (tenantIdRef.current === pinned) setReadResult(result.data ?? null);
-          setMessage({ type: "success", text: `${describeAction(ran)}${where} Done.` });
+          setMessage({
+            type: "success",
+            text: `${describeAction(ran)}${where} Done.${
+              result.data?.nextPageToken
+                ? " This is only the first part of a long list: the page for this has all of it."
+                : ""
+            }`,
+          });
         } else {
           // What the server says happened, not what the model expected.
           const serverSaid =
@@ -237,7 +256,12 @@ export function AICommandPanel() {
       }
     } catch {
       setConfirmOpen(false);
-      setMessage({ type: "error", text: "Failed to execute action" });
+      setMessage({
+        type: "error",
+        text: READ_ONLY_ACTIONS.has(ran.action)
+          ? "Could not reach the server."
+          : "No answer came back from the server, so this may have been done. Check before running it again.",
+      });
     } finally {
       setExecuting(false);
     }
@@ -339,9 +363,16 @@ export function AICommandPanel() {
                 </Badge>
               </div>
               <p className="text-sm">{describeAction(parsed)}</p>
-              <p className="text-xs text-muted-foreground">
-                The model&apos;s reading: {parsed.explanation}
-              </p>
+              {parsed.external && (
+                <p className="text-sm text-warning-fg">
+                  {parsed.external} is outside your organisation.
+                </p>
+              )}
+              {parsed.explanation && (
+                <p className="text-xs text-muted-foreground">
+                  The model&apos;s reading: {parsed.explanation}
+                </p>
+              )}
 
               <Separator />
 
@@ -453,11 +484,23 @@ export function AICommandPanel() {
             },
           ]}
           warnings={
-            parsed.confidence < 0.7 ? (
+            parsed.external || parsed.confidence < 0.7 ? (
               <>
-                The AI&apos;s confidence is low. Re-read every parameter before
-                confirming — a misparsed value could grant access to the wrong
-                user.
+                {parsed.external && (
+                  <p>
+                    {parsed.external} is outside your organisation
+                    {parsed.action === "group_member_add"
+                      ? ", and would get the group's mail and see who else is in it."
+                      : "."}
+                  </p>
+                )}
+                {parsed.confidence < 0.7 && (
+                  <p>
+                    The AI&apos;s confidence is low. Re-read every parameter
+                    before confirming — a misparsed value could grant access to
+                    the wrong user.
+                  </p>
+                )}
               </>
             ) : null
           }

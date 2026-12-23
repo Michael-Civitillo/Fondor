@@ -115,6 +115,15 @@ describe("summariseLicenses", () => {
     assert.ok(report.skus.every((s) => s.reclaimable === 0));
   });
 
+  it("never suggests taking the licence that keeps a leaver's Vault data", () => {
+    const vault = (skuId: string) => ({ productId: "Google-Vault", productName: "Vault", skuId, skuName: skuId });
+    const report = run(
+      [holds("out@x.co", vault("Google-Vault-Former-Employee")), holds("out@x.co", vault("Google-Vault"))],
+      [account("out@x.co", { suspended: true })]
+    );
+    assert.deepEqual(report.reclaimable.map((r) => r.skuId), ["Google-Vault"]);
+  });
+
   it("lists every licence a suspended account holds, suspended before idle, longest idle first", () => {
     const report = run(
       [
@@ -165,7 +174,8 @@ describe("summariseLicenses", () => {
         account("none-archived@x.co", { archived: true }),
       ]
     );
-    assert.deepEqual(report.unlicensed, [{ user: "none@x.co", name: "none" }]);
+    // Voice alone gives nobody a mailbox.
+    assert.deepEqual(report.unlicensed.map((u) => u.user), ["none@x.co", "only-voice@x.co"]);
   });
 
   it("claims nobody is unlicensed when a product couldn't be read", () => {

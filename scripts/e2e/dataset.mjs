@@ -60,6 +60,8 @@ function makeUser(i) {
     box.forwarding = { enabled: true, emailAddress: "user077@outlook.example", disposition: "leaveInInbox" };
     box.filters = [{ id: "c", criteria: {}, action: { forward: "everything@evil.example" } }];
   }
+  // Delegates: one person who can open two mailboxes, far apart in the list.
+  if (i === 1 || i === 121) box.delegates = [{ delegateEmail: "user002@example.com", verificationStatus: "accepted" }];
   if (i % 2 === 0) box.tokens.push(APPS.chat);
   if (i % 9 === 0) box.tokens.push(APPS.merge);
   if (i % 5 === 0) box.tokens.push(APPS.notes);

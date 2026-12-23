@@ -29,9 +29,10 @@ import type { Tenant } from "./tenant-types";
 import {
   ADMIN,
   googleError,
-  json,
-  installFakeGoogle,
   type Handler,
+  installFakeGoogle,
+  json,
+  networkError,
 } from "./test-support/fake-google";
 
 const BASIC_SETTINGS = "https://www.googleapis.com/auth/gmail.settings.basic";
@@ -134,6 +135,47 @@ describe("scanSecurityPage", () => {
       appErrors: [],
       nextPageToken: null,
     });
+  });
+
+  it("asks about an account by itself before calling it inactive", async () => {
+    const own: Record<string, unknown> = {
+      "bob@example.com": user("bob@example.com", { lastLoginTime: daysAgo(1) }),
+      "eve@example.com": user("eve@example.com", { lastLoginTime: daysAgo(150) }),
+    };
+    const list = [
+      user("alice@example.com"),
+      user("bob@example.com", { lastLoginTime: daysAgo(200) }),
+      user("dan@example.com", { lastLoginTime: daysAgo(90) }),
+      user("eve@example.com", { lastLoginTime: daysAgo(400) }),
+    ];
+    google.reset((call) => {
+      const one = decodeURIComponent(call.url.pathname).match(/\/users\/([^/]+)$/)?.[1];
+      if (!one) return tenantOf(list)(call);
+      return own[one] ? json(own[one]) : googleError(503, "Backend Error", "backendError");
+    });
+    const page = await scan();
+    // Bob was in yesterday. For Dan there is no better answer than the list's.
+    assert.deepEqual(page.inactive.map((f) => [f.user, f.idleDays]), [
+      ["dan@example.com", 90],
+      ["eve@example.com", 150],
+    ]);
+    assert.equal(google.callsTo("/admin/directory/v1/users/alice@example.com").length, 0);
+  });
+
+  it("does not blame the accounts when it is the connection that went", async () => {
+    const users = ["a", "b", "c", "d", "e"].map((n) => user(`${n}@example.com`));
+    const lost = () => networkError("ECONNREFUSED");
+    const box = { forwardingResponse: lost, filtersResponse: lost };
+    // Three of five: ask for the page again rather than list them as unreadable.
+    google.reset(tenantOf(users, { "a@example.com": box, "b@example.com": box, "c@example.com": box }));
+    await assert.rejects(scan(), /fetch failed|ECONNREFUSED/);
+    // Two of five may well be those two.
+    google.reset(tenantOf(users, { "a@example.com": box, "b@example.com": box }));
+    assert.deepEqual((await scan()).mailboxErrors.map((e) => e.user), ["a@example.com", "b@example.com"]);
+    // And a refusal is about the mailbox, however many there are.
+    const off = { forwardingResponse: () => googleError(400, "Mail service not enabled", "failedPrecondition") };
+    google.reset(tenantOf(users, Object.fromEntries(users.map((u) => [u.primaryEmail, off]))));
+    assert.equal((await scan()).mailboxErrors.length, 5);
   });
 
   it("finds each kind of problem and attributes it to the right account", async () => {

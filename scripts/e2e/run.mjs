@@ -396,14 +396,12 @@ try {
   const offboard = rows().first().getByRole("link", { name: "Offboard…" });
   const offboardHref = await offboard.getAttribute("href");
   check("the link names the account", /^\/offboarding\?user=user\d+%40example\.com$/.test(offboardHref ?? ""), offboardHref);
-  await offboard.click();
-  await page.waitForURL(/\/offboarding\?user=/);
-  await page.waitForFunction((v) => [...document.querySelectorAll("input")].some((i) => i.value === v), decodeURIComponent(offboardHref.split("=")[1]));
+  const [offboarding] = await Promise.all([page.waitForEvent("popup"), offboard.click()]);
+  await offboarding.waitForURL(/\/offboarding\?user=/);
+  await offboarding.waitForFunction((v) => [...document.querySelectorAll("input")].some((i) => i.value === v), decodeURIComponent(offboardHref.split("=")[1]));
   check("Offboarding opens with the account filled in and nothing run", (await control("/__log?clear=true")).every((x) => x.method === "GET"));
-  await page.goBack();
-  await page.waitForURL(`${BASE}/security-check`);
-  await page.getByRole("button", { name: "Run check" }).click();
-  await waitDone();
+  await offboarding.close();
+  check("and the results stay where they were", (await rows().count()) > 0);
 
   console.log("\nDark theme and a narrow window");
   await page.evaluate(() => { localStorage.setItem("theme", "dark"); document.documentElement.classList.add("dark"); });
@@ -440,6 +438,11 @@ try {
   eq("stops calling Google once cancelled", (await control("/__log?clear=true")).length, 0);
   await page.screenshot({ path: path.join(shotsDir, "08-cancelled.png") });
   await control("/__settings?latencyMs=0");
+  await page.getByRole("button", { name: "Check the rest" }).click();
+  await waitDone();
+  const wholeLine = await page.getByRole("status").innerText();
+  check("Check the rest goes on to the end, with every account counted once", wholeLine.startsWith(`Complete. ${want.active} active accounts checked`), wholeLine);
+  eq("and finds what a scan in one go finds", [await tileValue("No 2-Step Verification"), await tileValue("Inactive accounts")], [String(want.noTwoStep.length), String(want.inactive90.length)]);
 
   console.log("\nGoogle refusing part-way through");
   await control("/__settings?failDirectoryAfterPages=1");
@@ -539,6 +542,23 @@ try {
   eq("and says it is incomplete, naming the drive it couldn't read", [driveCsvData.length, driveCsvData[0].startsWith('"INCOMPLETE"'), driveCsvData.filter((l) => l.includes('"drive not fully read"')).length], [5, true, 1]);
 
   // ------------------------------------------------------------------ New User
+  console.log("\nDelegate Lookup");
+  await control("/__settings?latencyMs=150");
+  await page.goto(`${BASE}/delegation-lookup`);
+  await page.fill("#delegate", "user002@example.com");
+  await page.getByRole("button", { name: "Search" }).click();
+  await page.getByText(/^Checking… [1-9]|^Checking… .*[1-9]\d* mailbox/).or(page.getByText("user001@example.com")).first().waitFor({ timeout: 30_000 });
+  await page.getByRole("button", { name: "Cancel" }).click();
+  const goOn = page.getByRole("button", { name: "Check the rest" });
+  await goOn.waitFor();
+  const lookupText = () => page.locator("main").innerText();
+  check("a cancelled lookup keeps what it found, and says it is not everything", (await lookupText()).includes("user001@example.com") && (await lookupText()).includes("found (scan incomplete)"), await lookupText());
+  await control("/__settings?latencyMs=0");
+  await goOn.click();
+  await page.getByText("user121@example.com").first().waitFor({ timeout: 30_000 });
+  check("Check the rest finds the mailbox at the far end", (await lookupText()).includes("2 mailboxes"), await lookupText());
+  eq("and has nothing left to go on with", await goOn.count(), 0);
+
   console.log("\nNew User: create an account");
   await control("/__tenant");
   await control("/__changes?clear=true");
@@ -817,6 +837,10 @@ try {
   await control("/__tenant");
   await control("/__changes?clear=true");
   const LICENSING = "https://www.googleapis.com/auth/apps.licensing";
+  const LICENSE_PRODUCT_IDS = [
+    "101001", "101005", "101031", "101033", "101034", "101035", "101036", "101037", "101038", "101039",
+    "101040", "101043", "101047", "101049", "101050", "101052", "101054", "101068", "Google-Apps", "Google-Vault",
+  ];
   const licDirectory = buildTenant();
   const lic = buildLicenses(licDirectory);
   const personByEmail = new Map(licDirectory.map((e) => [e.user.primaryEmail, e.user]));
@@ -871,7 +895,7 @@ try {
   const llog = (await control("/__log?clear=true")).filter((x) => x.path.startsWith("/apps/licensing/"));
   check("every licensing request was a read, as the admin, with only the licensing permission", llog.length > 0 && llog.every((x) => x.method === "GET" && x.subject === ADMIN && x.scopes.length === 1 && x.scopes[0] === LICENSING));
   eq("long lists are read page by page", llog.filter((x) => x.path.endsWith("/Google-Apps/users")).length, Math.ceil(lic.filter(([, s]) => s.productId === "Google-Apps").length / 40));
-  eq("asks about each product once more than it has pages, and no others", [...new Set(llog.map((x) => x.path.split("/")[5]))].sort(), ["101001", "101005", "101031", "101033", "101034", "101037", "Google-Apps"]);
+  eq("asks about each product once more than it has pages, and no others", [...new Set(llog.map((x) => x.path.split("/")[5]))].sort(), LICENSE_PRODUCT_IDS);
 
   const recCard = page.getByTestId("licenses-reclaimable");
   const recDesc = await recCard.locator("[data-slot='card-description']").innerText();
@@ -948,12 +972,16 @@ try {
   eq("the export has a row per licence", licCsvRows.length - 1, lic.length);
   check("with the account's state and why it may be unused", licCsvRows.some((l) => l.includes('"user020@example.com"') && l.includes('"suspended"') && l.includes('"Suspended"')) && licCsvRows.some((l) => l.includes('"user023@example.com"') && l.includes('"active"') && l.includes('"No sign-in for 400 days"')), licCsvRows.slice(0, 3).join(" | "));
 
-  await control("/__settings?failVoice=true");
+  await control("/__settings?failProduct=101033");
   await page.getByRole("button", { name: "Check again" }).click();
   await licStatus.filter({ hasText: "Complete." }).waitFor({ timeout: 60_000 });
   check("names a product that could not be read", (await page.getByTestId("licenses-failed-products").innerText()).includes("Google Voice"), await page.getByTestId("licenses-failed-products").innerText());
-  eq("and then claims nobody is without a licence", await unCard.count(), 0);
-  await control("/__settings?failVoice=false&licensePageSize=500");
+  eq("an add-on that can't be read doesn't hide who has no licence", await unCard.count(), 1);
+  await control("/__settings?failProduct=101005");
+  await page.getByRole("button", { name: "Check again" }).click();
+  await licStatus.filter({ hasText: "Complete." }).waitFor({ timeout: 60_000 });
+  eq("one that gives people mail does: nobody is then said to have none", await unCard.count(), 0);
+  await control("/__settings?failProduct=0&licensePageSize=500");
   const licAudit = readAudit().filter((a) => a.action.startsWith("licenses."));
   eq("every change and refusal is in the audit log", [licAudit.filter((a) => a.action === "licenses.remove" && a.outcome === "success").map((a) => a.params), licAudit.filter((a) => a.action === "licenses.remove" && a.outcome === "error").length, licAudit.filter((a) => a.action === "licenses.assign" && a.outcome === "success").map((a) => a.params.user), licAudit.filter((a) => a.action === "licenses.assign" && a.outcome === "error").length], [[{ user: victim, productId: "Google-Apps", skuId: SKUS.standard.skuId, skuName: SKUS.standard.skuName }], 4, [newcomer], 1]);
 
@@ -996,7 +1024,7 @@ try {
   check("shows that they have no signature now", (await page.getByTestId("signature-current").innerText()).includes("(no signature)"));
   await previewFor("user003@example.com");
   eq("leaves out the lines this person has nothing for", (await page.getByTestId("signature-new").innerText()).trim(), "User 3\nuser003@example.com\nExample Corp · https://example.com");
-  check("and says what the directory is missing", (await page.getByTestId("signature-missing").innerText()).includes("has no job title, department, phone in the directory"), await page.getByTestId("signature-missing").innerText());
+  check("and says what the directory is missing", (await page.getByTestId("signature-missing").innerText()).includes("has no job title, department, work phone in the directory"), await page.getByTestId("signature-missing").innerText());
   await previewFor("user001@example.com");
   eq("shows the signature they have now, as plain text", (await page.getByTestId("signature-current").innerText()).trim(), "Sent from my phone");
   await page.screenshot({ path: path.join(shotsDir, "18-signatures-preview.png"), fullPage: true });

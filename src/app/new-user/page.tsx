@@ -276,7 +276,7 @@ export default function NewUser() {
     run: number,
     only?: number
   ) {
-    const live = () => runRef.current === run && tenantIdRef.current === pinnedTenantId;
+    const live = () => runRef.current === run;
     for (let i = 0; i < groups.length; i++) {
       if (only !== undefined && i !== only) continue;
       if (!live()) return;
@@ -342,7 +342,8 @@ export default function NewUser() {
         pinnedTenantId
       );
       const result = await res.json();
-      if (tenantIdRef.current !== pinnedTenantId) return;
+      // Whatever tenant is shown by now, the password in this answer exists
+      // nowhere else.
       if (!result.success || !result.data) {
         setCreateError(result.error || "The account could not be created.");
         return;
@@ -361,7 +362,7 @@ export default function NewUser() {
     } catch {
       if (tenantIdRef.current === pinnedTenantId) {
         setCreateError(
-          "Could not reach the server. Check whether the account exists before trying again."
+          "No answer came back from the server, so the account may have been created. Try again: if the address turns out to be taken, it was, and a password reset below gives you one that works."
         );
       }
     } finally {
@@ -389,7 +390,6 @@ export default function NewUser() {
         pinnedTenantId
       );
       const result = await res.json();
-      if (tenantIdRef.current !== pinnedTenantId) return;
       if (!result.success || !result.data) {
         setResetError(result.error || "The password could not be reset.");
         return;
@@ -401,7 +401,7 @@ export default function NewUser() {
     } catch {
       if (tenantIdRef.current === pinnedTenantId) {
         setResetError(
-          "Could not reach the server. The password may or may not have changed; reset it again to be sure."
+          "No answer came back from the server. The password may or may not have changed; reset it again to be sure."
         );
       }
     } finally {

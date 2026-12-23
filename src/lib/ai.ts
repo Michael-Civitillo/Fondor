@@ -1,8 +1,14 @@
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
+import { APICallError, NoObjectGeneratedError, RetryError } from "ai";
 import type { Tenant } from "./tenant-types";
 
-/** Model used unless GEMINI_MODEL overrides it. */
-const DEFAULT_GEMINI_MODEL = "gemini-2.0-flash";
+/**
+ * Model used unless GEMINI_MODEL overrides it. Google switches old models off:
+ * check https://ai.google.dev/gemini-api/docs/deprecations before a release.
+ */
+const DEFAULT_GEMINI_MODEL = "gemini-3.6-flash";
+
+const geminiModelId = () => process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
 
 // One provider per API key rather than one per call; keys are per tenant, so
 // this stays tiny, and the cap only matters if tenants are churned.
@@ -38,7 +44,7 @@ export function getModel(tenant: Tenant | null) {
       providerCache.delete(oldest);
     }
   }
-  return provider(process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL);
+  return provider(geminiModelId());
 }
 
 /**
@@ -56,6 +62,68 @@ export function isTimeoutError(e: unknown): boolean {
     current = (current as { cause?: unknown }).cause;
   }
   return false;
+}
+
+/** Gemini answered, but with nothing in it. */
+class EmptyAnswerError extends Error {}
+
+/**
+ * Look over a finished answer. An empty one is an error, not a report with
+ * nothing in it. Returns whether what there is stops part-way, which the
+ * model has no way to say itself.
+ */
+export function answerCutShort(answer: { text: string; finishReason: string }): boolean {
+  if (!answer.text.trim()) {
+    throw new EmptyAnswerError(
+      answer.finishReason === "content-filter"
+        ? "Gemini would not write this report: its content filter stopped it. The data it was given is on the other pages."
+        : "Gemini sent back an empty answer. Try again."
+    );
+  }
+  return answer.finishReason !== "stop";
+}
+
+/**
+ * What to tell the operator about a call to Gemini that failed, with the HTTP
+ * status that goes with it. Null when the failure is not Gemini's.
+ */
+export function aiProblem(e: unknown): { error: string; status: number } | null {
+  if (isTimeoutError(e)) {
+    return { error: "The AI took too long to answer. Try again.", status: 504 };
+  }
+  if (e instanceof EmptyAnswerError) return { error: e.message, status: 502 };
+  if (NoObjectGeneratedError.isInstance(e)) {
+    return {
+      error: "The AI's answer could not be understood. Try again, or word it differently.",
+      status: 502,
+    };
+  }
+  // What is still failing after the library's own retries.
+  const cause = RetryError.isInstance(e) ? e.lastError : e;
+  if (!APICallError.isInstance(cause)) return null;
+  const { statusCode, message } = cause;
+  if (statusCode === 404) {
+    return {
+      error: `Google no longer offers the Gemini model "${geminiModelId()}". Set GEMINI_MODEL on the server to one listed at ai.google.dev/gemini-api/docs/models, and restart it.`,
+      status: 502,
+    };
+  }
+  if (/api[ _]key/i.test(message)) {
+    return {
+      error: `Google did not accept the Gemini API key: ${message.slice(0, 200)} Check the key on the Tenants page.`,
+      status: 502,
+    };
+  }
+  if (statusCode === 429) {
+    return {
+      error: "This Gemini API key has reached its limit for now. Try again later, or raise the limit at Google.",
+      status: 429,
+    };
+  }
+  if (statusCode !== undefined && statusCode >= 500) {
+    return { error: "Gemini is not available at the moment. Try again in a minute.", status: 502 };
+  }
+  return { error: `Gemini refused the request: ${message.slice(0, 300)}`, status: 502 };
 }
 
 /**

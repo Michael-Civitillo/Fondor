@@ -29,6 +29,7 @@ import {
   Sparkles,
   FileText,
 } from "lucide-react";
+import { downloadCsv, type CsvRow } from "@/lib/csv-download";
 import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
 import { cn } from "@/lib/utils";
 
@@ -53,43 +54,18 @@ function readable(raw: string): string {
   return words ? words[0].toUpperCase() + words.slice(1) : "";
 }
 
-function csvCell(c: string): string {
-  let v = c;
-  // Guard against spreadsheet formula injection when the export is opened
-  // in Excel/Sheets: prefix risky leading characters with a quote.
-  if (/^[=+\-@\t\r]/.test(v)) v = `'${v}`;
-  return v.replace(/"/g, '""');
-}
-
-function toCsv(events: ActivityEvent[]): string {
-  const header = ["time", "actor", "ip", "eventType", "eventName", "params"];
-  const rows = events.map((e) =>
-    [
+function csvRows(events: ActivityEvent[]): CsvRow[] {
+  return [
+    ["time", "actor", "ip", "eventType", "eventName", "params"],
+    ...events.map((e) => [
       e.time,
       e.actor,
-      e.ip ?? "",
+      e.ip,
       e.eventType,
       e.eventName,
       e.params ? JSON.stringify(e.params) : "",
-    ]
-      .map((c) => `"${csvCell(String(c))}"`)
-      .join(",")
-  );
-  return [header.map((c) => `"${csvCell(c)}"`).join(","), ...rows].join("\n");
-}
-
-function downloadCsv(filename: string, content: string) {
-  const blob = new Blob([content], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  // Released later, not straight after click(): some browsers start reading
-  // the blob only after the click handler returns.
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    ]),
+  ];
 }
 
 export default function ActivityReports() {
@@ -137,8 +113,16 @@ export default function ActivityReports() {
     endTime: string | null;
   } | null>(null);
 
+  /** Whatever is on its way belongs to a list that is no longer shown. */
+  const dropRequests = () => {
+    eventsSeqRef.current++;
+    setLoading(false);
+  };
+
   // Events fetched for tenant A must not survive a switch to tenant B.
   useEffect(() => {
+    dropRequests();
+    setMessage(null);
     setEvents([]);
     setPageToken(null);
     setSearched(false);
@@ -152,6 +136,9 @@ export default function ActivityReports() {
   // Switching between login/admin shows a different data set — clear the list.
   const switchTab = (value: string) => {
     if (value !== "login" && value !== "admin") return;
+    // Without this, "Load more" followed by a look at the other tab and back
+    // put the older page up as the whole list, with the newest events gone.
+    dropRequests();
     setTab(value);
     setEvents([]);
     setPageToken(null);
@@ -416,7 +403,7 @@ export default function ActivityReports() {
                       // for the whole window.
                       downloadCsv(
                         `activity-${tab}-${new Date().toISOString().slice(0, 10)}${pageToken ? "-PARTIAL" : ""}.csv`,
-                        toCsv(events)
+                        csvRows(events)
                       )
                     }
                     disabled={events.length === 0}

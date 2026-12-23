@@ -22,8 +22,12 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { downloadCsv, type CsvRow } from "@/lib/csv-download";
+import { askForStep, sentence } from "@/lib/job-request";
 import { cn } from "@/lib/utils";
 import { tfetch, tenantPinProblem } from "@/lib/tenant-client";
+import { useLeaveGuard } from "@/lib/use-leave-guard";
+import { useLiveList } from "@/lib/use-live-list";
 import { googleLink } from "@/lib/google-links";
 
 /**
@@ -77,9 +81,26 @@ interface DriveResult extends DriveSummary {
   /** Files whose sharing could not be read: not checked, so not clean. */
   unreadable: UnreadFile[];
   unreadableCount: number;
-  /** The scan was cancelled before this drive was finished, or reached. */
+  /** Permissions Google names no address or domain for. */
+  unidentified: number;
+  /** The scan ended before this drive was finished, or reached. */
   notFinished: boolean;
+  /**
+   * Where reading its files got to, for going on later. Drive's page tokens
+   * belong to whoever was issued them.
+   */
+  resume: { token: string; as: string } | null;
   state: "waiting" | "scanning" | "done";
+}
+
+interface FilesPage {
+  user: string;
+  scannedFiles: number;
+  files: ExternalFile[];
+  nextPageToken: string | null;
+  unreadable?: UnreadFile[];
+  unreadableCount?: number;
+  unidentifiedPermissions?: number;
 }
 
 /** Drives with nothing outside shown before the rest are folded away. */
@@ -110,20 +131,35 @@ function permissionLabel(p: ExternalPermission): string {
   return p.target;
 }
 
+/** What an export of these results does not cover, as lines for its top. */
+function incompleteNotes(drives: DriveResult[], stopped: Stopped, allListed: boolean): string[] {
+  const notes: string[] = [];
+  if (stopped) {
+    notes.push(
+      `The scan ${stopped === "cancelled" ? "was cancelled" : "stopped early"}, so it covers only part of the tenant's shared drives${
+        allListed ? "" : ", and not all of them are listed"
+      }.`
+    );
+  }
+  const unread = drives.filter(notFullyRead).length;
+  if (unread > 0) notes.push(`${plural(unread, "drive")} could not be fully read (listed below).`);
+  const unidentified = drives.reduce((n, d) => n + d.unidentified, 0);
+  if (unidentified > 0) notes.push(unidentifiedNote(unidentified));
+  return notes;
+}
+
+function unidentifiedNote(n: number): string {
+  return `${plural(n, "permission")} ${n === 1 ? "has" : "have"} no address or domain Google would show (often a deleted account), so ${n === 1 ? "it was" : "they were"} not counted as inside or outside.`;
+}
+
+type Stopped = "cancelled" | "failed" | null;
+
 function plural(n: number, one: string, many = `${one}s`): string {
   return `${n.toLocaleString()} ${n === 1 ? one : many}`;
 }
 
-function csvCell(c: string): string {
-  let v = c ?? "";
-  // File and drive names are text somebody else chose: keep a spreadsheet
-  // from running one as a formula.
-  if (/^[=+\-@\t\r]/.test(v)) v = `'${v}`;
-  return v.replace(/"/g, '""');
-}
-
-function toCsv(drives: DriveResult[], incomplete: string[] = []): string {
-  const rows: string[][] = [
+function csvRows(drives: DriveResult[], incomplete: string[] = []): CsvRow[] {
+  const rows: CsvRow[] = [
     ["shared_drive", "kind", "file", "file_id", "link", "shared_with", "type", "role"],
   ];
   // First, so a file passed on later can't be read as a full picture.
@@ -162,54 +198,51 @@ function toCsv(drives: DriveResult[], incomplete: string[] = []): string {
       }
     }
   }
-  return rows.map((r) => r.map((c) => `"${csvCell(c)}"`).join(",")).join("\n");
-}
-
-function downloadCsv(filename: string, content: string) {
-  const blob = new Blob([content], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  return rows;
 }
 
 export function SharedDrivesAudit({ tenantId }: { tenantId: string | null }) {
-  const [drives, setDrives] = useState<DriveResult[]>([]);
+  // The scan writes into the list as answers come in, and the page shows it a
+  // few times a second.
+  const { items: drives, reset, patch, flush, current } = useLiveList<DriveResult>();
+  // How far the listing of the drives themselves has got.
+  const listing = useRef<{ token: string | null; complete: boolean }>({
+    token: null,
+    complete: false,
+  });
   const [scanning, setScanning] = useState(false);
   const [done, setDone] = useState(false);
-  const [stopped, setStopped] = useState<"cancelled" | "failed" | null>(null);
+  const [stopped, setStopped] = useState<Stopped>(null);
+  /** What the scan is waiting for before it tries again. */
+  const [waiting, setWaiting] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
 
-  const cancelRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
-  const tenantIdRef = useRef(tenantId);
-  tenantIdRef.current = tenantId;
 
   // One tenant's drives must never be shown as another's.
   useEffect(() => {
-    cancelRef.current = true;
     abortRef.current?.abort();
-    setDrives([]);
+    // A new list, so a scan still winding down has nowhere to write.
+    reset([]);
     setScanning(false);
     setDone(false);
     setStopped(null);
+    setWaiting(null);
     setError(null);
     setOpen(null);
-  }, [tenantId]);
+  }, [tenantId, reset]);
 
-  useEffect(() => {
-    return () => {
-      cancelRef.current = true;
-      abortRef.current?.abort();
-    };
-  }, []);
+  useEffect(() => () => abortRef.current?.abort(), []);
 
-  const run = async () => {
+  useLeaveGuard(
+    scanning
+      ? "The shared drives are still being scanned. Leave this page and the scan stops, and what it found so far is lost?"
+      : null
+  );
+
+  /** Scan every shared drive, or with `rest` those an earlier scan left. */
+  const run = async (rest: boolean) => {
     // Not before the tenant list has loaded: a run with no tenant pinned
     // goes to whichever tenant the server has active.
     const pinProblem = tenantPinProblem(tenantId);
@@ -218,168 +251,146 @@ export function SharedDrivesAudit({ tenantId }: { tenantId: string | null }) {
       return;
     }
 
-    cancelRef.current = false;
     abortRef.current?.abort();
     const ac = new AbortController();
     abortRef.current = ac;
     const pinned = tenantId;
-    const current = () => tenantIdRef.current === pinned;
-    const patch = (id: string, change: Partial<DriveResult>) =>
-      setDrives((prev) => prev.map((d) => (d.id === id ? { ...d, ...change } : d)));
+    const ask = <T,>(url: string) =>
+      askForStep<T>(() => tfetch(url, { signal: ac.signal }, pinned), {
+        signal: ac.signal,
+        onWait: (note) => {
+          if (abortRef.current === ac) setWaiting(note);
+        },
+      });
 
-    setDrives([]);
+    if (!rest) {
+      reset([]);
+      listing.current = { token: null, complete: false };
+      setDone(false);
+      setOpen(null);
+    }
+    const list = current();
     setError(null);
-    setDone(false);
     setStopped(null);
-    setOpen(null);
     setScanning(true);
+    // Why the scan can't go on, when it can't.
+    let halted: string | null = null;
+
+    /** Read one drive's files, on from where an earlier scan got to. */
+    const scanDrive = async (i: number) => {
+      const d = list[i];
+      if (d.scanCandidates.length === 0) {
+        patch(list, i, (x) => ({
+          ...x,
+          state: "done",
+          notFinished: false,
+          files: [],
+          filesError: x.error
+            ? "The drive's members could not be read, so there was no one to read its files as."
+            : "None of this drive's members is an individual in your organisation, so there is no one to read its files as.",
+        }));
+        return;
+      }
+      patch(list, i, (x) => ({ ...x, state: "scanning", notFinished: false }));
+      let from = d.resume;
+      for (;;) {
+        const qs = new URLSearchParams({
+          driveId: d.id,
+          as: from ? from.as : d.scanCandidates.join(","),
+        });
+        if (from) qs.set("pageToken", from.token);
+        const reply = await ask<FilesPage>(
+          `/api/admin/sharing-audit/shared-drives/files?${qs.toString()}`
+        );
+        if (!reply.ok) {
+          if (reply.stop) halted = sentence(reply.error);
+          else patch(list, i, (x) => ({ ...x, state: "done", files: x.files ?? [], filesError: reply.error }));
+          return;
+        }
+        const page = reply.data;
+        const next = page.nextPageToken ? { token: page.nextPageToken, as: page.user } : null;
+        patch(list, i, (x) => ({
+          ...x,
+          state: next ? "scanning" : "done",
+          resume: next,
+          files: [...(x.files ?? []), ...page.files],
+          scannedFiles: x.scannedFiles + page.scannedFiles,
+          scannedAs: page.user,
+          unreadable: [...x.unreadable, ...(page.unreadable ?? [])].slice(0, 50),
+          unreadableCount: x.unreadableCount + (page.unreadableCount ?? 0),
+          unidentified: x.unidentified + (page.unidentifiedPermissions ?? 0),
+        }));
+        if (!next) return;
+        from = next;
+      }
+    };
 
     try {
       // 1. Every shared drive and its members.
-      const all: DriveSummary[] = [];
-      let pageToken: string | null = null;
-      do {
+      while (!listing.current.complete && halted === null) {
         const qs = new URLSearchParams();
-        if (pageToken) qs.set("pageToken", pageToken);
-        const res = await tfetch(
-          `/api/admin/sharing-audit/shared-drives?${qs.toString()}`,
-          { signal: ac.signal },
-          pinned
+        if (listing.current.token) qs.set("pageToken", listing.current.token);
+        const reply = await ask<{ drives: DriveSummary[]; nextPageToken: string | null }>(
+          `/api/admin/sharing-audit/shared-drives?${qs.toString()}`
         );
-        const result = await res.json();
-        if (!current()) return;
-        if (!result.success) {
-          setError(result.error || "The shared drives could not be listed");
-          if (all.length > 0) {
-            setStopped("failed");
-            setDone(true);
-          }
-          return;
+        if (!reply.ok) {
+          halted = `The shared drives could not ${list.length > 0 ? "all " : ""}be listed. ${sentence(reply.error)}`;
+          break;
         }
-        const page = result.data as { drives: DriveSummary[]; nextPageToken: string | null };
-        all.push(...page.drives);
-        setDrives((prev) => [
-          ...prev,
-          ...page.drives.map(
-            (d): DriveResult => ({
-              ...d,
-              files: null,
-              scannedFiles: 0,
-              scannedAs: null,
-              filesError: null,
-              unreadable: [],
-              unreadableCount: 0,
-              notFinished: false,
-              state: "waiting",
-            })
-          ),
-        ]);
-        pageToken = page.nextPageToken;
-      } while (pageToken && !cancelRef.current);
+        for (const d of reply.data.drives) {
+          list.push({
+            ...d,
+            files: null,
+            scannedFiles: 0,
+            scannedAs: null,
+            filesError: null,
+            unreadable: [],
+            unreadableCount: 0,
+            unidentified: 0,
+            notFinished: false,
+            resume: null,
+            state: "waiting",
+          });
+        }
+        listing.current = {
+          token: reply.data.nextPageToken,
+          complete: !reply.data.nextPageToken,
+        };
+        flush();
+      }
 
       // 2. Each drive's files, one drive at a time.
-      for (const d of all) {
-        if (cancelRef.current) {
-          // Never reached: say so, rather than leave it looking pending.
-          patch(d.id, { state: "done", notFinished: true });
-          continue;
-        }
-        if (d.scanCandidates.length === 0) {
-          patch(d.id, {
-            state: "done",
-            files: [],
-            filesError: d.error
-              ? "The drive's members could not be read, so there was no one to read its files as."
-              : "None of this drive's members is an individual in your organisation, so there is no one to read its files as.",
-          });
-          continue;
-        }
-        patch(d.id, { state: "scanning" });
-        const found: ExternalFile[] = [];
-        const unreadable: UnreadFile[] = [];
-        let unreadableCount = 0;
-        let scanned = 0;
-        let as: string[] = d.scanCandidates;
-        let token: string | null = null;
-        let failure: string | null = null;
-        do {
-          const qs = new URLSearchParams({ driveId: d.id, as: as.join(",") });
-          if (token) qs.set("pageToken", token);
-          const res = await tfetch(
-            `/api/admin/sharing-audit/shared-drives/files?${qs.toString()}`,
-            { signal: ac.signal },
-            pinned
-          );
-          const result = await res.json();
-          if (!current()) return;
-          if (!result.success) {
-            failure = result.error || "The drive's files could not be read";
-            break;
-          }
-          const page = result.data as {
-            user: string;
-            scannedFiles: number;
-            files: ExternalFile[];
-            nextPageToken: string | null;
-            unreadable?: UnreadFile[];
-            unreadableCount?: number;
-          };
-          found.push(...page.files);
-          for (const u of page.unreadable ?? []) if (unreadable.length < 50) unreadable.push(u);
-          unreadableCount += page.unreadableCount ?? 0;
-          scanned += page.scannedFiles;
-          // Drive's page tokens belong to whoever was issued them.
-          as = [page.user];
-          token = page.nextPageToken;
-          patch(d.id, {
-            files: [...found],
-            scannedFiles: scanned,
-            scannedAs: page.user,
-            unreadable: [...unreadable],
-            unreadableCount,
-          });
-        } while (token && !cancelRef.current);
-        patch(d.id, {
-          state: "done",
-          files: found,
-          scannedFiles: scanned,
-          filesError: failure,
-          unreadable,
-          unreadableCount,
-          // Cancelled with pages still to read: what it shows is only part.
-          notFinished: failure === null && token !== null,
-        });
+      for (let i = 0; i < list.length && halted === null; i++) {
+        if (list[i].state !== "done" || list[i].notFinished) await scanDrive(i);
       }
-
-      if (cancelRef.current) setStopped("cancelled");
-      setDone(true);
     } catch {
-      if (!current()) return;
-      if (ac.signal.aborted) {
-        if (cancelRef.current) {
-          setStopped("cancelled");
-          setDone(true);
-        }
-      } else {
-        setError("Could not reach the server.");
-        setStopped("failed");
-        setDone(true);
-      }
-    } finally {
-      if (current()) setScanning(false);
+      // Cancelled, or the tenant changed: nothing else ends up here.
     }
+
+    // The tenant changed, or another scan has started: not ours to finish.
+    if (current() !== list || abortRef.current !== ac) return;
+    // Every drive not finished says so, rather than look as if it still were
+    // being read.
+    list.forEach((d, i) => {
+      if (d.state !== "done") list[i] = { ...d, state: "done", notFinished: true };
+    });
+    flush();
+    setWaiting(null);
+    setError(halted);
+    setStopped(ac.signal.aborted ? "cancelled" : halted !== null ? "failed" : null);
+    // Nothing listed and nothing cancelled is an error, not a scan.
+    setDone(halted === null || list.length > 0);
+    setScanning(false);
   };
 
-  const cancel = () => {
-    cancelRef.current = true;
-    abortRef.current?.abort();
-  };
+  const cancel = () => abortRef.current?.abort();
 
   const finished = drives.filter((d) => d.state === "done").length;
   const filesScanned = drives.reduce((n, d) => n + d.scannedFiles, 0);
   const externalMembers = drives.reduce((n, d) => n + d.externalMembers.length, 0);
   const externalFiles = drives.reduce((n, d) => n + (d.files?.length ?? 0), 0);
   const unread = drives.filter(notFullyRead).length;
+  const unidentified = drives.reduce((n, d) => n + d.unidentified, 0);
   const cleanCount = drives.filter(isCleanDrive).length;
   const [showClean, setShowClean] = useState(false);
   const toggleOpen = useCallback(
@@ -438,10 +449,21 @@ export function SharedDrivesAudit({ tenantId }: { tenantId: string | null }) {
                 Cancel
               </Button>
             ) : (
-              <Button onClick={() => void run()}>
-                <PlayCircle />
-                {started ? "Scan again" : "Scan shared drives"}
-              </Button>
+              <>
+                {stopped && done && (
+                  <Button onClick={() => void run(true)}>
+                    <PlayCircle />
+                    Scan the rest
+                  </Button>
+                )}
+                <Button
+                  variant={stopped && done ? "outline" : "default"}
+                  onClick={() => void run(false)}
+                >
+                  <PlayCircle />
+                  {started ? "Scan again" : "Scan shared drives"}
+                </Button>
+              </>
             )}
             <Button
               variant="outline"
@@ -449,18 +471,9 @@ export function SharedDrivesAudit({ tenantId }: { tenantId: string | null }) {
               onClick={() =>
                 downloadCsv(
                   `shared-drives-external-sharing-${new Date().toISOString().slice(0, 10)}.csv`,
-                  toCsv(
+                  csvRows(
                     drives,
-                    [
-                      stopped === "cancelled"
-                        ? "The scan was cancelled, so it covers only part of the tenant's shared drives."
-                        : stopped === "failed"
-                          ? "The scan stopped early, so it covers only part of the tenant's shared drives."
-                          : "",
-                      unread > 0
-                        ? `${plural(unread, "drive")} could not be fully read (listed below).`
-                        : "",
-                    ].filter(Boolean)
+                    incompleteNotes(drives, stopped, listing.current.complete)
                   )
                 )
               }
@@ -485,6 +498,11 @@ export function SharedDrivesAudit({ tenantId }: { tenantId: string | null }) {
               <span>{summary()}</span>
             </div>
           )}
+          {scanning && waiting && (
+            <p className="text-xs text-warning-fg" role="status">
+              {waiting}
+            </p>
+          )}
           {done && !scanning && drives.length === 0 && !error && (
             <p className="text-sm text-muted-foreground">
               {stopped === "cancelled"
@@ -506,6 +524,7 @@ export function SharedDrivesAudit({ tenantId }: { tenantId: string | null }) {
               {unread > 0
                 ? ` ${plural(unread, "drive")} could not be fully read, so these results don't cover ${unread === 1 ? "it" : "them"}.`
                 : ""}
+              {unidentified > 0 ? ` ${unidentifiedNote(unidentified)}` : ""}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
@@ -583,10 +602,12 @@ const DriveRow = memo(function DriveRow({
               : d.state === "scanning"
                 ? `Scanning… ${plural(d.scannedFiles, "file")} so far`
                 : d.notFinished && d.scannedFiles === 0
-                  ? "Not scanned: the scan was cancelled first"
+                  ? "Not scanned"
                   : `${plural(d.memberCount, "member")} · ${plural(d.scannedFiles, "file")} checked${
                       d.scannedAs ? ` as ${d.scannedAs}` : ""
-                    }${d.unreadableCount > 0 ? ` · ${plural(d.unreadableCount, "file")} not read` : ""}`}
+                    }${d.unreadableCount > 0 ? ` · ${plural(d.unreadableCount, "file")} not read` : ""}${
+                      d.unidentified > 0 ? ` · ${plural(d.unidentified, "permission")} with no address` : ""
+                    }`}
           </p>
         </div>
         <span className="flex shrink-0 items-center text-muted-foreground">
@@ -609,19 +630,25 @@ const DriveRow = memo(function DriveRow({
           )}
           {d.filesError && (
             <p className="text-warning-fg break-words">
-              Its files were not checked. {d.filesError}
+              {d.scannedFiles > 0
+                ? "Not all of its files were checked."
+                : "Its files were not checked."}{" "}
+              {d.filesError}
             </p>
           )}
           {d.notFinished && (
             <p className="text-warning-fg break-words">
-              The scan was cancelled before this drive was finished, so what is
-              shown covers only part of it.
+              The scan ended before this drive was finished, so what is shown
+              covers only part of it.
             </p>
           )}
           {d.unreadableCount > 0 && (
             <div>
               <p className="font-medium text-warning-fg">
                 {plural(d.unreadableCount, "file")} whose sharing could not be read
+                {d.unreadableCount > d.unreadable.length
+                  ? ` (the first ${d.unreadable.length} listed)`
+                  : ""}
               </p>
               <ul className="text-muted-foreground">
                 {d.unreadable.map((u) => (

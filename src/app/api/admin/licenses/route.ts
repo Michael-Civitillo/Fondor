@@ -22,8 +22,9 @@ import { readCappedJson, BODY_TOO_LARGE } from "@/lib/request-body";
  *          One page of the accounts holding a licence of one product.
  * POST   /api/admin/licenses  { user, productId, skuId, confirm }
  *          Give an account a licence.
- * DELETE /api/admin/licenses  { user, productId, skuId, confirm }
- *          Take one away.
+ * DELETE /api/admin/licenses  { user, productId, skuId, confirm, becauseIdle? }
+ *          Take one away. With `becauseIdle`, only if nobody has signed in to
+ *          the account lately after all.
  *
  * A licence is paid for and removing one can cost someone their data, so both
  * changes take the typed confirmation the destructive routes do: `confirm`
@@ -104,7 +105,7 @@ async function change(request: NextRequest, kind: "assign" | "remove") {
       );
     }
 
-    const target = { user, productId, skuId };
+    const target = { user, productId, skuId, becauseIdle: body.becauseIdle === true };
     const data =
       kind === "assign"
         ? await assignLicense(tenant, target)

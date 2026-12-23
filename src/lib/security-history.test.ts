@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { historyPath, readLastScan, saveLastScan } from "./security-history";
+import { forgetFindings, historyPath, readLastScan, saveLastScan } from "./security-history";
 
 let dir: string;
 let previousDataDir: string | undefined;
@@ -58,6 +58,16 @@ describe("security-history", () => {
     await saveLastScan(null, snapshot(["2sv|env@example.com"]));
     assert.deepEqual(readLastScan(undefined)?.keys, ["2sv|env@example.com"]);
     assert.deepEqual(readLastScan("t1")?.keys, ["2sv|one@example.com"]);
+  });
+
+  it("forgets a finding that was put right, and nothing else", async () => {
+    await saveLastScan("t1", snapshot(["fwd|a@x.com|filter|out@y.com", "2sv|a@x.com"]));
+    await saveLastScan("t2", snapshot(["fwd|a@x.com|filter|out@y.com"]));
+    await forgetFindings("t1", ["fwd|a@x.com|filter|out@y.com", "never|seen"]);
+    assert.deepEqual(readLastScan("t1"), snapshot(["2sv|a@x.com"]));
+    assert.equal(readLastScan("t2")?.keys.length, 1);
+    await forgetFindings("t3", ["2sv|a@x.com"]);
+    assert.equal(readLastScan("t3"), null);
   });
 
   it("treats a damaged file as no history rather than failing the scan", () => {

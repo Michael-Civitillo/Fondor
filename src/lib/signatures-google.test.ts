@@ -12,6 +12,7 @@ import {
   googleError,
   installFakeGoogle,
   json,
+  networkError,
   type Call,
 } from "./test-support/fake-google";
 
@@ -60,7 +61,7 @@ const JANE_HTML =
   '<a href="mailto:jane@example.com">jane@example.com</a></div>';
 
 /** Mailboxes: each one's send-as addresses. */
-let sendAs: Record<string, Array<{ sendAsEmail: string; isPrimary?: boolean; signature?: string }>>;
+let sendAs: Record<string, Array<{ sendAsEmail: string; isPrimary?: boolean; isDefault?: boolean; signature?: string }>>;
 
 const handler = (call: Call) => {
   const path = decodeURIComponent(call.url.pathname);
@@ -112,6 +113,20 @@ describe("getSignatureProfile", () => {
     assert.equal(google.calls[0].subject, ADMIN);
   });
 
+  it("never takes a number that may be private", async () => {
+    const before = DIRECTORY[JANE];
+    const phoneFor = async (...phones: object[]) => {
+      DIRECTORY[JANE] = { ...before, phones };
+      return (await getSignatureProfile(tenant, JANE)).profile.phone;
+    };
+    const home = { type: "home", value: "020 1111 1111", primary: true };
+    const mobile = { type: "mobile", value: "07700 900000" };
+    assert.equal(await phoneFor(home, mobile), "");
+    assert.equal(await phoneFor(home, { type: "work_mobile", value: "07700 900111" }), "07700 900111");
+    assert.equal(await phoneFor(home, { type: "company_main", value: "020 2222 2222" }), "020 2222 2222");
+    DIRECTORY[JANE] = before;
+  });
+
   it("gives empty fields, not errors, for a profile that has nothing", async () => {
     const { profile } = await getSignatureProfile(tenant, "bare@example.com");
     assert.deepEqual(
@@ -157,11 +172,48 @@ describe("applySignature", () => {
     assert.deepEqual(patch.scopes, [BASIC]);
     assert.deepEqual(result, {
       user: JANE,
+      address: JANE,
       changed: true,
       previous: "<div>Sent from my phone</div>",
       html: JANE_HTML,
     });
     assert.equal(sendAs[JANE][0].signature, "<div>Sales team</div>");
+  });
+
+  it("goes by the address they send from by default, when that is not their own", async () => {
+    sendAs[JANE][0].isDefault = true;
+    const preview = await previewSignature(tenant, JANE, DEFAULT_SIGNATURE_TEMPLATE);
+    assert.deepEqual([preview.address, preview.current], ["sales@example.com", "<div>Sales team</div>"]);
+    const result = await applySignature(tenant, JANE, DEFAULT_SIGNATURE_TEMPLATE);
+    assert.deepEqual([result.address, result.previous], ["sales@example.com", "<div>Sales team</div>"]);
+    assert.equal(sendAs[JANE][0].signature, JANE_HTML);
+    assert.equal(sendAs[JANE][1].signature, "<div>Sent from my phone</div>");
+  });
+
+  it("still has the replaced signature when the same request is sent again", async () => {
+    const first = await applySignature(tenant, JANE, DEFAULT_SIGNATURE_TEMPLATE, "run-1");
+    // Its answer never arrived, so the page asks again.
+    const again = await applySignature(tenant, JANE, DEFAULT_SIGNATURE_TEMPLATE, "run-1");
+    assert.deepEqual(again, first);
+    assert.equal(again.previous, "<div>Sent from my phone</div>");
+    assert.equal(writes().length, 1);
+    // Another run, or somebody else's: it had this signature already.
+    for (const run of ["run-2", undefined]) {
+      const later = await applySignature(tenant, JANE, DEFAULT_SIGNATURE_TEMPLATE, run);
+      assert.deepEqual([later.changed, later.previous], [false, JANE_HTML]);
+    }
+  });
+
+  it("has it too when the change went through and Google's answer got lost", async () => {
+    google.reset((call) => {
+      const done = handler(call);
+      return call.method === "PATCH" ? networkError("ECONNRESET") : done;
+    });
+    await assert.rejects(applySignature(tenant, JANE, DEFAULT_SIGNATURE_TEMPLATE, "run-3"));
+    google.reset(handler);
+    const again = await applySignature(tenant, JANE, DEFAULT_SIGNATURE_TEMPLATE, "run-3");
+    assert.deepEqual([again.changed, again.previous], [true, "<div>Sent from my phone</div>"]);
+    assert.equal(writes().length, 0);
   });
 
   it("leaves a mailbox that already has exactly this signature untouched", async () => {

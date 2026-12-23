@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  checkAllDomains,
   checkDkim,
   checkDmarc,
   checkDomainEmailAuth,
@@ -8,8 +9,8 @@ import {
   compareDomains,
   emailAuthIncomplete,
   emailAuthNeedsReview,
-  worstVerdict,
   type TxtLookup,
+  worstVerdict,
 } from "./email-auth";
 import { configuredDnsServers } from "./dns-txt";
 
@@ -215,6 +216,37 @@ describe("checkDomainEmailAuth", () => {
     assert.equal(result.dmarc.verdict, "error");
     assert.equal(emailAuthIncomplete(result), true);
     assert.equal(emailAuthNeedsReview(result), false, "nothing was found wrong");
+  });
+});
+
+describe("checkAllDomains", () => {
+  const domains = Array.from({ length: 130 }, (_, i) => ({ domainName: `d${i}.example`, isPrimary: i === 0 }));
+
+  it("checks every one, however many, without asking about them all at once", async () => {
+    let now = 0;
+    let most = 0;
+    const lookup = async (name: string) => {
+      most = Math.max(most, ++now);
+      await new Promise((r) => setTimeout(r, 1));
+      now--;
+      return name === "d129.example" ? ["v=spf1 +all"] : [];
+    };
+    const found = await checkAllDomains(domains, lookup);
+    assert.equal(found.length, 130);
+    assert.equal(new Set(found.map((d) => d.domain)).size, 130);
+    assert.ok(found.some((d) => d.domain === "d129.example" && d.spf.verdict === "bad"));
+    assert.ok(most <= 150, `${most} lookups at once`);
+  });
+
+  it("stops when nobody is waiting for it any more", async () => {
+    const ac = new AbortController();
+    let asked = 0;
+    const lookup = async () => {
+      if (++asked === 10) ac.abort();
+      return [];
+    };
+    await assert.rejects(checkAllDomains(domains, lookup, ac.signal), { name: "AbortError" });
+    assert.ok(asked <= 150, `${asked} lookups`);
   });
 });
 

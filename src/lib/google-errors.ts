@@ -332,3 +332,15 @@ export function judgeFailure(e: unknown): FailureVerdict {
 export function isPassingFailure(e: unknown): boolean {
   return judgeFailure(e).about === "moment";
 }
+
+/**
+ * The failure behind all these failures, when they are not about what was
+ * asked. Many accounts are read side by side, and one that can't be read is
+ * reported against that account. But when half of them fail in a way that
+ * passes by itself, it is the connection that went, or Google asking for a
+ * pause, and the same page asked for again later has all the answers.
+ */
+export function outageAmong(failures: readonly unknown[], asked: number): unknown | null {
+  const passing = failures.filter(isPassingFailure);
+  return passing.length >= Math.max(3, asked / 2) ? passing[0] : null;
+}

@@ -50,3 +50,24 @@ export async function saveLastScan(
     await writeJsonFileAtomic(file, { version: 1, tenants }, { compact: true });
   });
 }
+
+/**
+ * Drop findings that have been put right since: one that comes back is news,
+ * and would otherwise be taken for the one already known.
+ */
+export async function forgetFindings(
+  tenantId: string | null | undefined,
+  keys: readonly string[]
+): Promise<void> {
+  const file = historyPath();
+  await withFileLock(file, async () => {
+    const tenants = readAll();
+    const last = parseSnapshot(tenants[tenantKey(tenantId)]);
+    if (!last) return;
+    const gone = new Set(keys);
+    const left = last.keys.filter((key) => !gone.has(key));
+    if (left.length === last.keys.length) return;
+    tenants[tenantKey(tenantId)] = { ...last, keys: left };
+    await writeJsonFileAtomic(file, { version: 1, tenants }, { compact: true });
+  });
+}

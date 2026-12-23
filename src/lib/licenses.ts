@@ -20,9 +20,17 @@ export interface LicenseProduct {
   name: string;
   /**
    * A licence of this product never counts as reclaimable: either it costs
-   * nothing, or it is where an account that is no longer used belongs.
+   * nothing, or it is where an account that is no longer used belongs, or
+   * taking it away takes room for people's data with it.
    */
   neverReclaim?: boolean;
+  /** The same, for some of its licences only. */
+  neverReclaimSkus?: readonly string[];
+  /**
+   * Comes on top of one of the others. Holding only this doesn't let an
+   * account use mail, files or calendar.
+   */
+  addOn?: boolean;
 }
 
 /**
@@ -30,19 +38,36 @@ export interface LicenseProduct {
  * asked in turn, and one this organisation doesn't have simply comes back
  * empty or unknown.
  *
- * The first three ids are from Google's product and SKU reference. The rest
- * are from memory and could not be checked from here; a wrong one costs one
- * empty request, and the names shown come from Google's answers, not from
- * this list.
+ * The ids are the ones in Google's reference of products and SKUs that the
+ * API can manage. The names shown come from Google's answers.
  */
 export const LICENSE_PRODUCTS: readonly LicenseProduct[] = [
   { id: "Google-Apps", name: "Google Workspace" },
   { id: "101031", name: "Google Workspace for Education" },
   { id: "101034", name: "Google Workspace Archived User", neverReclaim: true },
-  { id: "101037", name: "Google Workspace for Education" },
   { id: "101001", name: "Cloud Identity", neverReclaim: true },
   { id: "101005", name: "Cloud Identity Premium" },
-  { id: "101033", name: "Google Voice" },
+  { id: "101047", name: "Gemini", addOn: true },
+  { id: "101068", name: "Gemini Business", addOn: true },
+  { id: "101033", name: "Google Voice", addOn: true },
+  { id: "101036", name: "Google Meet Global Dialing", addOn: true },
+  { id: "101052", name: "Chat Interoperability", addOn: true },
+  {
+    id: "Google-Vault",
+    name: "Google Vault",
+    addOn: true,
+    // Keeps the data of somebody who has left, which is what it is for.
+    neverReclaimSkus: ["Google-Vault-Former-Employee"],
+  },
+  { id: "101043", name: "Additional Storage", addOn: true, neverReclaim: true },
+  { id: "101035", name: "Cloud Search", addOn: true },
+  { id: "101038", name: "AppSheet", addOn: true },
+  { id: "101054", name: "AppSheet User Pass", addOn: true },
+  { id: "101050", name: "Google Colab", addOn: true },
+  { id: "101040", name: "Chrome Enterprise Premium", addOn: true },
+  { id: "101039", name: "Assured Controls", addOn: true },
+  { id: "101037", name: "Teaching and Learning Upgrade", addOn: true },
+  { id: "101049", name: "Endpoint Education Upgrade", addOn: true },
 ];
 
 /** Accounts idle this long are reported as probably not using their licence. */
@@ -93,7 +118,7 @@ export interface ReclaimableLicense extends LicenseAssignment {
 export interface LicenseReport {
   skus: SkuSummary[];
   reclaimable: ReclaimableLicense[];
-  /** Active accounts that hold no licence in any product that was read. */
+  /** Active accounts with no licence that gives them mail, files and calendar. */
   unlicensed: Array<{ user: string; name: string }>;
   /**
    * Licences whose holder is not in the directory listing. Counted, never
@@ -107,9 +132,9 @@ const skuKey = (a: { productId: string; skuId: string }) => `${a.productId}/${a.
 /**
  * Put the licence list next to the directory.
  *
- * `allProductsRead` says whether every product could be read. When one could
- * not, "this account has no licence" is not something the data supports, so
- * no account is reported as unlicensed.
+ * `allProductsRead` says whether every product that is not an add-on could be
+ * read. When one could not, "this account has no licence" is not something
+ * the data supports, so no account is reported as unlicensed.
  */
 export function summariseLicenses(
   assignments: readonly LicenseAssignment[],
@@ -117,9 +142,7 @@ export function summariseLicenses(
   opts: { now: number; allProductsRead: boolean }
 ): LicenseReport {
   const byUser = new Map(accounts.map((a) => [a.primaryEmail.toLowerCase(), a]));
-  const neverReclaim = new Set(
-    LICENSE_PRODUCTS.filter((p) => p.neverReclaim).map((p) => p.id)
-  );
+  const products = new Map(LICENSE_PRODUCTS.map((p) => [p.id, p]));
 
   const skus = new Map<string, SkuSummary>();
   const reclaimable: ReclaimableLicense[] = [];
@@ -128,7 +151,8 @@ export function summariseLicenses(
 
   for (const a of assignments) {
     const user = a.user.toLowerCase();
-    licensed.add(user);
+    const product = products.get(a.productId);
+    if (!product?.addOn) licensed.add(user);
     let sku = skus.get(skuKey(a));
     if (!sku) {
       sku = {
@@ -148,7 +172,7 @@ export function summariseLicenses(
       unknownHolders++;
       continue;
     }
-    if (neverReclaim.has(a.productId)) continue;
+    if (product?.neverReclaim || product?.neverReclaimSkus?.includes(a.skuId)) continue;
 
     if (account.suspended && !account.archived) {
       sku.reclaimable++;

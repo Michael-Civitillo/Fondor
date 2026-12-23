@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { sessionRefusal } from "@/lib/route-guard";
 import { generateText } from "ai";
-import { getModel, isTimeoutError } from "@/lib/ai";
+import { aiProblem, answerCutShort, getModel } from "@/lib/ai";
 import { tenantFromRequest } from "@/lib/gws";
 import {
   buildGmailClient,
@@ -51,6 +51,9 @@ async function readOrError(
   }
 }
 
+/** Ends the name of the field that counts what was left out of a long list. */
+const OMITTED = "OmittedFromThisReport";
+
 const SECTION_NAMES = {
   emailDelegates: "Email delegates",
   calendarAcl: "Calendar sharing",
@@ -65,7 +68,11 @@ type Section = keyof typeof SECTION_NAMES;
  * What the report could not cover, worked out here rather than left to the
  * model to mention: a section that failed, and a section that was cut short.
  */
-function coverage(rawData: Record<Section, unknown>): {
+function coverage(
+  rawData: Record<Section, unknown>,
+  /** The same, as the model got it: long lists are cut for the prompt. */
+  promptData: Record<string, unknown>
+): {
   unavailable: Array<{ section: string; error: string }>;
   truncated: string[];
 } {
@@ -77,7 +84,11 @@ function coverage(rawData: Record<Section, unknown>): {
     const v = value as { error?: unknown; truncatedAt?: unknown; truncated?: unknown };
     if (typeof v.error === "string") {
       unavailable.push({ section: SECTION_NAMES[key], error: v.error.slice(0, 300) });
-    } else if (v.truncated === true || typeof v.truncatedAt === "number") {
+    } else if (
+      v.truncated === true ||
+      typeof v.truncatedAt === "number" ||
+      Object.keys(promptData[key] ?? {}).some((k) => k.endsWith(OMITTED))
+    ) {
       truncated.push(SECTION_NAMES[key]);
     }
   }
@@ -216,7 +227,7 @@ export async function POST(request: NextRequest) {
       recentLogins,
     };
     const promptData = boundPromptData(rawData);
-    const { unavailable, truncated } = coverage(rawData);
+    const { unavailable, truncated } = coverage(rawData, promptData);
 
     // Fence the untrusted block with a per-request random tag. A label or
     // forwarding address containing a fixed closing tag would otherwise look
@@ -224,7 +235,7 @@ export async function POST(request: NextRequest) {
     // audited user cannot predict can't be spoofed that way.
     const fence = `audit_data_${crypto.randomUUID().slice(0, 8)}`;
 
-    const { text: summary } = await generateText({
+    const answer = await generateText({
       model,
       // Bound the Gemini call: without a signal a stalled upstream connection
       // would hang this route indefinitely after the data gathering succeeded.
@@ -271,17 +282,21 @@ If any API calls failed, mention that the data wasn't available and why.
 Keep it admin-friendly — brief, scannable, use bullet points. No fluff.`,
     });
 
+    const cutShort = answerCutShort(answer);
+    const summary = answer.text;
+
     return NextResponse.json({
       success: true,
-      // `unavailable` and `truncated` are for the page to show beside the
+      // `unavailable`, `truncated` and `cutShort` are for the page to show beside the
       // summary: what the report does not cover, whatever the model wrote.
-      data: { user, summary, raw: rawData, unavailable, truncated },
+      data: { user, summary, raw: rawData, unavailable, truncated, cutShort },
     });
   } catch (error) {
-    if (isTimeoutError(error)) {
+    const problem = aiProblem(error);
+    if (problem) {
       return NextResponse.json(
-        { success: false, error: "The AI summary timed out — try again." },
-        { status: 504 }
+        { success: false, error: problem.error },
+        { status: problem.status }
       );
     }
     const message =
@@ -323,7 +338,7 @@ function boundPromptData(rawData: {
     return {
       ...obj,
       [key]: list.slice(0, cap),
-      [`${key}OmittedFromThisReport`]: list.length - cap,
+      [`${key}${OMITTED}`]: list.length - cap,
     };
   };
 

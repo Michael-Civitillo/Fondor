@@ -3,11 +3,7 @@ import { sessionRefusal } from "@/lib/route-guard";
 import { tenantFromRequest } from "@/lib/gws";
 import { listDomains } from "@/lib/admin-sdk";
 import { makeTxtLookup } from "@/lib/dns-txt";
-import {
-  checkDomainEmailAuth,
-  compareDomains,
-  type EmailAuthReport,
-} from "@/lib/email-auth";
+import { checkAllDomains, type EmailAuthReport } from "@/lib/email-auth";
 import { errorResponse } from "@/lib/api-errors";
 
 /**
@@ -21,23 +17,14 @@ import { errorResponse } from "@/lib/api-errors";
  * one call beside the paged account scan.
  */
 
-// Far more than a tenant has; a bound so a strange directory can't turn one
-// request into thousands of lookups.
-const MAX_DOMAINS = 100;
-
 export async function GET(request: NextRequest) {
   const noSession = await sessionRefusal(request);
   if (noSession) return noSession;
   try {
     const tenant = tenantFromRequest(request);
-    const domains = (await listDomains(tenant))
-      .filter((d) => d.verified)
-      .slice(0, MAX_DOMAINS);
-    const lookup = makeTxtLookup();
+    const domains = (await listDomains(tenant)).filter((d) => d.verified);
     const report: EmailAuthReport = {
-      domains: (
-        await Promise.all(domains.map((d) => checkDomainEmailAuth(d, lookup)))
-      ).sort(compareDomains),
+      domains: await checkAllDomains(domains, makeTxtLookup(), request.signal),
     };
     return NextResponse.json(
       { success: true, data: report },

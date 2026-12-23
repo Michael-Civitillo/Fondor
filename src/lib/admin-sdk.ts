@@ -17,10 +17,12 @@ import {
   httpStatusOf,
   isAbortError,
   isConnectionFault,
+  isPassingFailure,
   isQuotaRefusal,
   judgeFailure,
   LicenseChangedError,
   networkErrorCode,
+  outageAmong,
   NEVER_SENT_CODES,
   NoSuchAccountError,
   quotaState,
@@ -58,6 +60,7 @@ import {
 import {
   isKnownProduct,
   isValidSkuId,
+  LICENSE_IDLE_DAYS,
   type LicenseAssignment,
 } from "./licenses";
 import {
@@ -880,6 +883,7 @@ export async function findMailboxesDelegatedTo(
   const matches: DelegatedMailboxMatch[] = [];
   const sightings: DelegationSighting[] = [];
   const unscanned: Array<{ owner: string; error: string }> = [];
+  const faults: unknown[] = [];
   let scannedUsers = 0;
 
   const scanOne = async (u: ListedUser) => {
@@ -917,6 +921,7 @@ export async function findMailboxesDelegatedTo(
       // let it propagate so the route answers 499 instead of reporting
       // every remaining mailbox as unreadable.
       if (isAbortError(e)) throw e;
+      faults.push(e);
       const message = e instanceof Error ? e.message : String(e);
       unscanned.push({
         owner: u.primaryEmail,
@@ -938,6 +943,9 @@ export async function findMailboxesDelegatedTo(
       worker
     )
   );
+
+  const outage = outageAmong(faults, targets.length);
+  if (outage) throw outage;
 
   // Workers finish in whatever order Google answers; present a stable list.
   matches.sort((a, b) => a.owner.localeCompare(b.owner));
@@ -988,6 +996,9 @@ function primaryOf<T extends { primary?: boolean | null }>(list: unknown): T | u
   return (list as T[]).find((x) => x?.primary) ?? (list as T[])[0];
 }
 
+/** The directory's kinds of phone number that belong to the job, best first. */
+const WORK_PHONE_TYPES = ["work", "work_mobile", "company_main", "main"];
+
 /**
  * What the directory says about one person, for filling a signature
  * template: their name, job title, department and work phone.
@@ -1019,10 +1030,11 @@ export async function getSignatureProfile(
   const phones = Array.isArray(u.phones)
     ? (u.phones as Array<{ type?: string; primary?: boolean; value?: string }>)
     : [];
-  const phone =
-    phones.find((p) => p?.type === "work" && p.value) ??
-    phones.find((p) => p?.primary && p.value) ??
-    phones.find((p) => p?.value);
+  // Work numbers only. A profile can hold a home number, or a mobile that is
+  // the person's own, and a signature goes out with every message they send.
+  const phone = WORK_PHONE_TYPES.map((type) =>
+    phones.find((p) => p?.type === type && p.value)
+  ).find(Boolean);
   return {
     profile: {
       name: u.name?.fullName || "",
@@ -1038,8 +1050,12 @@ export async function getSignatureProfile(
   };
 }
 
-/** The address a mailbox sends as by default, and the signature on it. */
-async function primarySendAs(
+/**
+ * The address a mailbox sends from unless told otherwise, and the signature on
+ * it. Usually the person's own; somebody who answers as sales@ may have set
+ * that instead, and it is then the one whose signature goes out.
+ */
+async function defaultSendAs(
   gmail: gmail_v1.Gmail,
   userEmail: string
 ): Promise<{ sendAsEmail: string; signature: string }> {
@@ -1048,13 +1064,14 @@ async function primarySendAs(
     { retryServerErrors: true }
   );
   const all = res.data.sendAs || [];
-  const primary =
+  const found =
+    all.find((s) => s.isDefault) ??
     all.find((s) => s.isPrimary) ??
     all.find((s) => (s.sendAsEmail || "").toLowerCase() === userEmail.toLowerCase());
-  if (!primary?.sendAsEmail) {
-    throw new Error(`Gmail did not list a primary sending address for ${userEmail}`);
+  if (!found?.sendAsEmail) {
+    throw new Error(`Gmail did not list an address that ${userEmail} sends from`);
   }
-  return { sendAsEmail: primary.sendAsEmail, signature: primary.signature || "" };
+  return { sendAsEmail: found.sendAsEmail, signature: found.signature || "" };
 }
 
 export interface SignaturePreview {
@@ -1062,6 +1079,8 @@ export interface SignaturePreview {
   rendered: RenderedSignature;
   /** The signature the mailbox has now, as HTML. */
   current: string;
+  /** The address it is on. */
+  address: string;
 }
 
 function assertCanHaveSignature(
@@ -1102,8 +1121,34 @@ export async function previewSignature(
   assertCanHaveSignature(account.profile.email, account);
   const rendered = renderFor(template, account.profile);
   const gmail = buildGmailClient(tenant, account.profile.email, GMAIL_SIGNATURE_SCOPES);
-  const { signature } = await primarySendAs(gmail, account.profile.email);
-  return { profile: account.profile, rendered, current: signature };
+  const { sendAsEmail, signature } = await defaultSendAs(gmail, account.profile.email);
+  return {
+    profile: account.profile,
+    rendered,
+    current: signature,
+    address: sendAsEmail.toLowerCase(),
+  };
+}
+
+/**
+ * What each mailbox had before a run replaced it, for as long as the page may
+ * still ask again. When the answer to a change gets lost, the page can only
+ * repeat the request, and by then the mailbox has the new signature: without
+ * this, the one it replaced would be gone for good.
+ */
+const replacedSignatures = new Map<string, { previous: string; at: number }>();
+const REPLACED_KEPT_MS = 30 * 60_000;
+const REPLACED_KEPT_MAX = 5_000;
+
+function rememberReplaced(key: string, previous: string) {
+  const now = Date.now();
+  replacedSignatures.delete(key);
+  replacedSignatures.set(key, { previous, at: now });
+  // Oldest first, which is the order a Map keeps.
+  for (const [k, { at }] of replacedSignatures) {
+    if (replacedSignatures.size <= REPLACED_KEPT_MAX && now - at < REPLACED_KEPT_MS) break;
+    replacedSignatures.delete(k);
+  }
 }
 
 /**
@@ -1113,12 +1158,23 @@ export async function previewSignature(
  * A mailbox that already has exactly this signature is left untouched. A
  * template that leaves this person with nothing at all (every line dropped
  * out) is refused: that would silently delete the signature they have.
+ *
+ * `run` names the run this belongs to. Asking twice for the same person in the
+ * same run gives the first request's answer.
  */
 export async function applySignature(
   tenant: Tenant | null,
   userEmail: string,
-  template: string
-): Promise<{ user: string; changed: boolean; previous: string; html: string }> {
+  template: string,
+  run?: string
+): Promise<{
+  user: string;
+  /** The address the signature is on. */
+  address: string;
+  changed: boolean;
+  previous: string;
+  html: string;
+}> {
   const problem = templateProblem(template);
   if (problem) throw new ValidationError(problem);
   const account = await getSignatureProfile(tenant, userEmail);
@@ -1131,10 +1187,22 @@ export async function applySignature(
     );
   }
   const gmail = buildGmailClient(tenant, user, GMAIL_SIGNATURE_SCOPES);
-  const { sendAsEmail, signature: previous } = await primarySendAs(gmail, user);
+  const { sendAsEmail, signature: previous } = await defaultSendAs(gmail, user);
+  const address = sendAsEmail.toLowerCase();
+  const key = run ? `${tenant?.id ?? ""}|${user}|${run}` : null;
   if (previous === rendered.html) {
-    return { user, changed: false, previous, html: rendered.html };
+    const replaced = key ? replacedSignatures.get(key) : undefined;
+    return {
+      user,
+      address,
+      changed: replaced !== undefined,
+      previous: replaced?.previous ?? previous,
+      html: rendered.html,
+    };
   }
+  // Before the change, not after: it is when the change goes unanswered that
+  // this is needed.
+  if (key) rememberReplaced(key, previous);
   // Setting the same signature twice changes nothing, so a server error can retry.
   await withGoogleRetry(
     () =>
@@ -1144,7 +1212,7 @@ export async function applySignature(
       ),
     { retryServerErrors: true }
   );
-  return { user, changed: true, previous, html: rendered.html };
+  return { user, address, changed: true, previous, html: rendered.html };
 }
 
 // ---------------------------------------------------------------- Licences
@@ -1314,11 +1382,12 @@ export async function assignLicense(
  * The account Open Admin acts as is refused: without its licence it loses the
  * services this tool reaches through it. The licence is read first, and if
  * the account no longer holds exactly this one the request is refused rather
- * than removing something nobody confirmed.
+ * than removing something nobody confirmed. With `becauseIdle`, so is an
+ * account that turns out to have been signed in to lately.
  */
 export async function removeLicense(
   tenant: Tenant | null,
-  input: { user: string; productId: string; skuId: string }
+  input: { user: string; productId: string; skuId: string; becauseIdle?: boolean }
 ): Promise<{ user: string; skuName: string }> {
   const { user, productId, skuId } = requireLicenseTarget(input);
   const { client, impersonatedAdmin } = getLicensingClient(tenant);
@@ -1326,6 +1395,15 @@ export async function removeLicense(
     throw new ValidationError(
       `${user} is the admin account Open Admin acts as. Removing its licence would cut off the services this tool works through.`
     );
+  }
+  if (input.becauseIdle) {
+    const account = await getDirectoryAccount(getAdminClient(tenant).client, user);
+    const idleDays = inactiveFinding(account, Date.now())?.idleDays ?? 0;
+    if (!account.suspended && !account.archived && idleDays < LICENSE_IDLE_DAYS) {
+      throw new LicenseChangedError(
+        `${user} last signed in on ${(account.lastLoginTime ?? "").slice(0, 10) || "an unknown date"}, which is more recent than Google's list of accounts said, so the licence was left alone.`
+      );
+    }
   }
   let held: LicenseAssignment;
   try {
@@ -1347,15 +1425,64 @@ export async function removeLicense(
     throw e;
   }
   // Deleting what is already gone changes nothing, so a server error can retry.
-  await withGoogleRetry(
-    () =>
-      client.licenseAssignments.delete(
-        { productId, skuId, userId: user },
-        { timeout: ADMIN_API_TIMEOUT_MS }
-      ),
-    { retryServerErrors: true }
-  );
+  // When it had gone through all the same, the retry finds nothing left.
+  try {
+    await withGoogleRetry(
+      () =>
+        client.licenseAssignments.delete(
+          { productId, skuId, userId: user },
+          { timeout: ADMIN_API_TIMEOUT_MS }
+        ),
+      { retryServerErrors: true }
+    );
+  } catch (e) {
+    if (!isNotFoundError(e)) throw e;
+  }
   return { user, skuName: held.skuName || skuId };
+}
+
+/** The facts about an account that the audits reason from. */
+const DIRECTORY_ACCOUNT_FIELDS =
+  "primaryEmail, name/fullName, orgUnitPath, isAdmin, isDelegatedAdmin, suspended, " +
+  "archived, isEnrolledIn2Sv, isEnforcedIn2Sv, lastLoginTime, creationTime, isMailboxSetup";
+
+function toDirectoryAccount(u: admin_directory_v1.Schema$User): DirectoryAccount {
+  return {
+    primaryEmail: (u.primaryEmail || "").toLowerCase(),
+    fullName: u.name?.fullName || "",
+    orgUnitPath: u.orgUnitPath || "/",
+    isAdmin: u.isAdmin || false,
+    isDelegatedAdmin: u.isDelegatedAdmin || false,
+    suspended: u.suspended || false,
+    archived: u.archived || false,
+    enrolledIn2Sv: u.isEnrolledIn2Sv || false,
+    enforcedIn2Sv: u.isEnforcedIn2Sv || false,
+    lastLoginTime: u.lastLoginTime || null,
+    creationTime: u.creationTime || null,
+    // Absent means Google did not say; only an explicit false skips the mailbox.
+    mailboxSetup: u.isMailboxSetup !== false,
+  };
+}
+
+/**
+ * One account, asked for by itself. The last sign-in in a listing of the
+ * directory can be out of date, by Google's own account; this one isn't. Worth
+ * a request before calling somebody idle, or acting on it.
+ */
+async function getDirectoryAccount(
+  client: admin_directory_v1.Admin,
+  email: string,
+  signal?: AbortSignal
+): Promise<DirectoryAccount> {
+  const res = await withGoogleRetry(
+    () =>
+      client.users.get(
+        { userKey: email, projection: "basic", fields: DIRECTORY_ACCOUNT_FIELDS },
+        { timeout: ADMIN_API_TIMEOUT_MS, signal }
+      ),
+    { retryServerErrors: true, signal }
+  );
+  return toDirectoryAccount(res.data);
 }
 
 /** The most accounts one directory page may hold (Google's own limit). */
@@ -1384,31 +1511,14 @@ export async function listDirectoryAccounts(
           pageToken: opts.pageToken,
           orderBy: "email",
           projection: "basic",
-          fields:
-            "nextPageToken, users(primaryEmail, name/fullName, orgUnitPath, " +
-            "isAdmin, isDelegatedAdmin, suspended, archived, isEnrolledIn2Sv, " +
-            "isEnforcedIn2Sv, lastLoginTime, creationTime, isMailboxSetup)",
+          fields: `nextPageToken, users(${DIRECTORY_ACCOUNT_FIELDS})`,
         },
         { timeout: ADMIN_API_TIMEOUT_MS, signal: opts.signal }
       ),
     { retryServerErrors: true, signal: opts.signal }
   );
 
-  const accounts: DirectoryAccount[] = (listed.data.users || []).map((u) => ({
-    primaryEmail: (u.primaryEmail || "").toLowerCase(),
-    fullName: u.name?.fullName || "",
-    orgUnitPath: u.orgUnitPath || "/",
-    isAdmin: u.isAdmin || false,
-    isDelegatedAdmin: u.isDelegatedAdmin || false,
-    suspended: u.suspended || false,
-    archived: u.archived || false,
-    enrolledIn2Sv: u.isEnrolledIn2Sv || false,
-    enforcedIn2Sv: u.isEnforcedIn2Sv || false,
-    lastLoginTime: u.lastLoginTime || null,
-    creationTime: u.creationTime || null,
-    // Absent means Google did not say; only an explicit false skips the mailbox.
-    mailboxSetup: u.isMailboxSetup !== false,
-  }));
+  const accounts = (listed.data.users || []).map(toDirectoryAccount);
   return { accounts, nextPageToken: listed.data.nextPageToken || null };
 }
 
@@ -1480,15 +1590,33 @@ export async function scanSecurityPage(
     nextPageToken,
   };
 
-  // The directory checks need nothing beyond the listing.
   for (const account of active) {
     const twoStep = twoStepFinding(account);
     if (twoStep) page.withoutTwoStep.push(twoStep);
-    const inactive = inactiveFinding(account, now);
-    if (inactive) page.inactive.push(inactive);
   }
 
+  /** Only who looks idle in the listing is asked for by itself. */
+  const checkSignIn = async (account: DirectoryAccount) => {
+    const listed = inactiveFinding(account, now);
+    if (!listed) return;
+    try {
+      const own = await getDirectoryAccount(client, account.primaryEmail, opts.signal);
+      const sure = inactiveFinding(
+        { ...account, lastLoginTime: own.lastLoginTime, creationTime: own.creationTime ?? account.creationTime },
+        now
+      );
+      if (sure) page.inactive.push(sure);
+    } catch (e) {
+      if (isAbortError(e)) throw e;
+      page.inactive.push(listed);
+    }
+  };
+
   const apps = new Map<string, AppGrant>();
+  // One per account that could not be read, to tell accounts Google won't
+  // open from a connection that went.
+  const mailboxFaults: unknown[] = [];
+  const appFaults: unknown[] = [];
 
   const checkMailbox = async (account: DirectoryAccount) => {
     if (!account.mailboxSetup) {
@@ -1538,6 +1666,8 @@ export async function scanSecurityPage(
       failed.push(`filters: ${errorText(filters.reason)}`);
     }
     if (failed.length > 0) {
+      const reasons = [forwarding, filters].flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
+      mailboxFaults.push(reasons.find(isPassingFailure) ?? reasons[0]);
       page.mailboxErrors.push({
         user: account.primaryEmail,
         error: failed.join("; ").slice(0, SECURITY_CHECK_ERROR_CHARS * 2),
@@ -1580,6 +1710,7 @@ export async function scanSecurityPage(
       }
     } catch (e) {
       if (isAbortError(e)) throw e;
+      appFaults.push(e);
       page.appErrors.push({ user: account.primaryEmail, error: errorText(e) });
     }
   };
@@ -1589,7 +1720,7 @@ export async function scanSecurityPage(
     while (next < active.length) {
       if (opts.signal?.aborted) throw new RequestAbortedError();
       const account = active[next++];
-      await Promise.all([checkMailbox(account), checkApps(account)]);
+      await Promise.all([checkMailbox(account), checkApps(account), checkSignIn(account)]);
     }
   };
   await Promise.all(
@@ -1599,9 +1730,14 @@ export async function scanSecurityPage(
     )
   );
 
+  const outage =
+    outageAmong(mailboxFaults, active.length) ?? outageAmong(appFaults, active.length);
+  if (outage) throw outage;
+
   // Workers finish in whatever order Google answers; present stable lists.
   const byUser = <T extends { user: string }>(a: T, b: T) =>
     a.user.localeCompare(b.user);
+  page.inactive.sort(byUser);
   page.externalForwarding.sort(
     (a, b) => byUser(a, b) || a.target.localeCompare(b.target)
   );
@@ -2043,8 +2179,9 @@ export async function listDelegationChanges(
 }
 
 /**
- * Change a user's primary domain. (Preflight + read-after-write — see the
- * domain-change route handler for the full safety story.)
+ * Change a user's primary domain. (Checked beforehand, and the new address
+ * reported is the one Google gives back — see the domain-change route handler
+ * for the full safety story.)
  */
 export async function changePrimaryDomain(
   tenant: Tenant | null,
@@ -2143,39 +2280,51 @@ export async function changePrimaryDomain(
   // 429-only retry: a rate-limited rename never reached Google's store, so
   // backing off is safe, while a 5xx might have committed the rename and a
   // blind retry would then fail confusingly on the old userKey.
-  await withGoogleRetry(
-    () =>
-      client.users.update(
-        {
-          userKey: primaryLower,
-          requestBody: { primaryEmail: newEmail },
-        },
-        { timeout: ADMIN_API_TIMEOUT_MS }
-      ),
-    { retryServerErrors: false }
-  );
-
-  // Retry the read-after-write verification: the rename above has already
-  // committed, so failing here on a transient blip would report a successful
-  // change as failed — and a re-run then dead-ends on a confusing
-  // "already in use" conflict for the new address.
-  const after = await withGoogleRetry(
-    () =>
-      client.users.get(
-        {
-          userKey: newEmail,
-          projection: "basic",
-          fields: "primaryEmail",
-        },
-        { timeout: ADMIN_API_TIMEOUT_MS }
-      ),
-    { retryServerErrors: true }
-  );
+  let changed: admin_directory_v1.Schema$User | null = null;
+  try {
+    changed = (
+      await withGoogleRetry(
+        () =>
+          client.users.update(
+            {
+              userKey: primaryLower,
+              requestBody: { primaryEmail: newEmail },
+            },
+            { timeout: ADMIN_API_TIMEOUT_MS }
+          ),
+        { retryServerErrors: false }
+      )
+    ).data;
+  } catch (e) {
+    if (judgeFailure(e).applied === "no") throw e;
+    // No proper answer: see for ourselves, below.
+  }
+  // Google's answer to the change is the account as it is now. Asked for by
+  // its new address instead, the account may not be found for some minutes,
+  // and a rename that had worked was then reported as failed. Without an
+  // answer it is asked for by the old one, which it keeps as an alias.
+  if (!changed?.primaryEmail) {
+    changed = (
+      await withGoogleRetry(
+        () =>
+          client.users.get(
+            { userKey: primaryLower, projection: "basic", fields: "primaryEmail" },
+            { timeout: ADMIN_API_TIMEOUT_MS }
+          ),
+        { retryServerErrors: true }
+      )
+    ).data;
+    if ((changed.primaryEmail || "").toLowerCase() === primaryLower) {
+      throw new Error(
+        `Google did not confirm the change, and the address is still ${primaryLower}. Look the person up again in a few minutes before trying once more.`
+      );
+    }
+  }
 
   return {
     previousEmail: primaryLower,
     newEmail,
-    verifiedNewPrimary: (after.data.primaryEmail || "").toLowerCase(),
+    verifiedNewPrimary: (changed.primaryEmail || "").toLowerCase(),
   };
 }
 
@@ -2251,6 +2400,10 @@ function cleanOrgUnitPath(value: string | undefined): string {
   return path.length > 1 ? path.replace(/\/+$/, "") : path;
 }
 
+/** What went wrong, as a sentence others can follow. */
+const sentenceOf = (e: unknown) =>
+  `${(e instanceof Error ? e.message : String(e)).replace(/[.\s]+$/, "")}.`;
+
 /**
  * Create a user account with a temporary password that must be changed at the
  * first sign-in.
@@ -2296,22 +2449,35 @@ export async function createUser(
 
   const temporaryPassword = generateTemporaryPassword();
   const { client } = getAdminClient(tenant);
-  await withGoogleRetry(
-    () =>
-      client.users.insert(
-        {
-          requestBody: {
-            primaryEmail,
-            name: { givenName, familyName },
-            password: temporaryPassword,
-            changePasswordAtNextLogin: true,
-            orgUnitPath,
+  try {
+    await withGoogleRetry(
+      () =>
+        client.users.insert(
+          {
+            requestBody: {
+              primaryEmail,
+              name: { givenName, familyName },
+              password: temporaryPassword,
+              changePasswordAtNextLogin: true,
+              orgUnitPath,
+            },
           },
-        },
-        { timeout: ADMIN_API_TIMEOUT_MS }
-      ),
-    { retryServerErrors: false }
-  );
+          { timeout: ADMIN_API_TIMEOUT_MS }
+        ),
+      { retryServerErrors: false }
+    );
+  } catch (e) {
+    if (judgeFailure(e).applied === "no") throw e;
+    // It may have been created all the same, with a password that would go no
+    // further than this function. The address was free a moment ago, so an
+    // account that has it now is this one.
+    const there = await userExists(tenant, primaryEmail).catch(() => false);
+    if (!there) {
+      throw new Error(
+        `${sentenceOf(e)} The account does not exist yet, but may still appear. If creating it again says the address is taken, reset its password to get one that works.`
+      );
+    }
+  }
   return { primaryEmail, orgUnitPath, temporaryPassword };
 }
 
@@ -2351,17 +2517,24 @@ export async function resetUserPassword(
   }
   const temporaryPassword = generateTemporaryPassword();
   // Setting the same password again changes nothing, so a server error can retry.
-  await withGoogleRetry(
-    () =>
-      client.users.update(
-        {
-          userKey: primaryEmail,
-          requestBody: { password: temporaryPassword, changePasswordAtNextLogin: true },
-        },
-        { timeout: ADMIN_API_TIMEOUT_MS }
-      ),
-    { retryServerErrors: true }
-  );
+  try {
+    await withGoogleRetry(
+      () =>
+        client.users.update(
+          {
+            userKey: primaryEmail,
+            requestBody: { password: temporaryPassword, changePasswordAtNextLogin: true },
+          },
+          { timeout: ADMIN_API_TIMEOUT_MS }
+        ),
+      { retryServerErrors: true }
+    );
+  } catch (e) {
+    if (judgeFailure(e).applied === "no") throw e;
+    throw new Error(
+      `${sentenceOf(e)} The password may have been changed all the same, to one nobody has. Reset it again to be sure.`
+    );
+  }
   return { primaryEmail, temporaryPassword };
 }
 
@@ -2835,18 +3008,24 @@ export async function removeGroupMember(
     throw new ValidationError("memberEmail must be a valid email address");
   }
   const { client } = getGroupsClient(tenant);
+  let asked = 0;
   try {
     await withGoogleRetry(
-      () =>
-        client.members.delete(
+      () => {
+        asked++;
+        return client.members.delete(
           { groupKey, memberKey: memberEmail },
           { timeout: ADMIN_API_TIMEOUT_MS }
-        ),
+        );
+      },
       { retryServerErrors: true }
     );
     return { removed: true };
   } catch (e) {
     if (!isNotFoundError(e)) throw e;
+    // The first request got no proper answer, and by the second there was
+    // nobody left to remove: it was the first that did it.
+    if (asked > 1) return { removed: true };
     // The delete's 404 doesn't say WHICH resource was missing. Check the
     // group: if it's gone too, this was a bad group address, not an
     // already-removed membership. Any error in the check itself degrades to
@@ -2969,7 +3148,7 @@ const ACTIVITY_MAX_RESULTS = 1000;
 // Bound the flattened parameter payload per event: values feed AI prompts and
 // JSON responses, and a single admin event can carry arbitrarily long strings.
 const ACTIVITY_MAX_PARAMS = 20;
-const ACTIVITY_PARAM_VALUE_MAX = 200;
+const ACTIVITY_PARAM_VALUE_MAX = 1000;
 
 /**
  * Page through Reports API audit activities for one application. Returns one
@@ -3036,6 +3215,9 @@ export async function listActivityEvents(
       let params: Record<string, string> | undefined;
       if (ev.parameters && ev.parameters.length > 0) {
         params = {};
+        const more = ev.parameters.length - ACTIVITY_MAX_PARAMS;
+        // Said, not just left out: this ends up in reports and exports.
+        if (more > 0) params["(not shown)"] = `${more} more details`;
         for (const p of ev.parameters.slice(0, ACTIVITY_MAX_PARAMS)) {
           if (!p.name) continue;
           const value =
@@ -3047,7 +3229,11 @@ export async function listActivityEvents(
                 : p.multiValue
                   ? p.multiValue.join(", ")
                   : "");
-          params[p.name] = String(value).slice(0, ACTIVITY_PARAM_VALUE_MAX);
+          const text = String(value);
+          params[p.name] =
+            text.length > ACTIVITY_PARAM_VALUE_MAX
+              ? `${text.slice(0, ACTIVITY_PARAM_VALUE_MAX)}… (${text.length - ACTIVITY_PARAM_VALUE_MAX} more characters)`
+              : text;
         }
       }
       events.push({
@@ -3709,7 +3895,9 @@ export async function listExternallySharedDriveFiles(
       scannedAs = user;
       break;
     } catch (e) {
-      if (isAbortError(e)) throw e;
+      // A lost connection or a pause Google asked for says nothing about this
+      // member, and the next one would run into it too.
+      if (isAbortError(e) || isPassingFailure(e)) throw e;
       lastError = e;
     }
   }

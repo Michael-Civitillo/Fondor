@@ -286,6 +286,32 @@ export async function checkDomainEmailAuth(
   };
 }
 
+/** Domains looked up at once. */
+const DOMAINS_AT_ONCE = 50;
+
+/**
+ * Check every domain, some at a time: Google allows a tenant 600 of them, and
+ * all their lookups at once is more than some DNS servers put up with.
+ */
+export async function checkAllDomains(
+  domains: readonly { domainName: string; isPrimary: boolean }[],
+  lookup: TxtLookup,
+  signal?: AbortSignal
+): Promise<DomainEmailAuth[]> {
+  const out: DomainEmailAuth[] = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < domains.length) {
+      signal?.throwIfAborted();
+      out.push(await checkDomainEmailAuth(domains[next++], lookup));
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(DOMAINS_AT_ONCE, domains.length) }, worker)
+  );
+  return out.sort(compareDomains);
+}
+
 const RANK: Record<Verdict, number> = { bad: 3, warn: 2, unknown: 2, error: 1, ok: 0 };
 
 /** The worst of a domain's three verdicts. */

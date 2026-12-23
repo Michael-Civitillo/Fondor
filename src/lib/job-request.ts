@@ -74,6 +74,11 @@ export async function askForStep<T>(
   send: () => Promise<Response>,
   opts: {
     signal: AbortSignal;
+    /**
+     * For a step that changes something: once it has been answered, the answer
+     * counts, also when `signal` was aborted in the meantime.
+     */
+    keepAnswer?: boolean;
     onWait?: (note: string | null) => void;
     patience?: readonly number[];
   }
@@ -87,7 +92,9 @@ export async function askForStep<T>(
       // Google never comes through as one.
       if (res.status === 401) return { ok: false, error: SIGNED_OUT, stop: "signed-out" };
       const body = await res.json().catch(() => null);
-      if (opts.signal.aborted) throw new DOMException("Aborted", "AbortError");
+      if (opts.signal.aborted && !opts.keepAnswer) {
+        throw new DOMException("Aborted", "AbortError");
+      }
       if (body?.success) return { ok: true, data: body.data as T };
       if (body && body.retry !== true && res.status !== 429) {
         return { ok: false, error: body.error || `The server answered ${res.status}.`, stop: null };

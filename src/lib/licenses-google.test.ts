@@ -16,10 +16,11 @@ import { ValidationError } from "./validate";
 import type { Tenant } from "./tenant-types";
 import {
   ADMIN,
+  type Call,
   googleError,
   installFakeGoogle,
   json,
-  type Call,
+  networkError,
 } from "./test-support/fake-google";
 
 const fake = installFakeGoogle();
@@ -219,6 +220,42 @@ describe("removeLicense", () => {
       user: "gone@example.com",
       skuName: "Google Workspace Business Standard",
     });
+  });
+
+  it("is done when the first request did it and only its answer got lost", async () => {
+    let deletes = 0;
+    google.reset(
+      withLicensing((call) => {
+        if (call.method === "GET") return json(item("gone@example.com"));
+        return ++deletes === 1 ? networkError("ECONNRESET") : googleError(404, "Not found", "notFound");
+      })
+    );
+    assert.equal((await removeLicense(tenant, target)).user, "gone@example.com");
+    assert.equal(deletes, 2);
+  });
+
+  it("leaves the licence of somebody who has signed in after all", async () => {
+    const DAY = 86_400_000;
+    let lastLoginTime = new Date(Date.now() - 3 * DAY).toISOString();
+    let suspended = false;
+    google.reset((call) =>
+      call.url.pathname.endsWith("/users/gone@example.com") || call.url.pathname.endsWith("/users/gone%40example.com")
+        ? json({ primaryEmail: "gone@example.com", lastLoginTime, suspended, creationTime: "2020-01-01T00:00:00Z" })
+        : withLicensing((c) => (c.method === "GET" ? json(item("gone@example.com")) : new Response(null, { status: 204 })))(call)
+    );
+    const deletes = () => licensingCalls().filter((c) => c.method === "DELETE").length;
+    await assert.rejects(
+      removeLicense(tenant, { ...target, becauseIdle: true }),
+      (e) => e instanceof LicenseChangedError && e.message.includes(lastLoginTime.slice(0, 10))
+    );
+    assert.equal(deletes(), 0);
+    // Suspended since, which is reason enough; and really idle.
+    suspended = true;
+    await removeLicense(tenant, { ...target, becauseIdle: true });
+    suspended = false;
+    lastLoginTime = new Date(Date.now() - 300 * DAY).toISOString();
+    await removeLicense(tenant, { ...target, becauseIdle: true });
+    assert.equal(deletes(), 2);
   });
 
   it("refuses when the account no longer holds that licence, and removes nothing", async () => {

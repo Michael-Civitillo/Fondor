@@ -20,17 +20,20 @@ import { FeedbackAlert, type Feedback } from "@/components/feedback-alert";
 import { ConfirmActionDialog } from "@/components/confirm-action-dialog";
 import { ReactivateAccountDialog } from "@/components/reactivate-account-dialog";
 import {
+  AlertTriangle,
+  ChevronRight,
+  Inbox,
   Loader2,
+  PlayCircle,
   Search,
   Trash2,
-  UserSearch,
-  Inbox,
-  AlertTriangle,
-  X,
   UserCheck,
-  ChevronRight,
+  UserSearch,
+  X,
 } from "lucide-react";
-import { tfetch, useCurrentTenant } from "@/lib/tenant-client";
+import { askForStep, sentence } from "@/lib/job-request";
+import { useLeaveGuard } from "@/lib/use-leave-guard";
+import { tenantPinProblem, tfetch, useCurrentTenant } from "@/lib/tenant-client";
 import { cn } from "@/lib/utils";
 
 /** Mailboxes that couldn't be checked, listed by name; the rest are counted. */
@@ -63,6 +66,28 @@ interface PairHistory {
 interface Unscanned {
   owner: string;
   error: string;
+}
+
+/** Where a scan got to, for going on with it. */
+interface Resume {
+  target: string;
+  pageToken: string;
+  /**
+   * Every address a grant to this person can name, from the first page. Sent
+   * back on each continuation so the server looks the delegate up once per
+   * scan, not once per page.
+   */
+  addresses: string[];
+}
+
+interface LookupPage {
+  delegate: DelegateInfo | null;
+  addresses: string[];
+  matches: Match[];
+  scannedUsers: number;
+  skippedSuspended: number;
+  unscanned: Unscanned[];
+  nextPageToken: string | null;
 }
 
 interface Progress {
@@ -145,6 +170,9 @@ export default function DelegationLookup() {
   const [scanState, setScanState] = useState<ScanState>("idle");
   const [failReason, setFailReason] = useState<string | null>(null);
   const [progress, setProgress] = useState<Progress | null>(null);
+  const [resume, setResume] = useState<Resume | null>(null);
+  /** What the scan is waiting for before it tries again. */
+  const [waiting, setWaiting] = useState<string | null>(null);
   const [delegateInfo, setDelegateInfo] = useState<DelegateInfo | null>(null);
   const [matches, setMatches] = useState<Match[]>([]);
   const [history, setHistory] = useState<Record<string, PairHistory>>({});
@@ -169,9 +197,7 @@ export default function DelegationLookup() {
 
   const scanning = scanState === "scanning";
 
-  // Cancel stops the walk between pages; the abort controllers stop the
-  // request in flight.
-  const cancelRef = useRef(false);
+  // Cancel ends the scan, the request in flight included.
   const abortRef = useRef<AbortController | null>(null);
   const historyAbortRef = useRef<AbortController | null>(null);
   // Bumped by every new scan, a tenant switch and unmount. A scan, and the
@@ -187,12 +213,13 @@ export default function DelegationLookup() {
   // with a target from the old one.
   useEffect(() => {
     runSeq.current++;
-    cancelRef.current = true;
     abortRef.current?.abort();
     historyAbortRef.current?.abort();
     setScanState("idle");
     setFailReason(null);
     setProgress(null);
+    setResume(null);
+    setWaiting(null);
     setDelegateInfo(null);
     setMatches([]);
     setHistory({});
@@ -212,7 +239,6 @@ export default function DelegationLookup() {
     const seq = runSeq;
     return () => {
       seq.current++;
-      cancelRef.current = true;
       abortRef.current?.abort();
       historyAbortRef.current?.abort();
     };
@@ -267,13 +293,26 @@ export default function DelegationLookup() {
     }
   };
 
-  const runLookup = async () => {
-    const target = delegate.trim();
+  useLeaveGuard(
+    scanning
+      ? "The lookup is still running. Leave this page and it stops, and what it found so far is lost?"
+      : null
+  );
+
+  /** Look somebody up, or with `from` go on with a lookup that stopped. */
+  const runLookup = async (from: Resume | null = null) => {
+    const target = from?.target ?? delegate.trim();
     if (!target || scanning) return;
+    // Not before the tenant list has loaded: a run with no tenant pinned
+    // goes to whichever tenant the server has active.
+    const pinProblem = tenantPinProblem(tenantId);
+    if (pinProblem) {
+      setMessage({ type: "error", text: pinProblem });
+      return;
+    }
 
     const runId = ++runSeq.current;
     const live = () => runSeq.current === runId;
-    cancelRef.current = false;
     abortRef.current?.abort();
     historyAbortRef.current?.abort();
     const ac = new AbortController();
@@ -283,89 +322,83 @@ export default function DelegationLookup() {
     setScanState("scanning");
     setFailReason(null);
     setMessage(null);
-    setProgress({ scannedUsers: 0, skippedSuspended: 0 });
-    setDelegateInfo(null);
-    setMatches([]);
-    setHistory({});
     setHistoryState("waiting");
     setHistoryIncomplete(false);
-    setUnscanned([]);
-    setShowUnscanned(false);
+    if (!from) {
+      setProgress({ scannedUsers: 0, skippedSuspended: 0 });
+      setResume(null);
+      setDelegateInfo(null);
+      setMatches([]);
+      setHistory({});
+      setUnscanned([]);
+      setShowUnscanned(false);
+    }
 
-    // Every address a grant to this person can name, from the first page.
-    // Sent back on each continuation so the server looks the delegate up
-    // once per scan, not once per page.
-    let addresses: string[] | null = null;
-    let pageToken: string | null = null;
-    const found: Match[] = [];
-    let outcome: Exclude<ScanState, "idle" | "scanning"> = "complete";
+    let next = from;
+    const found: Match[] = from ? [...matches] : [];
+    let failure: string | null = null;
 
     try {
-      while (true) {
-        const qs = new URLSearchParams({ delegate: target });
-        if (pageToken) {
-          qs.set("pageToken", pageToken);
-          if (addresses) qs.set("addresses", addresses.join(","));
-        }
-        const res = await tfetch(
-          `/api/admin/delegation-lookup?${qs.toString()}`,
-          { signal: ac.signal },
-          pinnedTenantId
+      do {
+        const at = next;
+        const reply = await askForStep<LookupPage>(
+          () =>
+            at
+              ? tfetch(
+                  "/api/admin/delegation-lookup",
+                  {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      delegate: at.target,
+                      pageToken: at.pageToken,
+                      addresses: at.addresses,
+                    }),
+                    signal: ac.signal,
+                  },
+                  pinnedTenantId
+                )
+              : tfetch(
+                  `/api/admin/delegation-lookup?${new URLSearchParams({ delegate: target })}`,
+                  { signal: ac.signal },
+                  pinnedTenantId
+                ),
+          { signal: ac.signal, onWait: (note) => live() && setWaiting(note) }
         );
-        const result = await res.json();
         if (!live()) return;
-        if (!result.success) {
-          outcome = "failed";
-          const text = result.error || "Delegation lookup failed";
-          setFailReason(text);
-          setMessage({ type: "error", text });
+        if (!reply.ok) {
+          failure = sentence(reply.error);
           break;
         }
 
-        const data = result.data as {
-          delegate: DelegateInfo | null;
-          addresses?: string[];
-          matches: Match[];
-          scannedUsers: number;
-          skippedSuspended: number;
-          unscanned: Unscanned[];
-          nextPageToken: string | null;
-        };
-        if (data.delegate) setDelegateInfo(data.delegate);
-        if (Array.isArray(data.addresses) && data.addresses.length > 0) {
-          addresses = data.addresses;
-        }
+        const page = reply.data;
+        if (page.delegate) setDelegateInfo(page.delegate);
         setProgress((p) => ({
-          scannedUsers: (p?.scannedUsers ?? 0) + data.scannedUsers,
-          skippedSuspended: (p?.skippedSuspended ?? 0) + data.skippedSuspended,
+          scannedUsers: (p?.scannedUsers ?? 0) + page.scannedUsers,
+          skippedSuspended: (p?.skippedSuspended ?? 0) + page.skippedSuspended,
         }));
-        if (data.matches.length > 0) {
-          found.push(...data.matches);
-          setMatches((prev) => [...prev, ...data.matches]);
+        if (page.matches.length > 0) {
+          found.push(...page.matches);
+          setMatches((prev) => [...prev, ...page.matches]);
         }
-        if (data.unscanned.length > 0) {
-          setUnscanned((prev) => [...prev, ...data.unscanned]);
+        if (page.unscanned.length > 0) {
+          setUnscanned((prev) => [...prev, ...page.unscanned]);
         }
-
-        pageToken = data.nextPageToken;
-        if (!pageToken) break;
-        if (cancelRef.current) {
-          outcome = "cancelled";
-          break;
-        }
-      }
+        next = page.nextPageToken
+          ? { target, pageToken: page.nextPageToken, addresses: page.addresses }
+          : null;
+        setResume(next);
+      } while (next);
     } catch {
-      if (!live()) return;
-      if (ac.signal.aborted && cancelRef.current) {
-        outcome = "cancelled";
-      } else {
-        outcome = "failed";
-        setFailReason("Could not reach the server.");
-        setMessage({ type: "error", text: "Could not reach the server." });
-      }
+      // Cancelled, or the tenant changed: nothing else ends up here.
     }
     if (!live()) return;
-    setScanState(outcome);
+    setWaiting(null);
+    setScanState(failure !== null ? "failed" : ac.signal.aborted ? "cancelled" : "complete");
+    if (failure !== null) {
+      setFailReason(failure);
+      setMessage({ type: "error", text: failure });
+    }
 
     // Local only (audit log + sightings file), so it runs for a cancelled or
     // stopped scan too: whatever was found gets its dates.
@@ -376,10 +409,7 @@ export default function DelegationLookup() {
     await loadHistory(found, pinnedTenantId, runId);
   };
 
-  const cancelLookup = () => {
-    cancelRef.current = true;
-    abortRef.current?.abort();
-  };
+  const cancelLookup = () => abortRef.current?.abort();
 
   const removeDelegate = async (m: Match, reactivated?: string) => {
     if (!delegateInfo) return;
@@ -594,9 +624,20 @@ export default function DelegationLookup() {
                   )}
                   <span>
                     {summaryLine()}
-                    {scanState === "failed" && failReason ? ` (${failReason})` : ""}
+                    {scanState === "failed" && failReason ? ` ${failReason}` : ""}
                   </span>
                 </div>
+              )}
+              {scanning && waiting && (
+                <p className="text-xs text-warning-fg" role="status">
+                  {waiting}
+                </p>
+              )}
+              {!scanning && resume && (
+                <Button variant="outline" size="sm" onClick={() => void runLookup(resume)}>
+                  <PlayCircle />
+                  Check the rest
+                </Button>
               )}
 
               <MoreInfo label="How the dates work">
@@ -604,7 +645,11 @@ export default function DelegationLookup() {
                   Google doesn&apos;t record when a delegate was added. Open
                   Admin knows the exact date for delegations granted through
                   it (from the{" "}
-                  <Link href="/audit-log" className="underline underline-offset-2">
+                  <Link
+                    href="/audit-log"
+                    target="_blank"
+                    className="underline underline-offset-2"
+                  >
                     audit log
                   </Link>
                   ). For everything else it remembers when it first noticed the

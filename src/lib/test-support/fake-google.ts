@@ -45,6 +45,13 @@ export const json = (body: unknown, status = 200) =>
 export const googleError = (status: number, message: string, reason: string) =>
   json({ error: { code: status, message, errors: [{ message, reason }] } }, status);
 
+/** The connection breaks before an answer comes. */
+export const networkError = (code: string): never => {
+  throw Object.assign(new TypeError("fetch failed"), {
+    cause: Object.assign(new Error(code), { code }),
+  });
+};
+
 export class FakeGoogle {
   calls: Call[] = [];
   /** Token grants seen: who was impersonated, with which scopes. */
