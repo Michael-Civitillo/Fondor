@@ -239,9 +239,11 @@ no trailing slash).
 - **Logs.** `docker compose logs app` / the console window / your process
   manager. The app's own audit log is separate and append-only.
 - **Long operations.** Cloudflare returns a `524` if the origin sends nothing
-  for 100 seconds. Open Admin's long jobs (tenant-wide sharing audits, mailbox
-  export) are browser-driven loops of short requests, and the AI audit is
-  bounded at 60 s, so this doesn't bite in practice.
+  for 100 seconds (nginx gives up after 60 by default). Open Admin's long jobs
+  (tenant-wide sharing audits, mailbox export) are browser-driven loops of
+  short requests, one that takes long sends something every 15 seconds until
+  its answer is there, and the AI audit is bounded at 60 s, so this doesn't
+  bite in practice.
 - **Uploads.** Cloudflare caps request bodies (100 MB on Free and Pro). A
   configuration backup is tiny; a **Mailbox import** of a very large export may
   exceed it — run those from the machine itself on `localhost:3000`.
