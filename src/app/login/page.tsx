@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState, Suspense, type CSSProperties } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import Image from "next/image";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -25,8 +25,23 @@ const PASSWORD_ONLY: SsoLoginStatus = {
   passwordLoginEnabled: true,
 };
 
+/**
+ * Go on to the page that was asked for, once signed in: as a page that is
+ * loaded, not one the router moves to.
+ *
+ * The router keeps what it has learnt of the links on a page, for minutes.
+ * Of a link it looked at after the session had ended, that is "this goes to
+ * the sign-in page". Asked to move there after signing in, it answered from
+ * that: no request was made and the sign-in page stayed, however often the
+ * password was given. That is the usual way back in: a tab left open over
+ * lunch, a click, the password. Loading the page forgets all of it, and what
+ * the tab knew of the tenants from before as well.
+ */
+function leaveFor(next: string) {
+  window.location.assign(next);
+}
+
 function LoginInner() {
-  const router = useRouter();
   const params = useSearchParams();
   // Same rules as the single sign-on routes: a `next` that would bounce into
   // an API route or back to this page is dropped to "/".
@@ -69,6 +84,8 @@ function LoginInner() {
     e.preventDefault();
     setSubmitting(true);
     setError(null);
+    // Signed in and on the way: the button stays off until the page is there.
+    let leaving = false;
     try {
       const res = await fetch("/api/auth/login", {
         method: "POST",
@@ -80,11 +97,12 @@ function LoginInner() {
         setError(data.error || "Login failed");
         return;
       }
-      router.replace(next);
+      leaving = true;
+      leaveFor(next);
     } catch {
       setError("Could not reach the server.");
     } finally {
-      setSubmitting(false);
+      if (!leaving) setSubmitting(false);
     }
   }
 

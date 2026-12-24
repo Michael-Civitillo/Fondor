@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { after, before, beforeEach, describe, it, mock } from "node:test";
-import { exportMailboxPage, listExternallySharedFiles, listUsers } from "./admin-sdk";
+import { exportMailboxPage, listExternallySharedFiles, listUsers, withGoogleRetry } from "./admin-sdk";
 import { errorStatusFor } from "./api-errors";
 import { GoogleTimeoutError, isAbortError } from "./google-errors";
 import type { Tenant } from "./tenant-types";
@@ -165,6 +165,48 @@ describe("a call that got no answer in time", () => {
       assert.equal(isAbortError(failure), false);
       assert.equal(errorStatusFor(failure), 504);
       assert.equal(signals.length, 2);
+      // And says how many of its tries were silences: both.
+      assert.equal(failure.times, 2);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it("counts its silences for itself, with one error in the hands of two calls", async () => {
+    // Calls that wait for the same access token are all handed the one error
+    // when it does not come. The second silence of one of them is the first
+    // of another: neither reads the other's count.
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const reads = { retryServerErrors: true };
+      const shared = [new GoogleTimeoutError(15_000), new GoogleTimeoutError(15_000)];
+      const lost = () => Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+      const ended: unknown[] = [];
+      let a = 0;
+      let b = 0;
+      // Silent twice: given up at the second, which is the error they share.
+      void withGoogleRetry(async () => Promise.reject(shared[a++]), reads).catch((e: unknown) => (ended[0] = e));
+      // Lost twice, and then that same error, which is its first silence.
+      void withGoogleRetry(async () => Promise.reject(b++ < 2 ? lost() : shared[1]), reads).catch(
+        (e: unknown) => (ended[1] = e)
+      );
+      // And one whose every try is itself tried twice: what was called has
+      // counted its own, and that is added up.
+      let c = 0;
+      const twice = () => withGoogleRetry(async () => Promise.reject((c++, new GoogleTimeoutError(15_000))), reads);
+      void withGoogleRetry(twice, reads).catch((e: unknown) => (ended[2] = e));
+      for (let i = 0; i < 60 && !(0 in ended && 1 in ended && 2 in ended); i++) {
+        await settle();
+        mock.timers.tick(10_000);
+      }
+      const [one, other, nested] = ended as GoogleTimeoutError[];
+      assert.deepEqual([a, b, one.times, other.times, shared.map((e) => e.times)], [2, 3, 2, 1, [1, 1]]);
+      assert.deepEqual(
+        [one.message, one.code, one instanceof GoogleTimeoutError, one === shared[1]],
+        [shared[1].message, "ETIMEDOUT", true, false]
+      );
+      assert.equal(other, shared[1]);
+      assert.deepEqual([c, nested.times], [4, 4]);
     } finally {
       mock.timers.reset();
     }

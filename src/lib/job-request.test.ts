@@ -407,9 +407,21 @@ describe("a stop for a limit that outlasted the wait", () => {
     assert.equal(waitedOutALimit(await stopOf(...then(offline, 6, limit))), false);
     // At the last four it is.
     assert.equal(waitedOutALimit(await stopOf(...then(offline, 5, limit))), true);
-    // From the first of an unbroken run: one fault in between starts it anew.
-    assert.equal(waitedOutALimit(await stopOf(...then(limit, 6, faulty, limit))), false);
-    assert.equal(waitedOutALimit(await stopOf(...then(limit, 4, faulty, limit))), true);
+    // From the first time Google asked, whatever the tries in between were
+    // told: a fault, a connection that dropped or the server's own "busy"
+    // says nothing of the limit. (Each used to start the count anew: after
+    // four minutes of "slow down" with one such try late in between, the
+    // limit had not been waited for, and an export with nothing in its file
+    // yet was left with "Start export" and the same four minutes.)
+    for (const between of [faulty, offline, busy]) {
+      assert.equal(waitedOutALimit(await stopOf(...then(limit, 7, between, limit))), true);
+      assert.equal(waitedOutALimit(await stopOf(...then(limit, 5, between, limit))), true);
+      assert.equal(waitedOutALimit(await stopOf(limit, ...then(between, 7, limit))), true);
+      // First asked too late for it, with the same in between.
+      assert.equal(waitedOutALimit(await stopOf(...then(between, 6, limit, between, limit))), false);
+      // And it is the limit that has to be the last word.
+      assert.equal(waitedOutALimit(await stopOf(...then(limit, 8, between))), false);
+    }
     // The time the tries themselves took counts, as it does for giving up:
     // told to wait after a hundred seconds each time, it is out of time at
     // the fourth, with seventeen seconds of waits.
@@ -494,8 +506,9 @@ describe("whatever the answers", () => {
     const last = PATIENCE_MS.length;
     const half = PATIENCE_MS.reduce((sum, ms) => sum + ms, 0) / 2;
     let spent = 0;
-    // For how long Google has asked for a pause at every try, since the
-    // first of them. A stop is for a limit when that is half the patience.
+    // For how long Google has been asking for a pause, since the first try
+    // that was told so. A stop is for a limit when its last try was told so
+    // as well, and that is half the patience.
     let paused: number | null = null;
     for (let n = 0; ; n++) {
       const timeIsUp = spent > 6 * 60_000;
@@ -505,13 +518,14 @@ describe("whatever the answers", () => {
       const leftOut = canLook && n > 0 && way(ways, n - 1).pause && n !== last && !timeIsUp;
       const looked = canLook && n > 0 && !leftOut && (n >= 3 || spent >= 10_000);
       spent += way(ways, n).counts;
-      if (way(ways, n).pause !== "Google") paused = null;
-      else paused = paused === null ? 0 : paused + way(ways, n).counts;
+      if (paused !== null) paused += way(ways, n).counts;
+      else if (way(ways, n).pause === "Google") paused = 0;
       const outOfTime = n > 0 && spent > 6 * 60_000;
       // Told to wait at this very try, with tries and time left: it waits.
       const toWait = way(ways, n).pause && n !== last && !outOfTime;
       if (looked && look === "others answered" && !toWait) return `given up after ${n + 1}`;
-      const stopped = `unreachable${paused !== null && paused >= half ? " for a limit" : ""} after ${n + 1}`;
+      const forALimit = way(ways, n).pause === "Google" && paused !== null && paused >= half;
+      const stopped = `unreachable${forALimit ? " for a limit" : ""} after ${n + 1}`;
       if (n === last) return stopped;
       // Out of time: that is the job, unless nobody has been looked at yet.
       if (outOfTime && !leftOut) return stopped;

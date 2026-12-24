@@ -47,16 +47,37 @@ const soon = async () => {
   for (let i = 0; i < 50; i++) await null;
 };
 
+/** An answer, no answer at all, or an answer made for the request's own signal. */
+type Answer = Response | Error | ((signal: AbortSignal | null) => Response);
+
+/**
+ * An answer whose headers come and whose body never ends, until the request
+ * is given up: as a browser's fetch has it, the body then fails.
+ */
+const neverEnding = (status: number) => (signal: AbortSignal | null) =>
+  new Response(
+    new ReadableStream({
+      start(body) {
+        body.enqueue(new TextEncoder().encode('{"error":"'));
+        signal?.addEventListener("abort", () => body.error(new DOMException("Aborted", "AbortError")));
+      },
+    }),
+    { status }
+  );
+
 /** The server: every request waits to be answered, the one asked first is answered first. */
 function server() {
   const asked: string[] = [];
   const signals: Array<AbortSignal | null> = [];
-  const waiting: Array<(res: Response | Error) => void> = [];
+  const waiting: Array<(res: Answer) => void> = [];
   globalThis.fetch = ((url: string, init?: RequestInit) => {
     asked.push(`${init?.method ?? "GET"} ${url}`);
     signals.push(init?.signal ?? null);
     return new Promise<Response>((resolve, reject) => {
-      const answer = (res: Response | Error) => (res instanceof Error ? reject(res) : resolve(res));
+      const answer = (res: Answer) => {
+        if (res instanceof Error) return reject(res);
+        resolve(typeof res === "function" ? res(init?.signal ?? null) : res);
+      };
       waiting.push(answer);
       init?.signal?.addEventListener("abort", () => {
         waiting.splice(waiting.indexOf(answer), 1);
@@ -67,7 +88,7 @@ function server() {
   return {
     asked,
     signals,
-    answers: async (res: Response | Error) => {
+    answers: async (res: Answer) => {
       await soon();
       const answer = waiting.shift();
       assert.ok(answer, `nothing is waiting for an answer (asked so far: ${asked.join(", ") || "nothing"})`);
@@ -80,8 +101,15 @@ function server() {
 const activeIs = (id: string | null) => new Response(JSON.stringify({ tenants: [], activeTenantId: id }));
 const refusal = (error: string, status: number) => new Response(JSON.stringify({ error }), { status });
 const errorPage = () => new Response("<html>Bad gateway</html>", { status: 502 });
-/** What a gateway in between says for itself, in JSON: not the app's refusal, which says why in `error`. */
+/** What a gateway in between says for itself, in JSON. */
 const gatewayError = () => new Response(JSON.stringify({ message: "Endpoint request timed out" }), { status: 504 });
+/** And one that says it in the very shape the app refuses with. */
+const gatewayRefusal = () => refusal("Gateway Timeout", 504);
+/** An error answer to a switch, and the server saying afterwards which tenant it has. */
+const refuses = async (s: ReturnType<typeof server>, answer: Response, on: string | null) => {
+  await s.answers(answer);
+  await s.answers(activeIs(on));
+};
 
 const tenant = (id: string): Tenant => ({
   id,
@@ -172,10 +200,10 @@ describe("the tenant in the address", () => {
     const to = moves();
     const s = server();
     const refused = switchTenant("B", null);
-    await s.answers(refusal("Tenant not found", 404));
+    await refuses(s, refusal("Tenant not found", 404), "A");
     assert.deepEqual(await refused, { ok: false, answered: true, error: "Tenant not found" });
-    // The app's own refusal is its answer: the server is not asked anything more.
-    assert.deepEqual(s.asked, ["POST /api/tenants/B/activate"]);
+    // Asked after a refusal as well: only the server says that it did not switch.
+    assert.deepEqual(s.asked, ["POST /api/tenants/B/activate", "GET /api/tenants"]);
     // No answer, and the server is on another tenant, or cannot be asked either.
     // (An answer that is not the list is not taken for one, whatever is in it.)
     const notTheList = new Response(JSON.stringify({ tenants: [], activeTenantId: "B" }), { status: 500 });
@@ -186,12 +214,12 @@ describe("the tenant in the address", () => {
       assert.deepEqual(await lost, { ok: false, answered: false, error: null });
     }
     // The error of something in between, as a page or as JSON, with the server
-    // on another tenant.
-    for (const answer of [errorPage, gatewayError]) {
+    // on another tenant. What it said for itself is kept when it said it as
+    // the app does.
+    for (const [answer, said] of [[errorPage, null], [gatewayError, null], [gatewayRefusal, "Gateway Timeout"]] as const) {
       const odd = switchTenant("B", null);
-      await s.answers(answer());
-      await s.answers(activeIs("A"));
-      assert.deepEqual(await odd, { ok: false, answered: true, error: null });
+      await refuses(s, answer(), "A");
+      assert.deepEqual(await odd, { ok: false, answered: true, error: said });
     }
     assert.deepEqual([to, t.at(), t.changes], [[], "/tenants?tenant=A", []]);
   });
@@ -242,12 +270,12 @@ describe("a switch chosen by hand", () => {
     assert.deepEqual(await first, { ok: true });
     // And again afterwards, also after one that failed.
     const second = switchTenant("C", null);
-    await s.answers(refusal("The settings could not be written", 500));
+    await refuses(s, refusal("The settings could not be written", 500), "B");
     assert.deepEqual(await second, { ok: false, answered: true, error: "The settings could not be written" });
     const third = switchTenant("C", null);
     await s.answers(new Response("{}"));
     assert.deepEqual(await third, { ok: true });
-    assert.deepEqual(s.asked.slice(1), ["POST /api/tenants/C/activate", "POST /api/tenants/C/activate"]);
+    assert.deepEqual(s.asked.slice(1), ["POST /api/tenants/C/activate", "GET /api/tenants", "POST /api/tenants/C/activate"]);
     assert.deepEqual(to, ["B", "C"]);
   });
 
@@ -255,7 +283,9 @@ describe("a switch chosen by hand", () => {
     // The request arrived, the answer did not: lost on the way, or later than
     // the tab waits. The tab said that the switch had failed, stayed where it
     // was, and was on the other tenant after its next reload.
-    for (const answer of [() => new TypeError("fetch failed"), errorPage, gatewayError]) {
+    // Or an error came in its place, from something in between that had
+    // stopped waiting: a page, or JSON, also in the words the app refuses with.
+    for (const answer of [() => new TypeError("fetch failed"), errorPage, gatewayError, gatewayRefusal]) {
       const t = tab("http://localhost/offboarding?tenant=A");
       setCurrentTenantState("A", null);
       const to = moves();
@@ -299,6 +329,40 @@ describe("a switch chosen by hand", () => {
     assert.deepEqual([await next, to], [{ ok: true }, ["C"]]);
   });
 
+  it("ends when an answer begins and never ends, whichever of the two answers it is", async () => {
+    // The limits are on the whole of an answer, and not on its first line:
+    // with the timer stopped once the headers were there, an error whose
+    // body never came kept both controls off for good.
+    tab("http://localhost/tenants");
+    setCurrentTenantState("A", null);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const to = moves();
+    const s = server();
+    // The error of something in between, and its body stops coming.
+    const hung = switchTenant("B", null);
+    await s.answers(neverEnding(502));
+    mock.timers.tick(19_999);
+    await soon();
+    assert.deepEqual([s.asked, s.signals[0]?.aborted], [["POST /api/tenants/B/activate"], false]);
+    mock.timers.tick(1);
+    await soon();
+    // Given up, and then the server is asked as after any error: it had switched.
+    assert.deepEqual([s.asked[1], s.signals[0]?.aborted], ["GET /api/tenants", true]);
+    await s.answers(activeIs("B"));
+    assert.deepEqual([await hung, to], [{ ok: true }, ["B"]]);
+    // The list that says where the server is, and its body stops coming.
+    const asking = switchTenant("C", null);
+    await s.answers(new TypeError("fetch failed"));
+    await s.answers(neverEnding(200));
+    mock.timers.tick(4_999);
+    await soon();
+    assert.deepEqual([s.signals[3]?.aborted, await switchTenant("A", null)], [false, null]);
+    mock.timers.tick(1);
+    await soon();
+    assert.equal(s.signals[3]?.aborted, true);
+    assert.deepEqual([await asking, to], [{ ok: false, answered: false, error: null }, ["B"]]);
+  });
+
   it("tells the controls when it begins and when it has ended, and the sidebar of one that failed", async () => {
     // Both controls are off while one is under way, and are told when to
     // come back: not told, they stayed off until the page was loaded again.
@@ -312,7 +376,7 @@ describe("a switch chosen by hand", () => {
     watching.push(subscribeSwitchFailure(() => lines.push([switchingTo(), switchFailure()?.error ?? null])));
     const refused = switchTenant("B", null);
     assert.deepEqual(controls, ["B"]);
-    await s.answers(refusal("Tenant not found", 404));
+    await refuses(s, refusal("Tenant not found", 404), "A");
     await refused;
     assert.deepEqual(controls, ["B", null]);
     // The line comes when the controls are back, and not before.
@@ -341,6 +405,9 @@ describe("a switch chosen by hand", () => {
     const refused = switchTenant("B", null);
     assert.equal(switchFailure(), null);
     await s.answers(refusal("Tenant not found", 404));
+    // Not yet: the server is being asked where it is.
+    assert.equal(switchFailure(), null);
+    await s.answers(activeIs("A"));
     assert.deepEqual(switchFailure(), { ok: false, answered: true, error: "Tenant not found" });
     assert.equal(await refused, switchFailure());
     // Gone as the next one begins, and there again when that fails too.
@@ -381,11 +448,14 @@ describe("a switch chosen by hand", () => {
     // After one that failed as well, and with its own failure for an answer.
     const failing = switchTenant("B", null);
     const after = switchTenantInTurn("E", null);
-    await s.answers(refusal("Tenant not found", 404));
+    await refuses(s, refusal("Tenant not found", 404), "D");
     await failing;
-    await s.answers(refusal("Tenant not found", 404));
+    await refuses(s, refusal("Tenant not found", 404), "D");
     assert.deepEqual(await after, { ok: false, answered: true, error: "Tenant not found" });
-    assert.deepEqual(s.asked.slice(2), ["POST /api/tenants/B/activate", "POST /api/tenants/E/activate"]);
+    assert.deepEqual(
+      s.asked.slice(2).filter((asked) => asked.startsWith("POST")),
+      ["POST /api/tenants/B/activate", "POST /api/tenants/E/activate"]
+    );
     // With nothing under way it is the switch itself.
     const alone = switchTenantInTurn("E", null);
     await s.answers(new Response("{}"));
@@ -439,6 +509,14 @@ describe("what the pages do", () => {
     // That one has left the page by then.
     const logout = fs.readFileSync(path.join(src, "components", "logout-button.tsx"), "utf-8");
     assert.match(logout, /router\.replace\("\/login"\);\s+router\.refresh\(\);/);
+  });
+
+  it("the sign-in page goes on by loading the page, not by the router", () => {
+    // The router answers a move from what it has learnt of a link, and of
+    // one it looked at after the session had ended that is "to the sign-in
+    // page": signing in then went nowhere. (scripts/e2e has the real check.)
+    const page = code(path.join(src, "app/login/page.tsx"));
+    assert.deepEqual([/\buseRouter\b/.test(page), /window\.location\.assign\(next\)/.test(page)], [false, true]);
   });
 
   it("no page makes a tenant active, or moves the tab, by itself", () => {

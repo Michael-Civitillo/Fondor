@@ -8,6 +8,7 @@ import {
   notifyTenantsChanged,
   tenantStateGeneration,
   useCurrentTenant,
+  useSwitchFailure,
   useSwitchingTo,
 } from "@/lib/tenant-client";
 import Link from "next/link";
@@ -113,6 +114,20 @@ export default function TenantsPage() {
   const [saving, setSaving] = useState(false);
   // The tenant a switch is going to, begun here or in the sidebar.
   const switchingTo = useSwitchingTo();
+  // A switch that did not go through, whichever control began it: said for as
+  // long as the tab keeps it, which is until the next one begins or the tab
+  // has moved. Kept by this page, the sentence stayed after a second try
+  // from the sidebar had gone through, and said that the tab was still on
+  // the tenant from before.
+  const switchFailed = useSwitchFailure();
+  const switchMessage = !switchFailed
+    ? null
+    : switchFailed.error ||
+      (switchFailed.answered
+        ? "Failed to switch tenant"
+        : // Not "could not reach the server": it may have been reached. It was
+          // not on that tenant when it was asked, and this tab is certainly not.
+          "No answer came back from the server, so this tab is still on the tenant it was on. Try again.");
   const [deleteTarget, setDeleteTarget] = useState<Tenant | null>(null);
   // A failed delete is shown in the dialog that started it.
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -299,12 +314,8 @@ export default function TenantsPage() {
     // the tfetch x-tenant-id header) is for the tenant just activated, and not
     // the one before it, without waiting for a reload.
     const result = await switchTenant(id, state.tenants.find((t) => t.id === id) ?? null);
-    if (!result) return;
-    if (result.ok) setState((prev) => ({ ...prev, activeTenantId: id }));
-    else if (result.answered) setError(result.error ?? "Failed to switch tenant");
-    // Not "could not reach the server": it may have been reached. It is not
-    // on that tenant as far as it could be asked, and this tab certainly not.
-    else setError("No answer came back from the server, so this tab is still on the tenant it was on. Try again.");
+    // One that did not go through is said below, from what the tab keeps of it.
+    if (result?.ok) setState((prev) => ({ ...prev, activeTenantId: id }));
   }
 
   // Always a real check: this runs when a tenant was just saved or when the
@@ -354,7 +365,9 @@ export default function TenantsPage() {
       />
 
       <PageBody width="narrow">
-        <FeedbackAlert message={error ? { type: "error", text: error } : null} />
+        <FeedbackAlert
+          message={error || switchMessage ? { type: "error", text: (error || switchMessage)! } : null}
+        />
 
         <Card>
           <CardHeader>

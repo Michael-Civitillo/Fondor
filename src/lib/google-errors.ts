@@ -102,9 +102,31 @@ export class RequestAbortedError extends Error {
  */
 export class GoogleTimeoutError extends Error {
   readonly code = "ETIMEDOUT";
+  /**
+   * How many tries of the call sat out the limit, this one included. The
+   * retry layer says (withGoogleRetry): it gives up on a call at its second
+   * silence, and also at its first when the tries before that failed in
+   * another way. One, for a call made without it.
+   */
+  times = 1;
   constructor(ms: number, cause?: unknown) {
     super(`Google did not answer within ${Math.round(ms / 1000)} seconds.`, { cause });
     this.name = "GoogleTimeoutError";
+  }
+
+  /**
+   * This error, for a call of which `times` tries sat out the limit. Another
+   * object when that is not what this one says: one error can be in the hands
+   * of several calls at once (they wait for the same access token), and what
+   * is counted for one of them is not to be read by the others.
+   */
+  counted(times: number): GoogleTimeoutError {
+    if (times === this.times) return this;
+    const copy = new GoogleTimeoutError(0, this.cause);
+    copy.message = this.message;
+    copy.stack = this.stack;
+    copy.times = times;
+    return copy;
   }
 }
 
@@ -396,6 +418,8 @@ const OUTAGE_AT = 3;
 
 /** Times running that one thing has to fail by itself before the fault is taken for its own: see readSurely. */
 const OF_ITS_OWN = 4;
+/** Silences that are enough for the same: each lasts a whole time limit. */
+const SAT_OUT_ENOUGH = 2;
 
 /**
  * Read one of many things, telling a fault of its own from Google being away.
@@ -427,14 +451,18 @@ const OF_ITS_OWN = 4;
  * get past the one thing that Google answers that way every time. The limit
  * is then judged as any other fault is.
  *
- * A call that sat out its time limit has done so twice by then, and would
- * take as long each time again: there, once is enough.
+ * A call that has sat out its time limit twice would take as long each time
+ * again: two such silences are enough, in whichever rounds they were. Not
+ * one: a read whose connection dropped twice and that then met a single
+ * silence was named at once, though Gmail served it at the next asking.
  */
 export async function readSurely<T>(
   read: () => Promise<T>,
   other: () => Promise<unknown>,
   opts: { impatient?: boolean } = {}
 ): Promise<T> {
+  // Tries that sat out their time limit, over all the rounds.
+  let satOut = 0;
   for (let alone = 1; ; alone++) {
     try {
       return await read();
@@ -442,7 +470,8 @@ export async function readSurely<T>(
       if (isAbortError(e) || !isPassingFailure(e)) throw e;
       if (isQuotaRefusal(e) && !opts.impatient) throw e;
       if ((await answerTo(other)) !== "answered") throw e;
-      if (e instanceof GoogleTimeoutError || alone >= OF_ITS_OWN) throw new OwnFaultError(e);
+      if (e instanceof GoogleTimeoutError) satOut += e.times;
+      if (satOut >= SAT_OUT_ENOUGH || alone >= OF_ITS_OWN) throw new OwnFaultError(e);
     }
   }
 }
@@ -522,8 +551,11 @@ export async function askAboutEach<T, R>(
   };
 
   const once = await round(items);
-  // One that sat out its time limit has done so twice by now.
-  const satOut = once.filter((f) => f.error instanceof GoogleTimeoutError);
+  // One that sat out its time limit twice would take as long again. (After
+  // a single silence it is asked a second time, like the others.)
+  const satOut = once.filter(
+    (f) => f.error instanceof GoogleTimeoutError && f.error.times >= SAT_OUT_ENOUGH
+  );
   const others = once.filter((f) => !satOut.includes(f)).map((f) => f.item);
   const twice = [...satOut, ...(others.length > 0 ? await round(others) : [])];
   if (twice.length === 0) return unread;

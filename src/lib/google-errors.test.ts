@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { GoogleTimeoutError, isQuotaRefusal, OwnFaultError, readSurely } from "./google-errors";
+import { askAboutEach, GoogleTimeoutError, isQuotaRefusal, OwnFaultError, readSurely } from "./google-errors";
 
 const limit = () => Object.assign(new Error("Rate Limit Exceeded"), { status: 429 });
 const fault = () => Object.assign(new Error("Backend Error"), { status: 503 });
@@ -51,9 +51,23 @@ describe("reading one of many things", () => {
 
   it("takes a fault for the thing's own when it is met four times running, another thing served each time", async () => {
     assert.deepEqual(await outcome(things([fault])), ["its own (503)", 4, 4]);
-    // One that sat out its time limit has been asked twice already.
-    assert.deepEqual(await outcome(things([new GoogleTimeoutError(30_000)])), ["its own (no answer)", 1, 1]);
-    assert.deepEqual(await outcome(things([fault, new GoogleTimeoutError(30_000)])), ["its own (no answer)", 2, 2]);
+  });
+
+  it("takes two silences for the thing's own, and not one", async () => {
+    // What the retry layer says with the error: how many tries of the call
+    // sat out the time limit. One, when the tries before it failed otherwise.
+    const silent = (times: number) => () => Object.assign(new GoogleTimeoutError(30_000), { times });
+    // Twice in one call would take as long each time again: once round.
+    assert.deepEqual(await outcome(things([silent(2)])), ["its own (no answer)", 1, 1]);
+    assert.deepEqual(await outcome(things([fault, silent(2)])), ["its own (no answer)", 2, 2]);
+    // Once is not enough: it is asked again, and served.
+    assert.deepEqual(await outcome(things([silent(1), "x"])), ["x", 2, 1]);
+    // Twice in all is, with a round of something else in between or not.
+    assert.deepEqual(await outcome(things([silent(1)])), ["its own (no answer)", 2, 2]);
+    assert.deepEqual(await outcome(things([silent(1), fault, silent(1)])), ["its own (no answer)", 3, 3]);
+    // And a silence does not shorten the rounds of a fault that follows it.
+    assert.deepEqual(await outcome(things([silent(1), fault])), ["its own (503)", 4, 4]);
+    assert.equal(new GoogleTimeoutError(30_000).times, 1);
   });
 
   it("takes it for Google being away when the other thing is not answered, whichever time", async () => {
@@ -161,5 +175,38 @@ describe("trouble at Google that lets some calls through", () => {
   it("hardly ever blames a thing for it: a limit that was waited out", async () => {
     assert.ok((await blamed(0.9, limit, 20_000, { impatient: true })) <= 2);
     assert.ok((await blamed(0.95, limit, 20_000, { impatient: true })) <= 2);
+  });
+});
+
+describe("asking about each of many accounts", () => {
+  it("asks once more about one that met a single silence, and not about one that sat out its limit twice", async () => {
+    const silent = (times: number) => Object.assign(new GoogleTimeoutError(30_000), { times });
+    const answers: Record<string, unknown[]> = {
+      a: ["A"],
+      once: [silent(1), "ONCE"],
+      twice: [silent(2), "TWICE"],
+    };
+    const asked: string[] = [];
+    const taken: string[] = [];
+    const unread = await askAboutEach(
+      ["a", "once", "twice"],
+      async (item) => {
+        asked.push(item);
+        const list = answers[item];
+        const answer = list.length > 1 ? list.shift() : list[0];
+        if (answer instanceof Error) throw answer;
+        return answer as string;
+      },
+      (item, answer) => taken.push(`${item}=${answer}`),
+      { concurrency: 3, other: async () => "there" }
+    );
+    const times = (item: string) => asked.filter((a) => a === item).length;
+    // "once" was served at the second asking. "twice" would have been, too:
+    // it was not asked, as each asking costs two time limits.
+    assert.deepEqual(taken.sort(), ["a=A", "once=ONCE"]);
+    assert.deepEqual([times("once"), times("twice")], [2, 1]);
+    assert.deepEqual(unread.map((u) => [u.item, (u.error as Error).message]), [
+      ["twice", "Google did not answer within 30 seconds."],
+    ]);
   });
 });

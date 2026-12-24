@@ -206,4 +206,44 @@ describe("a mailbox export over a real connection", () => {
     // Tried once more, and then it is this message: another one is served.
     assert.deepEqual(await ends(asked("c")), ["closed", "closed"]);
   });
+
+  it("does not leave a message for one silence after tries that failed in another way", async () => {
+    // A call is given up at its second silence, and also at its first when
+    // the tries before it were lost or met a fault. That one silence then
+    // counted as two: the message was left out and named, though Gmail
+    // served it at the next asking.
+    const cut: Say = (res) => void res.destroy();
+    const fault: Say = (res) => sayError(res, 500, "Backend Error", "backendError");
+    const silence: Say = () => {};
+    const tries: Array<[string, Say[]]> = [
+      ["the connection lost twice, then silence", [cut, cut, silence]],
+      ["a fault five times, then silence", [fault, fault, fault, fault, fault, silence]],
+    ];
+    for (const [name, first] of tries) {
+      let n = 0;
+      mailbox((res, id) => {
+        if (id !== "c") return sayJson(res, mail(id));
+        const how = first[n++];
+        return how ? how(res, id) : sayJson(res, mail("c"));
+      });
+      const page = await exportMailboxPage(tenant, USER, { pendingIds: ["c"], served: "a" });
+      assert.deepEqual(
+        [page.messages.map((m) => m.id), page.skipped, asked("c").length, asked("a").length],
+        [["c"], [], first.length + 1, 1],
+        name
+      );
+    }
+    // Two silences are the message's own, in whichever rounds they were:
+    // here one in each, after a lost connection.
+    let n = 0;
+    mailbox((res, id) => {
+      if (id !== "c") return sayJson(res, mail(id));
+      return n++ % 2 === 0 ? cut(res, id) : silence(res, id);
+    });
+    const page = await exportMailboxPage(tenant, USER, { pendingIds: ["c"], served: "a" });
+    assert.deepEqual(
+      [page.skipped, asked("c").length, asked("a").length],
+      [[{ id: "c", error: "Google did not answer within 45 seconds." }], 4, 2]
+    );
+  });
 });

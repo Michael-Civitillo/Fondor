@@ -76,9 +76,10 @@ export type JobReply<T> =
        */
       stop: null | "signed-out" | "unreachable";
       /**
-       * With "unreachable": Google itself asked for a pause, at every try
-       * to the last one and for at least half of all the time there is to
-       * wait. A limit has then been waited for as long as it makes sense to.
+       * With "unreachable": Google itself asked for a pause at the last
+       * try, and had first asked at least half of all the time there is to
+       * wait before. A limit has then been waited for as long as it makes
+       * sense to.
        */
       limited?: true;
     };
@@ -166,9 +167,14 @@ export async function askForStep<T>(
   let limited = false;
   // And it was Google that asked, not the server for itself (see errorResponse).
   let byGoogle = false;
-  // For how long Google has asked at every try, from the first of them: the
-  // waits and the tries themselves, counted as `spent` counts them. Null
-  // when the last try was told something else, or nothing.
+  // For how long Google has been asking for a pause: from the first try that
+  // was told so, over the waits and the tries since, counted as `spent`
+  // counts them. Whatever those tries were told: a connection that dropped
+  // in between, a fault, or the server's own "busy" says nothing of the
+  // limit, and an answer ends the step. (Set back at each of those, a limit
+  // that had been waited for through four minutes and nine tries counted as
+  // not waited for when one try in between got no answer.) Null until Google
+  // has asked.
   let pausedFor: number | null = null;
   const waitedOutAfter = patience.reduce((sum, ms) => sum + ms, 0) / 2;
   // The look at the others was left out before this try, as it was asked to wait.
@@ -239,7 +245,8 @@ export async function askForStep<T>(
     failedAt = Date.now();
     const took = Math.min(failedAt - sentAt, ONE_TRY_MS);
     spent += took;
-    pausedFor = !byGoogle ? null : pausedFor === null ? 0 : pausedFor + took;
+    if (pausedFor !== null) pausedFor += took;
+    else if (byGoogle) pausedFor = 0;
     const tooLong = tries > 0 && spent > GIVE_UP_AFTER_MS;
     // Told to wait just now: then it waits, while there is patience and time
     // for it. What the look before this try found was about the tries before.
@@ -257,12 +264,13 @@ export async function askForStep<T>(
     // before it, and that one decides between giving up the step and the job.
     if (tooLong && unlooked && tries < patience.length) closing = true;
     else if (tries >= patience.length || tooLong) {
-      // A limit that was waited out, and not one that was only the last
-      // word: after four minutes of a server that could not be reached, a
-      // single "slow down" from Google has been waited for by nobody. Taken
-      // for waited out, it had the export carry on at once and leave out
-      // what Google refused for it.
-      const waitedOut = pausedFor !== null && pausedFor >= waitedOutAfter;
+      // A limit that was waited out: Google asks for a pause now, and first
+      // asked half of all the patience ago, or longer. Not one that was only
+      // the last word: after four minutes of a server that could not be
+      // reached, a single "slow down" from Google has been waited for by
+      // nobody. Taken for waited out, it had the export carry on at once and
+      // leave out what Google refused for it.
+      const waitedOut = byGoogle && pausedFor !== null && pausedFor >= waitedOutAfter;
       return { ok: false, error, stop: "unreachable", ...(waitedOut ? { limited: true as const } : {}) };
     }
     const ms = patience[tries];

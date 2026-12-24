@@ -6085,6 +6085,8 @@ export async function withGoogleRetry<T>(
   const retries = opts.retries ?? 5;
   let attempt = 0;
   let unanswered = 0;
+  // Of those, the tries that sat out their whole time limit.
+  let satOut = 0;
   // A try before the last one may have been carried out (see noteEarlierTry).
   let maybeDone = false;
   while (true) {
@@ -6094,12 +6096,17 @@ export async function withGoogleRetry<T>(
     if (opts.signal?.aborted) throw new RequestAbortedError();
     try {
       return await fn();
-    } catch (e) {
+    } catch (thrown) {
       // A cancellation is not a transient Google failure: never retry it, and
       // never sleep out a backoff for a caller that is already gone.
       if (opts.signal?.aborted) throw new RequestAbortedError();
-      if (isAbortError(e)) throw e;
+      if (isAbortError(thrown)) throw thrown;
       attempt++;
+      // Said with the error, for whoever weighs one silence against two (see
+      // readSurely): this may be thrown after a single one. Added up, as what
+      // was called may have counted its own.
+      if (thrown instanceof GoogleTimeoutError) satOut += thrown.times;
+      const e = thrown instanceof GoogleTimeoutError ? thrown.counted(satOut) : thrown;
       if (maybeDone) noteEarlierTry(e);
       maybeDone ||= judgeFailure(e).applied === "unknown";
       const kind = retryKindOf(e, opts);

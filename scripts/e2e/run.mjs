@@ -1439,6 +1439,21 @@ try {
   await switchLine.waitFor({ timeout: 15_000 }).catch(() => {});
   eq("one that never arrived says so, and the tab is where it was", [await switchLine.innerText().catch(() => null), await tenantButton.getAttribute("aria-label"), await serverIsOn()], ["No answer from the server — still on the previous tenant here. Try again.", "Active tenant: Ordinary. Click to switch.", ordinaryId]);
   await page.unroute("**/api/tenants/*/activate");
+  // Begun in the list of tenants, the page says it too: for as long as it is
+  // true, which a second try from the sidebar ends.
+  await page.goto(`${BASE}/tenants`);
+  await page.getByRole("button", { name: "Switch to Example Corp" }).waitFor();
+  await page.route("**/api/tenants/*/activate", (route) => route.abort());
+  await page.getByRole("button", { name: "Switch to Example Corp" }).click();
+  const noAnswerBanner = page.locator("main [data-slot=alert]").filter({ hasText: "No answer came back from the server" });
+  await noAnswerBanner.waitFor({ timeout: 15_000 }).catch(() => {});
+  eq("begun in the list of tenants, the page says so as well", [await noAnswerBanner.count(), await switchLine.count()], [1, 1]);
+  await page.unroute("**/api/tenants/*/activate");
+  await chooseTenant("Example Corp");
+  await page.getByRole("button", { name: /^Active tenant: Example Corp/ }).waitFor({ timeout: 15_000 }).catch(() => {});
+  eq("and no longer once a second try from the sidebar has gone through", [await tenantButton.getAttribute("aria-label"), await noAnswerBanner.count(), await switchLine.count()], ["Active tenant: Example Corp. Click to switch.", 0, 0]);
+  await chooseTenant("Ordinary");
+  await page.getByRole("button", { name: /^Active tenant: Ordinary/ }).waitFor({ timeout: 15_000 });
   // Begun in the list of tenants, and refused once a link has been followed.
   await page.goto(`${BASE}/tenants`);
   await page.getByRole("button", { name: "Switch to Example Corp" }).waitFor();
@@ -1509,6 +1524,25 @@ try {
   await page.unroute("**/api/tenants/key-info");
   await page.goto(`${BASE}/`);
   await pill.filter({ hasText: /15 of 15 permissions/ }).waitFor({ timeout: 30_000 });
+
+  // The usual way back in: a tab left open, a click, the password. The router
+  // remembers of a link it looked at after the session had ended that it
+  // goes to the sign-in page, and answered the move after signing in from
+  // that: the sign-in page stayed, however often the password was given.
+  console.log("\nSigning in again after the session has ended");
+  await page.goto(`${BASE}/tenants`);
+  await page.waitForLoadState("networkidle");
+  await page.context().clearCookies();
+  await page.locator('nav a[href="/groups"]').first().click();
+  await page.waitForURL(/\/login\?/, { timeout: 15_000 }).catch(() => {});
+  const whereNow = () => new URL(page.url()).pathname + new URL(page.url()).search;
+  eq("a link followed after the session has ended leads to the sign-in page, for that link", whereNow(), "/login?next=%2Fgroups");
+  await page.locator("#password").fill(PASSWORD);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.waitForURL(`${BASE}/groups`, { timeout: 15_000 }).catch(() => {});
+  eq("and signing in there goes on to the page that was asked for", whereNow(), "/groups");
+  await page.getByRole("button", { name: /^Active tenant/ }).waitFor({ timeout: 15_000 }).catch(() => {});
+  eq("with the tenant the server has", await page.getByRole("button", { name: /^Active tenant/ }).getAttribute("aria-label").catch(() => null), "Active tenant: Example Corp. Click to switch.");
 
   console.log("\nBrowser console");
   eq("no errors logged by the page", consoleErrors.filter((e) => !/502|499|Failed to load resource/.test(e)), []);

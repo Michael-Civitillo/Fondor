@@ -119,7 +119,6 @@ function tellSwitching() {
   for (const fn of switchingListeners) fn();
 }
 
-/** The tenant a switch chosen by hand is going to, until the server has answered. */
 /** Told when a switch begins and when it has ended: a control is off in between. */
 export function subscribeSwitching(fn: () => void): () => void {
   switchingListeners.add(fn);
@@ -128,7 +127,7 @@ export function subscribeSwitching(fn: () => void): () => void {
   };
 }
 
-/** Where the switch under way is going. Null with none. */
+/** The tenant a switch chosen by hand is going to, until it has ended. Null with none under way. */
 export function switchingTo(): string | null {
   return _switching?.to ?? null;
 }
@@ -140,10 +139,11 @@ export function useSwitchingTo(): string | null {
 export type SwitchResult =
   | { ok: true }
   /**
-   * `answered`: something answered, and with `error` it was the app itself,
-   * saying why it refused. Otherwise no answer came. The tab is where it was
-   * either way, and so was the server when it was last asked; whether a
-   * request that got no answer is still going to arrive is not known.
+   * `answered`: something answered with an error, and `error` is what it
+   * said for itself, if anything. Otherwise no answer came. The tab is where
+   * it was either way, and the server was not on the chosen tenant when it
+   * was asked afterwards; whether a request that got no answer is still
+   * going to arrive is not known.
    */
   | { ok: false; answered: boolean; error: string | null };
 export type SwitchFailure = Extract<SwitchResult, { ok: false }>;
@@ -243,24 +243,23 @@ async function makeSwitch(id: string, tenant: Tenant | null): Promise<SwitchResu
     } catch {
       // No answer: it never came, or not within the limit.
     }
+    // What a refusal says for itself, when it does: the tenant is gone, the
+    // session has ended. Read within the same limit, body and all.
+    let said: string | null = null;
     if (res && !res.ok) {
-      // The app's own refusal says why, as JSON: the tenant is gone, the
-      // session ended. Anything else is from something in between, whatever
-      // it is written in (a gateway's `{"message": …}` as much as a page).
       const data = await res.json().catch(() => null);
-      if (typeof data?.error === "string") {
-        failure = { ok: false, answered: true, error: data.error };
-        return failure;
-      }
+      if (typeof data?.error === "string") said = data.error;
     }
     clearTimeout(timer);
-    // No answer is not a refusal, and neither is the error page of something
-    // in between. The request may have arrived all the same, and the server
-    // switched: the tab then said that the switch had failed, and was on the
-    // other tenant after its next reload. So the server is asked which one
-    // it has.
+    // Only "yes" says that the server switched, and only the server says
+    // that it did not. No answer is not a refusal: the request may have
+    // arrived. Neither is an error, whoever wrote it and in whatever words:
+    // a gateway that gave up waiting says `{"error": "Gateway Timeout"}` as
+    // the app says `{"error": "Tenant not found"}`. Taken for a refusal, it
+    // had the tab say that the switch had failed, and be on the other
+    // tenant after its next reload. So the server is asked which one it has.
     if (!res?.ok && (await askActiveTenant()) !== id) {
-      failure = { ok: false, answered: res !== null, error: null };
+      failure = { ok: false, answered: res !== null, error: said };
       return failure;
     }
     setCurrentTenantState(id, tenant);
