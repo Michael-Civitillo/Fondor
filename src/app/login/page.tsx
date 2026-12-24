@@ -36,9 +36,13 @@ const PASSWORD_ONLY: SsoLoginStatus = {
  * password was given. That is the usual way back in: a tab left open over
  * lunch, a click, the password. Loading the page forgets all of it, and what
  * the tab knew of the tenants from before as well.
+ *
+ * In the place of this page, as the router's move was: Back from there leads
+ * to where the link was followed, and not to a sign-in form for somebody who
+ * is signed in.
  */
 function leaveFor(next: string) {
-  window.location.assign(next);
+  window.location.replace(next);
 }
 
 function LoginInner() {

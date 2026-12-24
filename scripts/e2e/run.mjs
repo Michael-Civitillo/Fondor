@@ -1543,6 +1543,9 @@ try {
   eq("and signing in there goes on to the page that was asked for", whereNow(), "/groups");
   await page.getByRole("button", { name: /^Active tenant/ }).waitFor({ timeout: 15_000 }).catch(() => {});
   eq("with the tenant the server has", await page.getByRole("button", { name: /^Active tenant/ }).getAttribute("aria-label").catch(() => null), "Active tenant: Example Corp. Click to switch.");
+  await page.goBack();
+  await page.waitForURL(`${BASE}/tenants`, { timeout: 15_000 }).catch(() => {});
+  eq("and Back from there leads to where the link was followed, not to the sign-in form", whereNow(), "/tenants");
 
   console.log("\nBrowser console");
   eq("no errors logged by the page", consoleErrors.filter((e) => !/502|499|Failed to load resource/.test(e)), []);

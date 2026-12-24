@@ -516,7 +516,8 @@ describe("what the pages do", () => {
     // one it looked at after the session had ended that is "to the sign-in
     // page": signing in then went nowhere. (scripts/e2e has the real check.)
     const page = code(path.join(src, "app/login/page.tsx"));
-    assert.deepEqual([/\buseRouter\b/.test(page), /window\.location\.assign\(next\)/.test(page)], [false, true]);
+    // In this page's place: Back from there is not the sign-in form again.
+    assert.deepEqual([/\buseRouter\b/.test(page), /window\.location\.replace\(next\)/.test(page)], [false, true]);
   });
 
   it("no page makes a tenant active, or moves the tab, by itself", () => {
