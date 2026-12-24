@@ -570,8 +570,10 @@ export default function DriveTransfer() {
     let stoppedBy: string | null = null;
     // Waits in a row for the same place in the walk.
     let waits = 0;
-    // Carrying on by hand: what Drive kept failing on is tried once more, and
-    // listed if it fails again, where it would otherwise stop here again.
+    // Carrying on by hand, after whatever stopped the run: what Drive kept
+    // failing on is tried once more, and listed if it fails again, where it
+    // would otherwise stop here again. Said with the first request of such a
+    // run, and with every try of that request.
     let impatient = Boolean(resume);
 
     try {

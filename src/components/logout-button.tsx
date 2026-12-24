@@ -23,6 +23,9 @@ export function LogoutButton({ className }: { className?: string }) {
       () => false
     );
     if (done) {
+      // To the sign-in page first, and only then anew: a refresh of the page
+      // that is being left would write its address back as the router knows
+      // it, with a tenant that the tab has moved on from (clearAddressTenant).
       router.replace("/login");
       router.refresh();
     } else {

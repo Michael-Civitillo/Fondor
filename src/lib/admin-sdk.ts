@@ -303,36 +303,75 @@ const TOKEN_TIMEOUT_MS = 15_000;
  * which takes minutes on an office line with others being fetched beside it.
  */
 const LIMIT_ON_SILENCE = { limitOnSilence: true } as const;
+/**
+ * The same call, made only to see whether Google serves it: once the answer
+ * has begun, the rest is not read. It is the call itself, and costs Google
+ * what the call costs, so one may be compared with the other (see readSurely).
+ */
+const BEGUN_IS_ENOUGH = { limitOnSilence: true, begunIsEnough: true } as const;
 
 type GoogleRequest = NonNullable<Parameters<JWT["transporter"]["request"]>[0]>;
 
-/** Send a request and read its JSON answer as it comes in, calling `heard` at every piece. */
-async function readAsItComes<R extends { data: unknown }>(
+/**
+ * Send a request and read its answer as it comes in, calling `heard` at every
+ * piece. With `begunIsEnough`, an answer that is not a refusal is left as soon
+ * as it has begun.
+ *
+ * Through the client's own hook for sending, so that it is the client that
+ * takes the answer apart afterwards, as it does for any call. Asked for a
+ * stream itself, it does not: its error for a refusal then has the status and
+ * none of what Google said. Every refused request used to be sent a second
+ * time for that, the usual way. That one was not read as it came, so a large
+ * message that Google served at the second sending had the time limit on the
+ * whole of it, and a mailbox that was told to slow down was asked twice as
+ * often as it was meant to be.
+ */
+function readAsItComes<R>(
   send: (opts: GoogleRequest) => Promise<R>,
   opts: GoogleRequest,
-  heard: () => void
+  heard: () => void,
+  begunIsEnough: boolean
 ): Promise<R> {
-  let res: R;
-  try {
-    res = await send({ ...opts, responseType: "stream" });
-  } catch (e) {
-    // The client takes a refusal apart only when it is read the usual way.
-    if (httpStatusOf(e) === null) throw e;
-    // A new request: the time the refusal took is not counted against it.
+  const adapter: NonNullable<GoogleRequest["adapter"]> = async (prepared, sendAsUsual) => {
+    const res = await sendAsUsual({ ...prepared, responseType: "stream" });
+    // What was asked for, by whoever asked: not a stream.
+    res.config = prepared;
     heard();
-    return send(opts);
-  }
-  heard();
-  let pieces: Uint8Array[] = [];
-  for await (const piece of res.data as AsyncIterable<Uint8Array>) {
-    heard();
-    pieces.push(piece);
-  }
-  // Tens of megabytes for one message: each copy is let go before the next.
-  const whole = Buffer.concat(pieces);
-  pieces = [];
-  res.data = JSON.parse(whole.toString("utf-8"));
-  return res;
+    const body = res.data as unknown as
+      | (AsyncIterable<Uint8Array> & { cancel?: () => Promise<void> })
+      | null;
+    if (begunIsEnough && res.ok) {
+      await body?.cancel?.().catch(() => {});
+      res.data = {} as typeof res.data;
+      return res;
+    }
+    let pieces: Uint8Array[] = [];
+    for await (const piece of body ?? []) {
+      heard();
+      pieces.push(piece);
+    }
+    // Tens of megabytes for one message: each copy is let go before the next.
+    const whole = Buffer.concat(pieces);
+    pieces = [];
+    const text = whole.toString("utf-8");
+    let data: unknown = text;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      // A refusal may be anything. What Google served has to be whole: one
+      // that is not was cut short on the way, and is asked for again like any
+      // other answer that got lost. (It used to count against the message,
+      // which was left out of the export at the first such answer.)
+      if (res.ok) {
+        throw Object.assign(new Error("Google's answer was cut short on the way."), {
+          code: "ERR_STREAM_PREMATURE_CLOSE",
+        });
+      }
+    }
+    res.data = data as typeof res.data;
+    return res;
+  };
+  return send({ ...opts, adapter });
 }
 
 function withPromptTimeouts(auth: JWT): JWT {
@@ -362,7 +401,9 @@ function withPromptTimeouts(auth: JWT): JWT {
     upstream?.addEventListener("abort", onUpstreamAbort, { once: true });
     try {
       const sent = { ...opts, timeout: undefined, signal: controller.signal };
-      return await ("limitOnSilence" in opts ? readAsItComes(send, sent, heard) : send(sent));
+      return await ("limitOnSilence" in opts
+        ? readAsItComes(send, sent, heard, "begunIsEnough" in opts)
+        : send(sent));
     } catch (e) {
       // The client's own error for this is the one it gives for a cancelled
       // call. Which of the two it was is only known here.
@@ -5159,8 +5200,8 @@ export async function transferDriveFoldersOwnership(
      * The operator has seen the transfer stop, and carries on: what is still
      * set aside is tried once more, and what has had its tries is reported,
      * however many there are. See TRANSFER_ASIDE_ALONE. A folder whose
-     * listing is still refused for a limit, while others are listed, is
-     * reported as one Drive won't open.
+     * listing is still refused for a limit, while another is listed each
+     * time, is reported as one Drive won't open: see readSurely.
      */
     impatient?: boolean;
   } = {}
@@ -5445,7 +5486,9 @@ export async function transferDriveFoldersOwnership(
     try {
       listRes = await readSurely(
         () => listPage(q, pageSize, local.current!.pageToken ?? undefined),
-        (atOnce) => listPage("'root' in parents and trashed = false", 1, undefined, atOnce),
+        // As much of another folder, asked a single time: what costs less
+        // may be answered where this is not.
+        () => listPage("'root' in parents and trashed = false", pageSize, undefined, true),
         { impatient: opts.impatient }
       );
     } catch (e) {
@@ -6094,11 +6137,19 @@ export async function exportMailboxPage(
     /** The route's `request.signal`: stop fetching once the caller is gone. */
     signal?: AbortSignal;
     /**
-     * The export stopped after waiting for as long as it waits, and the
-     * operator carries on. A message that is still refused for a limit, while
-     * others are served, is left out and named: see readSurely.
+     * The export stopped for a limit, after waiting for as long as it waits,
+     * and the operator carries on: said with every request from then until
+     * one is answered. A message that is still refused for the limit, while
+     * another is served, is left out and named: see readSurely.
      */
     impatient?: boolean;
+    /**
+     * A message that Gmail served earlier in this export, to compare one that
+     * fails with. Which messages there are to ask about is otherwise only
+     * known from this request, and one that asks for a single message knows
+     * of none.
+     */
+    served?: string;
   } = {}
 ): Promise<MailboxExportPage> {
   if (!isValidEmail(userEmail)) {
@@ -6163,61 +6214,91 @@ export async function exportMailboxPage(
   let aborted = false;
   let failure: unknown = null;
 
-  /** `atOnce`: asked a single time, with nothing tried again. */
-  const retry = (atOnce = false) => ({
-    retryServerErrors: true,
-    signal: opts.signal,
-    ...(atOnce ? { retries: 0 } : {}),
-  });
-  const fetchRaw = (id: string, fields?: string, atOnce = false) =>
+  const retry = { retryServerErrors: true, signal: opts.signal };
+  const fetchRaw = (id: string) =>
     withGoogleRetry(
       () =>
         gmail.users.messages.get(
-          { userId: "me", id, format: "raw", ...(fields ? { fields } : {}) },
+          { userId: "me", id, format: "raw" },
           { timeout: MAILBOX_SILENCE_MS, signal: opts.signal, ...LIMIT_ON_SILENCE }
         ),
-      retry(atOnce)
+      retry
     );
+  /** Messages whose fetch has failed in this request: nothing to compare another with. */
   const inTrouble = new Set<string>();
   /**
-   * The same question about other messages, without having them sent. In a
-   * mailbox with no other message, about `id` itself, without what is in it.
-   * `atOnce`: about one message, a single time (see readSurely). Which
-   * messages there are is not part of the question, and is asked as usual.
+   * Whether Gmail serves another message of this mailbox right now. Asked a
+   * single time, and for the whole message, as `id` was: what costs less may
+   * be answered where that is not. It is left once the answer has begun.
+   *
+   * Of a message that was served before, in this request or earlier in the
+   * export, one such look decides: if that is not served now, Gmail is not
+   * serving. Failing that, up to three of the newest in the mailbox are
+   * looked at, since nothing is known about them. One that is refused (it is
+   * gone, say) shows nothing either way, and the next is asked. In a mailbox
+   * with no other message, `id` itself is asked about, without what is in it.
    */
-  const askForOthers = async (id: string, atOnce = false) => {
-    let others = ids.filter((_, i) => messages[i]);
-    if (others.length === 0) {
-      const list = await withGoogleRetry(
-        () =>
-          gmail.users.messages.list(
-            { userId: "me", maxResults: 10, includeSpamTrash: opts.includeSpamTrash ?? false },
-            { timeout: MAILBOX_API_TIMEOUT_MS, signal: opts.signal }
-          ),
-        retry()
-      );
-      others = (list.data.messages || []).flatMap((m) => (m.id && !inTrouble.has(m.id) ? [m.id] : []));
-    }
-    if (others.length === 0) {
-      // That the list was answered says nothing about messages being served.
-      return withGoogleRetry(
-        () =>
-          gmail.users.messages.get(
-            { userId: "me", id, format: "minimal", fields: "id" },
-            { timeout: MAILBOX_API_TIMEOUT_MS, signal: opts.signal }
-          ),
-        retry(atOnce)
-      );
-    }
-    let fault: unknown = null;
-    for (const other of others.slice(0, atOnce ? 1 : 3)) {
+  const askForAnother = async (id: string): Promise<void> => {
+    inTrouble.add(id);
+    /** The first refusal met: what is thrown when nothing at all is served. */
+    let refusal: unknown = null;
+    /** Served, refused, or (thrown as it is, at the end) not answered at all. */
+    const look = async (
+      ask: () => Promise<unknown>
+    ): Promise<"served" | "refused" | { unanswered: unknown }> => {
       try {
-        return await fetchRaw(other, "id", atOnce);
+        await withGoogleRetry(ask, { ...retry, retries: 0 });
+        return "served";
       } catch (e) {
-        fault = e;
+        if (isAbortError(e)) throw e;
+        if (isPassingFailure(e)) return { unanswered: e };
+        refusal ??= e;
+        return "refused";
       }
+    };
+    const begun = (other: string) => () =>
+      gmail.users.messages.get(
+        { userId: "me", id: other, format: "raw" },
+        { timeout: MAILBOX_SILENCE_MS, signal: opts.signal, ...BEGUN_IS_ENOUGH }
+      );
+
+    const known = ids.filter((_, i) => messages[i]).slice(0, 2);
+    if (opts.served) known.push(opts.served);
+    for (const other of known) {
+      if (inTrouble.has(other)) continue;
+      const found = await look(begun(other));
+      if (found === "served") return;
+      if (found !== "refused") throw found.unanswered;
     }
-    throw fault;
+
+    // Which messages there are is not the question, and is asked as usual.
+    const list = await withGoogleRetry(
+      () =>
+        gmail.users.messages.list(
+          { userId: "me", maxResults: 10, includeSpamTrash: opts.includeSpamTrash ?? false },
+          { timeout: MAILBOX_API_TIMEOUT_MS, signal: opts.signal }
+        ),
+      retry
+    );
+    const newest = (list.data.messages || []).flatMap((m) =>
+      m.id && !inTrouble.has(m.id) ? [m.id] : []
+    );
+    let unanswered: unknown = null;
+    for (const other of newest.slice(0, 3)) {
+      const found = await look(begun(other));
+      if (found === "served") return;
+      if (found !== "refused") unanswered ??= found.unanswered;
+    }
+    if (unanswered !== null) throw unanswered;
+
+    const itself = await look(() =>
+      gmail.users.messages.get(
+        { userId: "me", id, format: "minimal", fields: "id" },
+        { timeout: MAILBOX_API_TIMEOUT_MS, signal: opts.signal }
+      )
+    );
+    if (itself === "served") return;
+    throw itself === "refused" ? refusal : itself.unanswered;
   };
 
   const startedAt = Date.now();
@@ -6241,10 +6322,7 @@ export async function exportMailboxPage(
       try {
         const r = await readSurely(
           () => fetchRaw(id),
-          (atOnce) => {
-            inTrouble.add(id);
-            return askForOthers(id, atOnce);
-          },
+          () => askForAnother(id),
           { impatient: opts.impatient }
         );
         // A message with no raw body (e.g. a Chat / structured item) can't be

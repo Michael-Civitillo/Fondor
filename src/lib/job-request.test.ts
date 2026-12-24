@@ -3,7 +3,7 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
-import { askForStep, Others, PATIENCE_MS, SIGNED_OUT } from "./job-request";
+import { askForStep, Others, PATIENCE_MS, SIGNED_OUT, waitedOutALimit } from "./job-request";
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const settle = async () => {
@@ -35,6 +35,22 @@ async function run(
   }
   await settle();
   return { reply: done ? await reply.catch((e) => e as Error) : null, sent: () => sent, notes, seconds: took / 1000 };
+}
+/** Several steps of one job at the same time, each against its own answers. */
+async function together(steps: Step[][], opts: Partial<Parameters<typeof askForStep>[1]>) {
+  let left = steps.length;
+  const replies = steps.map((mine) => {
+    let sent = 0;
+    return askForStep<string>(async () => mine[Math.min(sent++, mine.length - 1)](), {
+      signal: new AbortController().signal,
+      ...opts,
+    }).finally(() => left--);
+  });
+  for (let took = 0; left > 0 && took <= 30 * 60_000; took += 100) {
+    await settle();
+    if (left > 0) mock.timers.tick(100);
+  }
+  return Promise.all(replies);
 }
 const fine: Step = () => json({ success: true, data: "x" });
 const offline: Step = () => Promise.reject(new TypeError("Failed to fetch"));
@@ -168,7 +184,49 @@ describe("a step that is never answered, among others that have nothing to do wi
     assert.equal(never.sent(), PATIENCE_MS.length + 1);
     // And for everybody: that stops the job.
     const all = await run([limit], { others: new Others(), askOther: async () => limit() });
-    assert.deepEqual(all.reply, { ok: false, error: "Rate Limit Exceeded", stop: "unreachable" });
+    assert.deepEqual(all.reply, { ok: false, error: "Rate Limit Exceeded", stop: "unreachable", limited: true });
+  });
+
+  it("is not given up on at the try that is told to wait, whatever the look before it found", async () => {
+    // Three faults, the others answered, and then Google asks for a pause:
+    // the look was about the faults. It used to be given up on there and then.
+    const limit: Step = () => json({ success: false, error: "Rate Limit Exceeded", retry: true, limited: true }, 502);
+    const askOther = async () => fine();
+    const lifted = await run([faulty, faulty, faulty, limit, fine], { others: new Others(), askOther });
+    assert.deepEqual([lifted.reply, lifted.sent()], [{ ok: true, data: "x" }, 5]);
+    // The same after one fault that took the server ten seconds.
+    const slowFault: Step = () => new Promise((resolve) => setTimeout(() => resolve(faulty() as Response), 12_000));
+    const after = await run([slowFault, limit, fine], { others: new Others(), askOther });
+    assert.deepEqual([after.reply, after.sent()], [{ ok: true, data: "x" }, 3]);
+    // Never lifted: waited for to the end of the patience, and only then given up.
+    const never = await run([faulty, faulty, faulty, limit], { others: new Others(), askOther });
+    assert.deepEqual(
+      [never.reply, never.sent()],
+      [{ ok: false, error: "Rate Limit Exceeded", stop: null, givenUp: true }, PATIENCE_MS.length + 1]
+    );
+    // A fault again after the pause is the step's own, with the others answered.
+    const again = await run([faulty, faulty, faulty, limit, faulty], { others: new Others(), askOther });
+    assert.deepEqual([again.reply, again.sent()], [GIVEN_UP, 6]);
+  });
+
+  it("gives up on no more in a row than it may, also with steps side by side", async () => {
+    // All four have had their look by the time the first is given up on.
+    const others = new Others(3);
+    const replies = await together([[faulty], [faulty], [faulty], [faulty]], { others, askOther: async () => fine() });
+    const unreachable = { ok: false, error: "Backend Error", stop: "unreachable" };
+    assert.deepEqual(replies, [GIVEN_UP, GIVEN_UP, GIVEN_UP, unreachable]);
+    assert.equal(others.givenUp, 3);
+  });
+
+  it("takes one look that was answered for all the steps that failed before it", async () => {
+    // The second fails a little later each time, and has its look after the first.
+    let asked = 0;
+    const later: Step = () => new Promise((resolve) => setTimeout(() => resolve(faulty() as Response), 300));
+    const replies = await together([[faulty], [later]], {
+      others: new Others(),
+      askOther: async () => (asked++, fine()),
+    });
+    assert.deepEqual([replies, asked], [[GIVEN_UP, GIVEN_UP], 1]);
   });
 
   /** Told to wait, after `ms` each time; the last entry stays. */
@@ -183,7 +241,7 @@ describe("a step that is never answered, among others that have nothing to do wi
       );
   };
   const LIMITED_ALONE = { ok: false, error: "Rate Limit Exceeded", stop: null, givenUp: true };
-  const LIMITED_ALL = { ok: false, error: "Rate Limit Exceeded", stop: "unreachable" };
+  const LIMITED_ALL = { ok: false, error: "Rate Limit Exceeded", stop: "unreachable", limited: true };
 
   it("gives up on one step, not on the job, when a pause for it outlasts the time and not the tries", async () => {
     // Every try takes most of a minute to be told to wait: the time is up
@@ -313,6 +371,25 @@ describe("a step that is never answered, among others that have nothing to do wi
   });
 });
 
+describe("a stop for a limit that outlasted the wait", () => {
+  const stopOf = async (...steps: Step[]) => (await run(steps)).reply as Awaited<ReturnType<typeof askForStep>>;
+  const faulty: Step = () => json({ success: false, error: "Backend Error", retry: true }, 502);
+
+  it("is told from every other stop, and from Google's limit that was not the last word", async () => {
+    const limit: Step = () => json({ success: false, error: "Rate Limit Exceeded", retry: true, limited: true }, 502);
+    assert.equal(waitedOutALimit(await stopOf(limit)), true);
+    // The server's own "busy" is no limit of Google's, and nothing was waited out for these.
+    assert.equal(waitedOutALimit(await stopOf(() => json({ success: false, error: "Busy" }, 429))), false);
+    assert.equal(waitedOutALimit(await stopOf(offline)), false);
+    assert.equal(waitedOutALimit(await stopOf(faulty)), false);
+    assert.equal(waitedOutALimit(await stopOf(limit, () => json({ error: "Unauthorized" }, 401))), false);
+    assert.equal(waitedOutALimit(await stopOf(() => json({ success: false, error: "No such user" }, 404))), false);
+    assert.equal(waitedOutALimit(await stopOf(fine)), false);
+    // A limit at first, and then the server gone for good: that is what stopped it.
+    assert.equal(waitedOutALimit(await stopOf(limit, limit, offline)), false);
+  });
+});
+
 describe("whatever the answers", () => {
   /**
    * The rules of a step among others, written down a second time, and held
@@ -374,10 +451,13 @@ describe("whatever the answers", () => {
       const leftOut = canLook && n > 0 && way(ways, n - 1).pause && n !== last && !timeIsUp;
       const looked = canLook && n > 0 && !leftOut && (n >= 3 || spent >= 10_000);
       spent += way(ways, n).counts;
-      if (looked && look === "others answered") return `given up after ${n + 1}`;
+      const outOfTime = n > 0 && spent > 6 * 60_000;
+      // Told to wait at this very try, with tries and time left: it waits.
+      const toWait = way(ways, n).pause && n !== last && !outOfTime;
+      if (looked && look === "others answered" && !toWait) return `given up after ${n + 1}`;
       if (n === last) return `unreachable after ${n + 1}`;
       // Out of time: that is the job, unless nobody has been looked at yet.
-      if (n > 0 && spent > 6 * 60_000 && !leftOut) return `unreachable after ${n + 1}`;
+      if (outOfTime && !leftOut) return `unreachable after ${n + 1}`;
     }
   }
 

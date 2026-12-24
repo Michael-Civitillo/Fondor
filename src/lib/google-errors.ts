@@ -394,52 +394,55 @@ async function answerTo(ask: () => Promise<unknown>): Promise<"answered" | "refu
  */
 const OUTAGE_AT = 3;
 
-/** Times that a limit has to be met by one thing alone: see readSurely. */
-const LIMIT_OF_ITS_OWN = 4;
+/** Times running that one thing has to fail by itself before the fault is taken for its own: see readSurely. */
+const OF_ITS_OWN = 4;
 
 /**
  * Read one of many things, telling a fault of its own from Google being away.
  *
- * A server error or a timeout usually means that Google is out of reach for a
- * moment, and that the same request is worth making again. For some messages,
- * files and accounts it is all Google ever answers, and a job that waited for
- * a better answer never got past them. So `other`, the same kind of question
- * about something else, is asked as well: when that is answered, and this one
- * fails again, and that is answered again, it is thrown as an OwnFaultError.
+ * A server error, a timeout or "slow down" usually means that Google is out
+ * of reach for a moment, and that the same request is worth making again. For
+ * some messages, files and accounts it is all Google ever answers, and a job
+ * that waited for a better answer never got past them. So `other`, the same
+ * question about something else, is asked as well: a single time, with
+ * nothing tried again, right after this failed through all its tries. When
+ * that is served, and this fails again, OF_ITS_OWN times running, it is thrown
+ * as an OwnFaultError.
  *
- * A limit on how fast Google may be asked is not the fault of the one thing:
- * that is thrown as it is, for the caller to wait out. Unless that has been
- * done (`impatient`): the wait ran out, and somebody carries on by hand. A
- * job could otherwise never get past the one thing that Google answers that
- * way every time.
+ * It takes that much because trouble at Google lets some calls through. With
+ * `other` asked until it was answered, and twice being enough, a fault that
+ * refused nine calls in ten left out one message in twelve that had nothing
+ * wrong with it, and a transfer named folders that Drive "would not open".
+ * Asked a single time, `other` is refused as often as everything else is, and
+ * four such rounds in a row are not chance: once in a hundred thousand at the
+ * worst rate of failure there is.
  *
- * It takes more to be taken for that than for a fault, though. A limit on
- * everything lets some calls through, and with `other` asked until it is
- * answered, one request in a mailbox that was refused nine times in ten left
- * out several messages that had nothing wrong with them. So `other` is then
- * asked `atOnce`, a single time with nothing tried again, and it has to be
- * answered like that LIMIT_OF_ITS_OWN times, each after this was refused
- * through all its tries. Faults are counted apart from that: one of them
- * after a few limits is still a single fault.
+ * `other` has to be served, too. A refusal shows that Google is there, and
+ * not that it gives out what is asked for here.
+ *
+ * A limit on how fast Google may be asked is thrown as it is, for the caller
+ * to wait out. Unless somebody has seen the job stop and carries on by hand
+ * (`impatient`: an export says so after a limit outlasted its wait, a Drive
+ * transfer at the first request after any stop). A job could otherwise never
+ * get past the one thing that Google answers that way every time. The limit
+ * is then judged as any other fault is.
+ *
+ * A call that sat out its time limit has done so twice by then, and would
+ * take as long each time again: there, once is enough.
  */
 export async function readSurely<T>(
   read: () => Promise<T>,
-  other: (atOnce: boolean) => Promise<unknown>,
+  other: () => Promise<unknown>,
   opts: { impatient?: boolean } = {}
 ): Promise<T> {
-  let faults = 0;
-  let limits = 0;
-  for (;;) {
+  for (let alone = 1; ; alone++) {
     try {
       return await read();
     } catch (e) {
       if (isAbortError(e) || !isPassingFailure(e)) throw e;
-      const limit = isQuotaRefusal(e);
-      if (limit && !opts.impatient) throw e;
-      if (!(await isAnswered(() => other(limit)))) throw e;
-      // One that sat out its time limit has done so twice by now.
-      if (e instanceof GoogleTimeoutError) throw new OwnFaultError(e);
-      if (limit ? ++limits >= LIMIT_OF_ITS_OWN : ++faults >= 2) throw new OwnFaultError(e);
+      if (isQuotaRefusal(e) && !opts.impatient) throw e;
+      if ((await answerTo(other)) !== "answered") throw e;
+      if (e instanceof GoogleTimeoutError || alone >= OF_ITS_OWN) throw new OwnFaultError(e);
     }
   }
 }

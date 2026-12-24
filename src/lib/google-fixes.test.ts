@@ -29,7 +29,7 @@ import {
   transferDriveFoldersOwnership,
   withGoogleRetry,
 } from "./admin-sdk";
-import { isPassingFailure } from "./google-errors";
+import { googleErrorInfo, httpStatusOf, isPassingFailure, isQuotaRefusal, judgeFailure } from "./google-errors";
 import { ValidationError } from "./validate";
 import type { Tenant } from "./tenant-types";
 import {
@@ -522,6 +522,52 @@ describe("Drive folder transfer", () => {
   };
   const backendError = () => googleError(503, "Backend Error", "backendError");
 
+  it("names no folder for a fault on everything that lets a listing through now and then", async () => {
+    // Drive has a fault with most of what it is asked: the subfolder is
+    // listed the thirteenth time it is asked for, anything else the second
+    // time. Another folder used to be asked until it was listed, and twice
+    // of that named the subfolder as one that Drive "would not open".
+    const owners: Record<string, string> = {};
+    const times = { folder: 0, other: 0 };
+    google.reset(
+      withDirectory((call, path) => {
+        const q = call.url.searchParams.get("q") ?? "";
+        const what = path !== "/drive/v3/files" ? null : q.includes("folderSub001") ? "folder" : q.includes("'root'") ? "other" : null;
+        if (!what) return tree(call, path, owners);
+        return ++times[what] < (what === "folder" ? 13 : 2) ? backendError() : tree(call, path, owners);
+      })
+    );
+    // Another folder is asked about a single time, and is not listed at
+    // once: Drive is not serving, and nothing is said about the subfolder.
+    const first = await runAll(buildInitialTransferCursor(["folderTop001"]));
+    assert.deepEqual(
+      [first.totals.unopened, first.stalled?.retry, first.cursor?.current?.folderId, times],
+      [0, true, "folderSub001", { folder: 6, other: 1 }]
+    );
+    // The next time round both are listed, and nothing is left behind.
+    const rest = await runAll(first.cursor);
+    assert.deepEqual([rest.totals.unopened, rest.stalled, owners.fileDoc00001], [0, undefined, "bob@example.com"]);
+  });
+
+  it("compares a folder that fails with as much of another one", async () => {
+    // A listing of one item may be answered where one of a hundred is not.
+    const owners: Record<string, string> = {};
+    google.reset(
+      withDirectory((call, path) => {
+        if (path !== "/drive/v3/files" || call.method !== "GET") return tree(call, path, owners);
+        const q = call.url.searchParams.get("q") ?? "";
+        return q.includes("folderSub001") ? backendError() : tree(call, path, owners);
+      })
+    );
+    const out = await runAll(buildInitialTransferCursor(["folderTop001"]));
+    assert.equal(out.totals.unopened, 1);
+    const sizes = (which: string) =>
+      google.calls
+        .filter((c) => c.url.pathname === "/drive/v3/files" && c.url.searchParams.get("q")?.includes(which))
+        .map((c) => c.url.searchParams.get("pageSize"));
+    assert.ok(sizes("'root'").length === 4 && sizes("'root'").every((size) => size === sizes("folderSub001")[0]));
+  });
+
   it("moves everything else when Drive always has a fault with one file, and names that one", async () => {
     const owners: Record<string, string> = {};
     google.reset(manyFiles(owners, (id) => (id === "fileMany0003" ? backendError() : null)));
@@ -872,8 +918,11 @@ describe("mailbox export", () => {
   const mail = (id: string) => json({ id, raw: "UmF3" });
   /** How often a message is asked for before that is given up (withGoogleRetry). */
   const TRIES = 6;
-  /** A refused fetch of a whole message is sent again, to be read the usual way. */
-  const SENT_WHEN_REFUSED = 2;
+  /** Times running a message has to fail by itself to be left out (readSurely). */
+  const ROUNDS = 4;
+  const gets = () =>
+    google.calls.filter((c) => c.url.pathname.startsWith(`${LIST}/`)).map((c) => c.url.pathname.split("/").pop()!);
+  const lists = () => google.calls.filter((c) => c.url.pathname === LIST).length;
 
   it("leaves out only a message Google refuses, by name", async () => {
     mailbox((id) => (id === "c" ? googleError(404, "Requested entity was not found.", "notFound") : mail(id)));
@@ -902,6 +951,16 @@ describe("mailbox export", () => {
     few(1, true);
     const page = await exportMailboxPage(tenant, "alice@example.com");
     assert.deepEqual([page.messages, page.skipped, page.pendingIds], [[], [{ id: "m0", error: "Backend Error" }], null]);
+    // It does not know the message any more (deleted in the meantime, say):
+    // that shows nothing about Gmail serving, and nothing is said about it yet.
+    google.reset((call) => {
+      const path = call.url.pathname;
+      if (path === LIST) return json({ messages: [{ id: "m0" }] });
+      if (path === "/gmail/v1/users/me/labels") return json({ labels: [] });
+      if (!path.startsWith(`${LIST}/`)) return undefined;
+      return call.url.searchParams.get("format") === "minimal" ? googleError(404, "Requested entity was not found.", "notFound") : away();
+    });
+    await assert.rejects(exportMailboxPage(tenant, "alice@example.com"), isPassingFailure);
     // For a pause that has been waited out it is asked that a single time,
     // like any other message would be: one that is told the second time is
     // under the limit as well.
@@ -964,12 +1023,13 @@ describe("mailbox export", () => {
       [insisted.messages, insisted.skipped, insisted.pendingIds],
       [[], [{ id: "c", error: "Too many concurrent requests for user." }], null]
     );
-    // Not lightly: it was refused through all its tries four times, with
-    // another message served at the first asking each time.
-    const gets = google.calls.filter((c) => c.url.pathname.startsWith(`${LIST}/`)).map((c) => c.url.pathname.split("/").pop());
+    // Not lightly: it was refused through all its tries four times running,
+    // with another message served at the first asking each time. And each
+    // try is one request: a mailbox that is told to slow down is not asked
+    // twice as often for it.
     assert.deepEqual(
-      [gets.filter((id) => id === "c").length, gets.filter((id) => id !== "c")],
-      [4 * TRIES * SENT_WHEN_REFUSED, ["a", "a", "a", "a"]]
+      [gets().filter((id) => id === "c").length, gets().filter((id) => id !== "c")],
+      [ROUNDS * TRIES, ["a", "a", "a", "a"]]
     );
     // Nothing is served: that is the limit still, and nothing is left out for it.
     mailbox(() => limit());
@@ -979,25 +1039,138 @@ describe("mailbox export", () => {
     );
   });
 
+  it("compares with a message that was served earlier in the export, when it is told of one", async () => {
+    const limit = () => googleError(429, "Too many concurrent requests for user.", "rateLimitExceeded");
+    // The newest in the mailbox, "a", is refused every time as well.
+    mailbox((id) => (id === "c" || id === "a" ? limit() : mail(id)));
+    const told = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true, served: "f" });
+    assert.deepEqual([told.skipped.map((m) => m.id), told.pendingIds], [["c"], null]);
+    // Which messages there are did not have to be asked.
+    assert.deepEqual([gets().filter((id) => id !== "c"), lists()], [["f", "f", "f", "f"], 0]);
+
+    // When that one is not served now, Gmail is not serving: nobody is left out.
+    mailbox((id) => (id === "c" || id === "f" ? limit() : mail(id)));
+    await assert.rejects(
+      exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true, served: "f" }),
+      isPassingFailure
+    );
+    assert.deepEqual(gets().filter((id) => id !== "c"), ["f"]);
+
+    // It has been deleted since: that says nothing, and the newest are asked.
+    mailbox((id) =>
+      id === "c" ? limit() : id === "f" ? googleError(404, "Requested entity was not found.", "notFound") : mail(id)
+    );
+    const gone = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true, served: "f" });
+    assert.deepEqual(gone.skipped.map((m) => m.id), ["c"]);
+    // The message itself is no message to compare it with.
+    mailbox((id) => (id === "c" ? limit() : mail(id)));
+    const same = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true, served: "c" });
+    assert.deepEqual([same.skipped.map((m) => m.id), gets().filter((id) => id !== "c")], [["c"], ["a", "a", "a", "a"]]);
+  });
+
+  it("gets past it when the newest message in the mailbox is refused every time as well", async () => {
+    // With nothing known to have been served, more than one of the newest is
+    // asked: the export used to end at this message every time it was carried on.
+    const limit = () => googleError(429, "Too many concurrent requests for user.", "rateLimitExceeded");
+    mailbox((id) => (id === "c" || id === "a" ? limit() : mail(id)));
+    const page = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true });
+    assert.deepEqual([page.skipped.map((m) => m.id), page.pendingIds], [["c"], null]);
+    assert.deepEqual(gets().filter((id) => id !== "c"), ["a", "b", "a", "b", "a", "b", "a", "b"]);
+    // And at the start of an export, where the three newest are all refused.
+    mailbox((id) => (["a", "b", "c"].includes(id) ? limit() : mail(id)));
+    const start = await exportMailboxPage(tenant, "alice@example.com", { impatient: true });
+    assert.deepEqual(
+      [start.messages.map((m) => m.id), start.skipped.map((m) => m.id).sort(), start.pendingIds],
+      [["d", "e", "f"], ["a", "b", "c"], null]
+    );
+  });
+
   it("leaves out nothing for a limit on everything that lets a call through now and then", async () => {
     // Gmail refuses most of what it is asked: "c" through all the tries of
     // two requests for it, any other message through its first try.
     const limit = () => googleError(429, "Too many concurrent requests for user.", "rateLimitExceeded");
-    const asked: Record<string, number> = {};
-    mailbox((id) => {
-      asked[id] = (asked[id] ?? 0) + 1;
-      return asked[id] <= (id === "c" ? 2 * TRIES : 1) * SENT_WHEN_REFUSED ? limit() : mail(id);
-    });
-    // The operator has waited and carries on. Another message is asked about
-    // a single time, and is not served at once: this is the limit still.
+    let asked: Record<string, number> = {};
+    const leaky = () =>
+      mailbox((id) => {
+        asked[id] = (asked[id] ?? 0) + 1;
+        return asked[id] <= (id === "c" ? 2 * TRIES : 1) ? limit() : mail(id);
+      });
+    // The operator has waited and carries on. A message that was served
+    // before is asked for a single time, and is not served now: this is the
+    // limit still.
+    leaky();
+    await assert.rejects(
+      exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true, served: "a" }),
+      isPassingFailure
+    );
+    assert.deepEqual(asked, { c: TRIES, a: 1 });
+    // The next time round both are served, and "c" is in the export.
+    const rest = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true, served: "a" });
+    assert.deepEqual([rest.messages.map((m) => m.id), rest.skipped, rest.pendingIds], [["c"], [], null]);
+
+    // With none known to have been served, three of the newest are asked,
+    // once each: none of them served is the limit, too.
+    asked = {};
+    leaky();
     await assert.rejects(
       exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true }),
       isPassingFailure
     );
-    assert.deepEqual(asked, { c: TRIES * SENT_WHEN_REFUSED, a: SENT_WHEN_REFUSED });
-    // The next time round both are served, and "c" is in the export.
-    const rest = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true });
+    assert.deepEqual(asked, { c: TRIES, a: 1, b: 1, d: 1 });
+  });
+
+  it("leaves out nothing for a fault on everything that lets a call through now and then", async () => {
+    // The same with faults, and with nobody carrying on by hand: another
+    // message used to be asked until it was served, and twice of that left
+    // "c" out of the backup.
+    const fault = () => googleError(503, "Backend Error", "backendError");
+    const asked: Record<string, number> = {};
+    mailbox((id) => {
+      asked[id] = (asked[id] ?? 0) + 1;
+      return asked[id] <= (id === "c" ? 2 * TRIES : 1) ? fault() : mail(id);
+    });
+    await assert.rejects(exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], served: "a" }), isPassingFailure);
+    assert.deepEqual(asked, { c: TRIES, a: 1 });
+    const rest = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], served: "a" });
     assert.deepEqual([rest.messages.map((m) => m.id), rest.skipped, rest.pendingIds], [["c"], [], null]);
+  });
+
+  it("asks for another message whole, as it asks for the one that fails", async () => {
+    // Something smaller may be answered where a message is not: under a
+    // limit by how much is read, that left out messages with nothing wrong.
+    const limit = () => googleError(429, "Too many concurrent requests for user.", "rateLimitExceeded");
+    google.reset((call) => {
+      const path = call.url.pathname;
+      if (path === LIST) return json({ messages: ["a", "b", "c"].map((id) => ({ id })) });
+      if (path === "/gmail/v1/users/me/labels") return json({ labels: [] });
+      if (!path.startsWith(`${LIST}/`)) return undefined;
+      const whole = call.url.searchParams.get("format") === "raw" && !call.url.searchParams.get("fields");
+      return whole ? limit() : mail(path.split("/").pop()!);
+    });
+    await assert.rejects(
+      exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true, served: "a" }),
+      isPassingFailure
+    );
+    await assert.rejects(exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true }), isPassingFailure);
+    const others = google.calls.filter((c) => c.url.pathname.startsWith(`${LIST}/`) && !c.url.pathname.endsWith("/c"));
+    assert.ok(others.length > 0);
+    assert.ok(others.every((c) => c.url.searchParams.get("format") === "raw" && !c.url.searchParams.get("fields")));
+  });
+
+  it("asks which messages there are as it asks for anything, also when the operator carries on", async () => {
+    // The list fails once and is asked for again: a look at another message
+    // is a single try, finding out what to look at is not.
+    const limit = () => googleError(429, "Too many concurrent requests for user.", "rateLimitExceeded");
+    let listed = 0;
+    google.reset((call) => {
+      const path = call.url.pathname;
+      if (path === LIST) return ++listed % 2 === 1 ? limit() : json({ messages: ["a", "b", "c"].map((id) => ({ id })) });
+      if (path === "/gmail/v1/users/me/labels") return json({ labels: [] });
+      if (!path.startsWith(`${LIST}/`)) return undefined;
+      return path.endsWith("/c") ? limit() : mail(path.split("/").pop()!);
+    });
+    const page = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true });
+    assert.deepEqual([page.skipped.map((m) => m.id), listed], [["c"], 2 * ROUNDS]);
   });
 
   it("leaves out messages Gmail can't serve, however many are together, and gets the others", async () => {
@@ -1006,12 +1179,141 @@ describe("mailbox export", () => {
     const page = await exportMailboxPage(tenant, "alice@example.com");
     assert.deepEqual(page.messages.map((m) => m.id), ["a", "b", "f"]);
     assert.deepEqual([page.skipped.map((s) => s.id).sort(), page.pendingIds], [["c", "d", "e"], null]);
+    // Each was tried through all its tries, four times running, and a message
+    // that was served in this request was asked for in between: none of the
+    // lost ones, and without a look at which messages there are.
+    const tries = 3;
+    const count = (id: string) => gets().filter((got) => got === id).length;
+    assert.deepEqual([count("c"), count("d"), count("e")], [ROUNDS * tries, ROUNDS * tries, ROUNDS * tries]);
+    assert.deepEqual([count("a") + count("b") - 2, lists()], [3 * ROUNDS, 1]);
     // Also when nothing else is left to go by: other messages are asked for.
+    mailbox((id) => (lost.has(id) ? networkError("ECONNRESET") : mail(id)));
     const alone = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"] });
     assert.deepEqual([alone.skipped.map((s) => s.id), alone.pendingIds], [["c"], null]);
-    // Not to be sent again whole, only to see whether Gmail answers.
-    const asked = google.calls.filter((c) => c.url.searchParams.get("fields") === "id");
-    assert.ok(asked.length > 0 && asked.every((c) => !lost.has(c.url.pathname.split("/").pop()!)));
+    assert.deepEqual([gets().filter((id) => id !== "c"), lists()], [["a", "a", "a", "a"], ROUNDS]);
+  });
+
+  it("leaves a look at another message as soon as its answer has begun", async () => {
+    // The other message is asked for whole, and may be tens of megabytes:
+    // none of it is read once Gmail has begun to serve it.
+    let left = 0;
+    let read = 0;
+    const endless = () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull: (c) => {
+            read++;
+            c.enqueue(new TextEncoder().encode('{"id":"a","raw":"'));
+          },
+          cancel: () => void left++,
+        }, { highWaterMark: 0 }),
+        { headers: { "content-type": "application/json" } }
+      );
+    mailbox((id) => (id === "c" ? networkError("ECONNRESET") : endless()));
+    const page = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"] });
+    assert.deepEqual([page.skipped.map((m) => m.id), left, read], [["c"], ROUNDS, 0]);
+  });
+
+  it("reads a refusal the same whether the answer is read as it comes or all at once", async () => {
+    // A message is read as it comes in, the list of messages all at once.
+    // The same answer to either has to come to the same thing: what Google
+    // said, and what that means for the export.
+    const html = () => new Response("<html><body>Bad gateway</body></html>", { status: 502, headers: { "content-type": "text/html" } });
+    const answers: Array<[string, () => Response]> = [
+      ["a limit, by status", () => googleError(429, "Rate Limit Exceeded", "rateLimitExceeded")],
+      ["a limit, by reason", () => googleError(403, "User Rate Limit Exceeded.", "userRateLimitExceeded")],
+      ["an allowance used up", () => googleError(403, "Daily Limit Exceeded", "dailyLimitExceeded")],
+      ["no access", () => googleError(403, "Delegation denied for alice@example.com", "forbidden")],
+      ["not signed in", () => googleError(401, "Invalid Credentials", "authError")],
+      ["no mailbox", () => googleError(400, "Mail service not enabled", "failedPrecondition")],
+      ["no such message", () => googleError(404, "Requested entity was not found.", "notFound")],
+      ["a fault", () => googleError(503, "Backend Error", "backendError")],
+      ["a fault with no words", () => new Response("", { status: 500 })],
+      ["a proxy's page", html],
+    ];
+    const tell = (e: unknown) => ({
+      status: httpStatusOf(e),
+      message: e instanceof Error ? e.message : String(e),
+      judged: judgeFailure(e),
+      limit: isQuotaRefusal(e),
+      info: googleErrorInfo(e),
+    });
+    for (const [name, answer] of answers) {
+      // All at once: the list.
+      google.reset((call) => (call.url.pathname === LIST ? answer() : undefined));
+      const usual = tell(await exportMailboxPage(tenant, "alice@example.com").then(() => assert.fail(name), (e: unknown) => e));
+      // As it comes: the message. A limit is waited out here, so that it is
+      // judged; the other messages are served.
+      mailbox((id) => (id === "c" ? answer() : mail(id)));
+      const outcome = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"] }).then(
+        (page) => ({ skipped: page.skipped }),
+        (e: unknown) => ({ thrown: tell(e) })
+      );
+      if ("thrown" in outcome) assert.deepEqual(outcome.thrown, usual, name);
+      else assert.deepEqual(outcome.skipped, [{ id: "c", error: usual.message }], name);
+      // Which of the two it is: left out by name when it is the message's
+      // own, and the export's answer when it is about more than that.
+      const own = usual.judged.about === "item" || (usual.judged.about === "moment" && !usual.limit);
+      assert.equal("skipped" in outcome, own, name);
+    }
+  });
+
+  it("asks again for a message whose answer was cut short on the way", async () => {
+    // Served, by its status, with half of what it should hold. That used to
+    // count against the message at once: left out of the backup, by name.
+    const half = () => new Response('{"id":"c","raw":"UmF3UmF3', { headers: { "content-type": "application/json" } });
+    let cut = 1;
+    mailbox((id) => (id === "c" && cut-- > 0 ? half() : mail(id)));
+    const once = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"] });
+    assert.deepEqual([once.messages.map((m) => m.id), once.skipped, gets()], [["c"], [], ["c", "c"]]);
+    // Every time, while Gmail goes on serving other messages: then it is this
+    // one, and it is named with what happened to it.
+    mailbox((id) => (id === "c" ? half() : mail(id)));
+    const always = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"] });
+    assert.deepEqual(
+      [always.messages, always.skipped, gets().filter((id) => id === "c").length],
+      [[], [{ id: "c", error: "Google's answer was cut short on the way." }], ROUNDS * 3]
+    );
+  });
+
+  it("names no message for a fault that lets a call through now and then", async () => {
+    // Calls fail nine times in ten, whichever message they are for. Twice
+    // running, with another message asked until it answered, left out about
+    // one in twelve that had nothing wrong with them.
+    let seed = 7;
+    const roll = () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const ids = Array.from({ length: 25 }, (_, i) => `m${i}`);
+    google.reset((call) => {
+      const path = call.url.pathname;
+      if (path === "/gmail/v1/users/me/labels") return json({ labels: [] });
+      if (path === LIST) return json({ messages: ids.map((id) => ({ id })) });
+      if (!path.startsWith(`${LIST}/`)) return undefined;
+      return roll() < 0.9 ? googleError(503, "Backend Error", "backendError") : mail(path.split("/").pop()!);
+    });
+    const got = new Set<string>();
+    const named: string[] = [];
+    let pending: string[] | undefined;
+    let served: string | undefined;
+    // As the page does it: what is pending is asked for until nothing is.
+    for (let request = 0; request < 400 && (pending === undefined || pending.length > 0); request++) {
+      const page = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: pending ?? ids, served }).catch(
+        (e: unknown) => {
+          assert.ok(isPassingFailure(e));
+          return null;
+        }
+      );
+      if (!page) continue;
+      for (const m of page.messages) got.add(m.id);
+      named.push(...page.skipped.map((m) => m.id));
+      served = page.messages.at(-1)?.id ?? served;
+      pending = page.pendingIds ?? [];
+    }
+    assert.deepEqual([named, got.size], [[], ids.length]);
   });
 });
 

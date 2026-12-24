@@ -551,6 +551,9 @@ try {
   await control("/__settings?faultyDrive=");
 
   console.log("\nLeaving a page with something to lose");
+  // A whole organisation again, after the one with nobody in it: a lookup
+  // over the admin's mailbox alone is over before anybody can leave it.
+  await control("/__tenant");
   await control("/__settings?latencyMs=400");
   await page.goto(`${BASE}/groups`);
   await page.waitForLoadState("networkidle");
@@ -560,15 +563,15 @@ try {
   await page.getByRole("button", { name: "Search" }).click();
   await page.getByRole("button", { name: "Cancel" }).waitFor();
   // Asked, and answered with "stay", each time.
-  let asked = 0;
-  const stay = (dialog) => { asked++; return dialog.dismiss(); };
+  let prompts = 0;
+  const stay = (dialog) => { prompts++; return dialog.dismiss(); };
   page.on("dialog", stay);
   await page.goBack({ timeout: 1_500 }).catch(() => {});
-  eq("the Back button asks first", [asked, new URL(page.url()).pathname], [1, "/delegation-lookup"]);
+  eq("the Back button asks first", [prompts, new URL(page.url()).pathname], [1, "/delegation-lookup"]);
   await page.getByRole("button", { name: /^Active tenant/ }).click();
   await page.getByRole("menuitem", { name: "Manage tenants" }).click();
   await page.getByRole("button", { name: "Sign out" }).click();
-  eq("and so do Manage tenants and Sign out", [asked, new URL(page.url()).pathname], [3, "/delegation-lookup"]);
+  eq("and so do Manage tenants and Sign out", [prompts, new URL(page.url()).pathname], [3, "/delegation-lookup"]);
   await page.getByRole("button", { name: "Cancel" }).click();
   await page.getByRole("button", { name: "Cancel" }).waitFor({ state: "detached" });
   page.off("dialog", stay);
@@ -1383,6 +1386,36 @@ try {
   await page.goto(`${BASE}/groups`);
   await pageNotice.waitFor();
   check("Groups, which does, says why it won't work", /does not accept .* as an administrator/.test(await pageNotice.innerText()), await pageNotice.innerText());
+
+  // A page whose address names its tenant: a link is clicked, and before its
+  // page is there another tenant is chosen. Both requests are held back here.
+  console.log("\nTenants: a switch and a link at the same time");
+  await page.goto(`${BASE}/audit-log?tenant=${ordinaryId}`);
+  await page.waitForLoadState("networkidle");
+  const holdBack = () => {
+    let go;
+    const held = new Promise((resolve) => (go = resolve));
+    return { held, go };
+  };
+  const linked = holdBack();
+  const switched = holdBack();
+  await page.route(/\/groups\?_rsc=/, async (route) => { await linked.held; await route.continue(); });
+  await page.route("**/api/tenants/*/activate", async (route) => { await switched.held; await route.continue(); });
+  await page.locator('nav a[href="/groups"]').first().click();
+  await page.getByRole("button", { name: /^Active tenant/ }).click();
+  await page.getByRole("menuitem", { name: "Example Corp" }).click();
+  await sleep(300);
+  eq("until a switch is answered, the address still names the tenant the tab is on", [new URL(page.url()).pathname, new URL(page.url()).searchParams.get("tenant")], ["/audit-log", ordinaryId]);
+  check("and no second switch can be begun meanwhile", await page.getByRole("button", { name: /^Active tenant/ }).isDisabled());
+  linked.go();
+  await page.waitForURL("**/groups", { timeout: 10_000 }).catch(() => {});
+  eq("the link that was clicked before the switch is followed", new URL(page.url()).pathname, "/groups");
+  switched.go();
+  await page.getByRole("button", { name: /^Active tenant: Example Corp/ }).waitFor({ timeout: 10_000 });
+  check("and the tab is on the tenant that was chosen", true);
+  await page.unroute(/\/groups\?_rsc=/);
+  await page.unroute("**/api/tenants/*/activate");
+
   await api("DELETE", `/api/tenants/${ordinaryId}`);
   await api("POST", `/api/tenants/${firstTenant.id}/activate`);
 

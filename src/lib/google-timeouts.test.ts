@@ -307,7 +307,7 @@ describe("a message that takes long to arrive", () => {
     }
   });
 
-  it("gives the second reading of a late refusal a time limit of its own", async () => {
+  it("reads what a late refusal says from the answer itself", async () => {
     mock.timers.enable({ apis: ["setTimeout"] });
     try {
       const answers: Array<() => void> = [];
@@ -320,21 +320,44 @@ describe("a message that takes long to arrive", () => {
           })
       );
       const page = exportMailboxPage(tenant, "alice@example.com");
-      const until = async (count: number) => {
-        for (let i = 0; i < 50 && answers.length < count; i++) await settle();
-        assert.equal(answers.length, count);
-      };
-      // Refused after 40 seconds. What it said is read in a request of its own,
-      // which takes 20 more: longer in all than may pass in silence.
-      await until(1);
+      for (let i = 0; i < 50 && answers.length < 1; i++) await settle();
+      // Refused after 40 seconds. It used to be asked for a second time, to
+      // read what the refusal said: one more request for every refusal.
       mock.timers.tick(40_000);
       answers[0]();
-      await until(2);
-      mock.timers.tick(20_000);
-      await settleAll();
-      answers[1]();
       const { skipped } = await page;
-      assert.deepEqual(skipped, [{ id: "big", error: "Requested entity was not found." }]);
+      assert.deepEqual([skipped, answers.length], [[{ id: "big", error: "Requested entity was not found." }], 1]);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it("is waited for as it comes in, also when Google served it only at the second try", async () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      // Told to slow down at first. The request that followed a refusal was
+      // not read as it came in: this message, which takes over a minute to
+      // arrive, was given up on after 45 seconds and left out of the backup.
+      let asked = 0;
+      const message = inPieces();
+      mailbox(() =>
+        ++asked === 1
+          ? json({ error: { code: 429, message: "Rate Limit Exceeded", errors: [{ reason: "rateLimitExceeded" }] } }, 429)
+          : message.res
+      );
+      const page = exportMailboxPage(tenant, "alice@example.com");
+      await settleAll();
+      // The pause before the second try.
+      mock.timers.tick(1_000);
+      await settleAll();
+      assert.equal(asked, 2);
+      for (let whole = false; !whole; ) {
+        mock.timers.tick(40_000);
+        whole = message.next(200);
+        await settleAll();
+      }
+      const { messages, skipped } = await page;
+      assert.deepEqual([messages[0].raw, skipped, asked], [RAW, [], 2]);
     } finally {
       mock.timers.reset();
     }

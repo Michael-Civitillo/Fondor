@@ -46,6 +46,9 @@ function claimExportAudit(key: string, startsExport: boolean, now = Date.now()):
   return true;
 }
 
+/** A Gmail message id, as far as its shape goes. */
+const MESSAGE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
 /**
  * Export one page of a user's mailbox for backup.
  *
@@ -60,9 +63,11 @@ function claimExportAudit(key: string, startsExport: boolean, now = Date.now()):
  * page of large messages can't blow the response size. The client chains
  * `nextPageToken` to walk the rest of the mailbox.
  *
- * `impatient=true` on a continuation says that the export stopped after
- * waiting, and that the operator carries on: a message that is still refused
- * for a limit, while others are served, is then left out and named.
+ * `impatient=true` says that the export stopped for a limit, after waiting
+ * for as long as it waits, and that the operator carries on: a message that is
+ * still refused for the limit, while another is served, is then left out and
+ * named. `served` names a message that came earlier in the export, for the
+ * server to compare one that fails with.
  */
 async function exportPage(request: NextRequest) {
   const noSession = await sessionRefusal(request);
@@ -120,17 +125,19 @@ async function exportPage(request: NextRequest) {
         throw new ValidationError("pendingIds exceeds the per-page limit");
       }
       for (const id of parts) {
-        if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
+        if (!MESSAGE_ID.test(id)) {
           throw new ValidationError("pendingIds contains a malformed id");
         }
       }
       if (parts.length > 0) pendingIds = parts;
     }
 
-    // Only of an export that is under way: see exportMailboxPage.
-    const impatient =
-      (pageToken !== undefined || pendingIds !== undefined) &&
-      request.nextUrl.searchParams.get("impatient") === "true";
+    // See exportMailboxPage for both.
+    const impatient = request.nextUrl.searchParams.get("impatient") === "true";
+    const served = request.nextUrl.searchParams.get("served") ?? undefined;
+    if (served !== undefined && !MESSAGE_ID.test(served)) {
+      throw new ValidationError("served is malformed");
+    }
 
     const result = await exportMailboxPage(tenant, user, {
       pageToken,
@@ -138,6 +145,7 @@ async function exportPage(request: NextRequest) {
       includeSpamTrash,
       pendingIds,
       impatient,
+      served,
       // Without this the page keeps fetching up to 50 raw messages after the
       // operator cancels (or a proxy hangs up), spending Gmail quota and heap
       // on a response nobody will read.

@@ -75,7 +75,20 @@ export type JobReply<T> =
        * for as long as it makes sense to wait.
        */
       stop: null | "signed-out" | "unreachable";
+      /**
+       * With "unreachable": Google itself asked for a pause, to the last try.
+       * A limit has then been waited for as long as it makes sense to.
+       */
+      limited?: true;
     };
+
+/**
+ * Whether a job stopped because Google asked it to wait for longer than it
+ * waits. Not for a server that could not be reached, a session that ended,
+ * or the server's own "busy": nothing was waited out then.
+ */
+export const waitedOutALimit = (reply: JobReply<unknown>): boolean =>
+  !reply.ok && reply.stop === "unreachable" && reply.limited === true;
 
 /** `text` with exactly one full stop at the end, however it arrived. */
 export const sentence = (text: string) => `${text.replace(/[.\s]+$/, "")}.`;
@@ -148,6 +161,8 @@ export async function askForStep<T>(
   let spent = 0;
   // The last answer asked for a pause.
   let limited = false;
+  // And it was Google that asked, not the server for itself (see errorResponse).
+  let byGoogle = false;
   // The look at the others was left out before this try, as it was asked to wait.
   let unlooked = false;
   // The time is up with that look still left out: one more try, after it.
@@ -185,6 +200,7 @@ export async function askForStep<T>(
     let error: string;
     const sentAt = Date.now();
     limited = false;
+    byGoogle = false;
     try {
       const res = await send();
       // Only the gate in front of the server answers this: a refusal by
@@ -206,25 +222,33 @@ export async function askForStep<T>(
       }
       // No JSON at all is something in between: a proxy's error page, say.
       error = body?.error || `The server sent an unexpected answer (HTTP ${res.status}).`;
-      limited = res.status === 429 || body?.limited === true;
+      byGoogle = body?.limited === true;
+      limited = res.status === 429 || byGoogle;
     } catch (e) {
       if (opts.signal.aborted) throw e;
       error = "Could not reach the server.";
     }
     failedAt = Date.now();
     spent += Math.min(failedAt - sentAt, ONE_TRY_MS);
-    if (alone && others) {
+    const tooLong = tries > 0 && spent > GIVE_UP_AFTER_MS;
+    // Told to wait just now: then it waits, while there is patience and time
+    // for it. What the look before this try found was about the tries before.
+    const toWait = limited && tries < patience.length && !tooLong;
+    // The count is looked at again here: steps side by side have all had
+    // their look by the time the first of them is given up on.
+    if (alone && others && !toWait && others.givenUp < others.inARow) {
       others.givenUp++;
       return { ok: false, error, stop: null, givenUp: true };
     }
-    const tooLong = tries > 0 && spent > GIVE_UP_AFTER_MS;
     // Out of time, with the look at the others left out before this try: it
     // had been asked to wait. Whether this is the one step or everybody is
     // not known, then, whatever this try was told. How long a try is going to
     // take is not known beforehand either, so it gets one more, with the look
     // before it, and that one decides between giving up the step and the job.
     if (tooLong && unlooked && tries < patience.length) closing = true;
-    else if (tries >= patience.length || tooLong) return { ok: false, error, stop: "unreachable" };
+    else if (tries >= patience.length || tooLong) {
+      return { ok: false, error, stop: "unreachable", ...(byGoogle ? { limited: true as const } : {}) };
+    }
     const ms = patience[tries];
     opts.onWait?.(`${sentence(error)} Trying again in ${Math.round(ms / 1000)} s…`);
     await wait(ms, opts.signal);

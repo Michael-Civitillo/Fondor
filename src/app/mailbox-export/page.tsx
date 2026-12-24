@@ -36,6 +36,7 @@ import {
   tenantPinProblem,
 } from "@/lib/tenant-client";
 import { askForStep, sentence } from "@/lib/job-request";
+import { ExportCarryOn } from "@/lib/mailbox-export-carry-on";
 import { useLeaveGuard } from "@/lib/use-leave-guard";
 
 /** Export-file format version. Bump if the line schema changes. */
@@ -460,11 +461,12 @@ export default function MailboxExport() {
     try {
       let pageToken: string | undefined;
       let pendingIds: string[] | undefined;
-      // The wait ran out, and the operator carried on: said once, with the
-      // request that follows. What Google still refuses then for a limit,
-      // while it serves the rest, is left out and named, so that one message
-      // cannot hold up a mailbox for good.
-      let impatient = false;
+      // A message that was served, for the server to compare one that fails
+      // with. And whether a limit was waited out and the operator carried
+      // on: what Google still refuses for it then, while it serves another,
+      // is left out and named, so that one message cannot hold up a mailbox
+      // for good.
+      const carry = new ExportCarryOn();
       while (true) {
         if (cancelRef.current || !alive.current) break;
         const url: string =
@@ -474,7 +476,7 @@ export default function MailboxExport() {
           (pendingIds && pendingIds.length
             ? `&pendingIds=${encodeURIComponent(pendingIds.join(","))}`
             : "") +
-          (impatient ? "&impatient=true" : "");
+          carry.query();
         const reply = await askForStep<ExportPage>(
           () => tfetch(url, { signal: ac.signal }, pinnedTenantId),
           {
@@ -486,16 +488,17 @@ export default function MailboxExport() {
         );
         if (!reply.ok) {
           // With mail in the file already, hours of it perhaps, ending here
-          // is for the operator to decide.
-          if (exported > 0 && (await askWhetherToCarryOn(reply.error))) {
-            impatient = reply.stop === "unreachable";
+          // is for the operator to decide. So it is for a limit that outlasted
+          // the wait, with or without mail in the file.
+          if (carry.mayCarryOn(reply, exported) && (await askWhetherToCarryOn(reply.error))) {
+            carry.carriedOn(reply);
             continue;
           }
           if (!cancelRef.current || exported === 0) failure = reply.error;
           break;
         }
-        impatient = false;
         const page = reply.data;
+        carry.answered(page.messages.map((m) => m.id));
         exportUser = page.user;
 
         // This page's output, sealed into one Blob segment below so the raw

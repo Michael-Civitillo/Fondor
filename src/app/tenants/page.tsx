@@ -3,12 +3,12 @@
 import { useEffect, useState, useCallback } from "react";
 import { MAY_BE_DONE } from "@/lib/job-request";
 import {
-  leaveAddressTenant,
-  setCurrentTenantState,
+  switchTenant,
   syncCurrentTenant,
   notifyTenantsChanged,
   tenantStateGeneration,
   useCurrentTenant,
+  useSwitchingTo,
 } from "@/lib/tenant-client";
 import Link from "next/link";
 import {
@@ -111,7 +111,8 @@ export default function TenantsPage() {
   const [editForm, setEditForm] = useState<TenantForm>(defaultForm());
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [switching, setSwitching] = useState<string | null>(null);
+  // The tenant a switch is going to, begun here or in the sidebar.
+  const switchingTo = useSwitchingTo();
   const [deleteTarget, setDeleteTarget] = useState<Tenant | null>(null);
   // A failed delete is shown in the dialog that started it.
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -290,34 +291,18 @@ export default function TenantsPage() {
   }
 
   async function handleActivate(id: string) {
-    if (switching !== null) return;
-    setSwitching(id);
+    if (switchingTo !== null) return;
     // Clear a stale banner (matching handleAdd/handleUpdate) so a message from
     // an earlier failed attempt can't outlive a retry that succeeds.
     setError(null);
-    const putBack = leaveAddressTenant(id);
-    try {
-      const res = await fetch(`/api/tenants/${id}/activate`, { method: "POST" });
-      if (res.ok) {
-        setState((prev) => ({ ...prev, activeTenantId: id }));
-        // Sync the module-scoped current tenant so subsequent operations (and
-        // the tfetch x-tenant-id header) target the tenant just activated — not
-        // the previously-selected one — without waiting for a reload.
-        setCurrentTenantState(
-          id,
-          state.tenants.find((t) => t.id === id) ?? null
-        );
-      } else {
-        putBack();
-        const data = await res.json().catch(() => ({}));
-        setError(data.error ?? "Failed to switch tenant");
-      }
-    } catch {
-      putBack();
-      setError("Could not reach the server.");
-    } finally {
-      setSwitching(null);
-    }
+    // Moves the module-scoped current tenant too, so that what follows (and
+    // the tfetch x-tenant-id header) is for the tenant just activated, and not
+    // the one before it, without waiting for a reload.
+    const result = await switchTenant(id, state.tenants.find((t) => t.id === id) ?? null);
+    if (!result) return;
+    if (result.ok) setState((prev) => ({ ...prev, activeTenantId: id }));
+    else if (result.answered) setError(result.error ?? "Failed to switch tenant");
+    else setError("Could not reach the server.");
   }
 
   // Always a real check: this runs when a tenant was just saved or when the
@@ -498,9 +483,9 @@ export default function TenantsPage() {
                               // One switch at a time: two in flight can land
                               // in either order and leave the app on the one
                               // clicked first.
-                              disabled={switching !== null}
+                              disabled={switchingTo !== null}
                             >
-                              {switching === tenant.id ? (
+                              {switchingTo === tenant.id ? (
                                 <Loader2 className="animate-spin" />
                               ) : (
                                 <ArrowRightLeft />

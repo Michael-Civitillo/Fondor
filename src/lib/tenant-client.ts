@@ -41,38 +41,23 @@ function tenantInAddress(): string | null {
   return new URLSearchParams(window.location.search).get(TENANT_PARAM);
 }
 
-/** Name `id` in this tab's address, or no tenant at all. The router is told. */
-function setAddressTenant(id: string | null) {
-  const url = new URL(window.location.href);
-  if (id) url.searchParams.set(TENANT_PARAM, id);
-  else url.searchParams.delete(TENANT_PARAM);
-  // With null, and not the entry's own state: that carries the router's
-  // mark, and a change marked as the router's own is one it never hears of.
-  // Its next refresh then put the old address back, tenant and all.
-  window.history.replaceState(null, "", url);
-}
-
 /**
- * Ahead of a switch to `nextId` that somebody chose by hand: take the tenant
- * the address names out of it now, and return how to put it back, for when
- * the switch is refused.
+ * Take the tenant out of this tab's address, without telling the router.
  *
- * Now, and not when the server has answered: the router takes a change of
- * address for a move of its own, and drops one that is under way. Somebody
- * who chose a tenant and then clicked a link, before the answer was there,
- * stayed on the page they were on.
+ * The entry keeps its own state. That carries the router's mark, and a change
+ * so marked is one the router takes for its own and never hears of. It has to
+ * be that way: told (a null state), the router takes the change for a move,
+ * and drops one that is under way. A link clicked while a switch was being
+ * answered then went nowhere, whether the switch was accepted or refused.
+ *
+ * The price: the router still has the old address, and writes it back when it
+ * is asked to render this same page anew (its refresh). No page asks for that
+ * while it stays; tenant-client.test.ts reads them all to make sure.
  */
-export function leaveAddressTenant(nextId: string): () => void {
-  const named = tenantInAddress();
-  if (!named || named === nextId) return () => {};
-  const path = window.location.pathname;
-  setAddressTenant(null);
-  return () => {
-    // Only for a tab that is where it was, on that page and on that tenant:
-    // another switch may have been answered since, or a link followed.
-    const stayed = window.location.pathname === path && _currentTenantId === named;
-    if (stayed && !tenantInAddress()) setAddressTenant(named);
-  };
+function clearAddressTenant() {
+  const url = new URL(window.location.href);
+  url.searchParams.delete(TENANT_PARAM);
+  window.history.replaceState(window.history.state, "", url);
 }
 
 /**
@@ -100,12 +85,89 @@ export function setCurrentTenantState(
   tenant: Tenant | null
 ) {
   // Moved on from the tenant the address names: a reload must not go back.
-  // (A switch chosen by hand has taken it out already: leaveAddressTenant.)
-  if (tenantInAddress() && tenantInAddress() !== id) setAddressTenant(null);
+  // Now, and not when a switch is chosen: until the server has answered, the
+  // tab is still on the tenant its address names, and a reload stays on it.
+  const named = tenantInAddress();
+  if (named && named !== id) clearAddressTenant();
   _currentTenantId = id;
   _currentTenant = tenant;
   _generation++;
   notify();
+}
+
+// ---------------------------------------------------------------------------
+// A switch chosen by hand
+// ---------------------------------------------------------------------------
+
+/** For a request that only writes a line of settings: after this, it is not coming. */
+const SWITCH_TIMEOUT_MS = 20_000;
+
+let _switchingTo: string | null = null;
+const switchingListeners = new Set<() => void>();
+
+function setSwitchingTo(id: string | null) {
+  _switchingTo = id;
+  for (const fn of switchingListeners) fn();
+}
+
+/** The tenant a switch chosen by hand is going to, until the server has answered. */
+export function useSwitchingTo(): string | null {
+  return useSyncExternalStore(
+    (fn) => {
+      switchingListeners.add(fn);
+      return () => {
+        switchingListeners.delete(fn);
+      };
+    },
+    () => _switchingTo,
+    () => null
+  );
+}
+
+export type SwitchResult =
+  | { ok: true }
+  /** `answered`: the server refused. Otherwise it could not be reached. */
+  | { ok: false; answered: boolean; error: string | null };
+
+/**
+ * Make `id` the server's active tenant and move this tab to it. Resolves with
+ * null, having asked for nothing, while another switch is under way.
+ *
+ * One at a time for the whole tab, whichever control asks. The sidebar and
+ * the list of tenants each used to hold back only their own second switch:
+ * with one from each under way, the server ended on the one it handled last
+ * and the tab on the one answered last, which need not be the same one.
+ */
+export async function switchTenant(
+  id: string,
+  tenant: Tenant | null
+): Promise<SwitchResult | null> {
+  if (_switchingTo !== null) return null;
+  setSwitchingTo(id);
+  // Both controls are off until this ends, so it has to end.
+  const limit = new AbortController();
+  const timer = setTimeout(() => limit.abort(), SWITCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(`/api/tenants/${id}/activate`, {
+      method: "POST",
+      signal: limit.signal,
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      return {
+        ok: false,
+        answered: true,
+        error: typeof data?.error === "string" ? data.error : null,
+      };
+    }
+    setCurrentTenantState(id, tenant);
+    return { ok: true };
+  } catch {
+    return { ok: false, answered: false, error: null };
+  } finally {
+    clearTimeout(timer);
+    setSwitchingTo(null);
+  }
 }
 
 export function subscribeTenantId(fn: (id: string | null) => void): () => void {

@@ -6,11 +6,11 @@ import { Check, ChevronsUpDown, Building2, PlusCircle, Loader2 } from "lucide-re
 import { cn } from "@/lib/utils";
 import { tenantColorClasses } from "@/lib/tenants";
 import {
-  leaveAddressTenant,
   loadTenantList,
-  setCurrentTenantState,
   subscribeTenantsChanged,
+  switchTenant,
   useCurrentTenant,
+  useSwitchingTo,
   useTenantList,
 } from "@/lib/tenant-client";
 
@@ -20,7 +20,8 @@ export function TenantSwitcher() {
   const { tenants, status } = useTenantList();
   const { id: activeTenantId } = useCurrentTenant();
   const [open, setOpen] = useState(false);
-  const [switching, setSwitching] = useState(false);
+  // One switch at a time for the whole tab, whichever control began it.
+  const switching = useSwitchingTo() !== null;
   const [switchError, setSwitchError] = useState<string | null>(null);
 
   // The sidebar appears once signed in; if the list hasn't loaded by then
@@ -38,38 +39,22 @@ export function TenantSwitcher() {
 
   const activeTenant = tenants.find((t) => t.id === activeTenantId) ?? null;
 
-  async function switchTenant(id: string) {
+  async function choose(id: string) {
     if (id === activeTenantId || switching) return;
-    setSwitching(true);
     setSwitchError(null);
     setOpen(false);
-    const putBack = leaveAddressTenant(id);
-    try {
-      const res = await fetch(`/api/tenants/${id}/activate`, { method: "POST" });
-      if (res.ok) {
-        // The pages take it from there: each asks again for the tenant it is
-        // on now. Nothing the server renders depends on the tenant, so there
-        // is no refresh of the route. One right after the address lost its
-        // `tenant=` (see setCurrentTenantState) made the page jump to the top,
-        // and on a slow line a second switch loaded the page afresh.
-        setCurrentTenantState(id, tenants.find((t) => t.id === id) ?? null);
-      } else {
-        // A silent failure is dangerous here: the dropdown already closed, so
-        // without feedback the operator assumes the switch happened and fires
-        // the next action against the OLD tenant. A 404 also means our list is
-        // stale (tenant deleted elsewhere) — reload it.
-        putBack();
-        setSwitchError("Switch failed — still on the previous tenant");
-        void loadTenantList();
-      }
-    } catch {
-      // Without this catch a network failure became an unhandled rejection —
-      // no feedback at all.
-      putBack();
-      setSwitchError("Switch failed — still on the previous tenant");
-    } finally {
-      setSwitching(false);
-    }
+    // The pages take it from there: each asks again for the tenant it is on
+    // now. Nothing the server renders depends on the tenant, so there is no
+    // refresh of the route. One made the page jump to the top, and would now
+    // write an address with the old `tenant=` back (see clearAddressTenant).
+    const result = await switchTenant(id, tenants.find((t) => t.id === id) ?? null);
+    if (!result || result.ok) return;
+    // A silent failure is dangerous here: the dropdown already closed, so
+    // without feedback the operator assumes the switch happened and fires the
+    // next action against the OLD tenant.
+    setSwitchError("Switch failed — still on the previous tenant");
+    // A refusal can mean that our list is stale (the tenant deleted elsewhere).
+    if (result.answered) void loadTenantList();
   }
 
   // Close the menu on a click outside it, or on Escape.
@@ -182,7 +167,7 @@ export function TenantSwitcher() {
                 <button
                   key={tenant.id}
                   role="menuitem"
-                  onClick={() => switchTenant(tenant.id)}
+                  onClick={() => choose(tenant.id)}
                   className={cn(
                     "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-xs outline-none focus-visible:ring-3 focus-visible:ring-ring/40 transition-colors",
                     isActive
