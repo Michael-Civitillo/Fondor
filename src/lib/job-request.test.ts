@@ -388,6 +388,48 @@ describe("a stop for a limit that outlasted the wait", () => {
     // A limit at first, and then the server gone for good: that is what stopped it.
     assert.equal(waitedOutALimit(await stopOf(limit, limit, offline)), false);
   });
+
+  it("is not one that Google only had the last word of", async () => {
+    const limit: Step = () => json({ success: false, error: "Rate Limit Exceeded", retry: true, limited: true }, 502);
+    const busy: Step = () => json({ success: false, error: "Busy" }, 429);
+    const then = (first: Step, times: number, ...rest: Step[]) => [...Array.from({ length: times }, () => first), ...rest];
+    // Four minutes of a server that could not be reached, or of Google's
+    // faults, or of the server's own "busy", and then one "slow down": a
+    // stop, with the limit for its reason, and nobody has waited for it. It
+    // used to count as waited out, and the export then carried on at once,
+    // leaving out what Google refused for it.
+    for (const before of [offline, faulty, busy]) {
+      const stop = await stopOf(...then(before, PATIENCE_MS.length, limit));
+      assert.deepEqual(stop, { ok: false, error: "Rate Limit Exceeded", stop: "unreachable" });
+      assert.equal(waitedOutALimit(stop), false);
+    }
+    // Waited for at the last three tries, which is two minutes: not yet half.
+    assert.equal(waitedOutALimit(await stopOf(...then(offline, 6, limit))), false);
+    // At the last four it is.
+    assert.equal(waitedOutALimit(await stopOf(...then(offline, 5, limit))), true);
+    // From the first of an unbroken run: one fault in between starts it anew.
+    assert.equal(waitedOutALimit(await stopOf(...then(limit, 6, faulty, limit))), false);
+    assert.equal(waitedOutALimit(await stopOf(...then(limit, 4, faulty, limit))), true);
+    // The time the tries themselves took counts, as it does for giving up:
+    // told to wait after a hundred seconds each time, it is out of time at
+    // the fourth, with seventeen seconds of waits.
+    const slow: Step = () => new Promise((resolve) => setTimeout(() => resolve(limit() as Response), 100_000));
+    const stopped = await run([slow]);
+    assert.deepEqual([waitedOutALimit(stopped.reply as Awaited<ReturnType<typeof askForStep>>), stopped.sent()], [true, 4]);
+    // A wait that the connection coming back cut short counts for what it was.
+    const target = new EventTarget();
+    const g = globalThis as unknown as Record<string, unknown>;
+    const had = [g.addEventListener, g.removeEventListener];
+    g.addEventListener = target.addEventListener.bind(target);
+    g.removeEventListener = target.removeEventListener.bind(target);
+    try {
+      // Every wait of the last four ends as it begins.
+      const cut = await run(then(offline, 5, limit), { each: (ms) => ms > 70_000 && target.dispatchEvent(new Event("online")) });
+      assert.deepEqual(cut.reply, { ok: false, error: "Rate Limit Exceeded", stop: "unreachable" });
+    } finally {
+      [g.addEventListener, g.removeEventListener] = had;
+    }
+  });
 });
 
 describe("whatever the answers", () => {
@@ -399,17 +441,24 @@ describe("whatever the answers", () => {
   type Look = "nobody to ask" | "others answered" | "nobody answered" | "too many given up";
   const PAUSE = { success: false, error: "Rate Limit Exceeded", retry: true, limited: true };
   const FAULT = { success: false, error: "Backend Error", retry: true };
+  const BUSY = { success: false, error: "Too many requests" };
   const answer = (body: unknown, status = 502) => ({ status, json: async () => body }) as unknown as Response;
-  const after = (ms: number, body: unknown) => new Promise<Response>((resolve) => setTimeout(() => resolve(answer(body)), ms));
+  const after = (ms: number, body: unknown, status?: number) =>
+    new Promise<Response>((resolve) => setTimeout(() => resolve(answer(body, status)), ms));
   const asleep = (body: unknown) => (mock.timers.setTime(Date.now() + 8 * 3_600_000), answer(body));
-  /** `counts`: what the try adds to the time spent. One slept through counts for three minutes. */
-  const WAYS: Record<string, { pause: boolean; counts: number; send: () => Promise<Response> }> = {
-    l: { pause: true, counts: 1_000, send: () => after(1_000, PAUSE) },
-    L: { pause: true, counts: 100_000, send: () => after(100_000, PAUSE) },
+  /**
+   * `pause`: told to wait, by Google or by the server for itself ("own").
+   * `counts`: what the try adds to the time spent. One slept through counts
+   * for three minutes.
+   */
+  const WAYS: Record<string, { pause: false | "Google" | "own"; counts: number; send: () => Promise<Response> }> = {
+    l: { pause: "Google", counts: 1_000, send: () => after(1_000, PAUSE) },
+    L: { pause: "Google", counts: 100_000, send: () => after(100_000, PAUSE) },
+    b: { pause: "own", counts: 1_000, send: () => after(1_000, BUSY, 429) },
     f: { pause: false, counts: 1_000, send: () => after(1_000, FAULT) },
     F: { pause: false, counts: 100_000, send: () => after(100_000, FAULT) },
     x: { pause: false, counts: 0, send: () => Promise.reject(new TypeError("Failed to fetch")) },
-    s: { pause: true, counts: 180_000, send: async () => asleep(PAUSE) },
+    s: { pause: "Google", counts: 180_000, send: async () => asleep(PAUSE) },
     z: { pause: false, counts: 180_000, send: async () => asleep(FAULT) },
   };
   const way = (ways: string, n: number) => WAYS[ways[Math.min(n, ways.length - 1)]];
@@ -436,13 +485,18 @@ describe("whatever the answers", () => {
     if (!done) return "never ends";
     const r = await reply;
     const pauses = notes.every((note) => /Trying again in \d+ s…$/.test(note));
-    return `${r.ok ? "answered" : r.givenUp ? "given up" : r.stop} after ${sent}${pauses ? "" : ", with a wait of no length"}`;
+    const how = r.ok ? "answered" : r.givenUp ? "given up" : `${r.stop}${r.limited ? " for a limit" : ""}`;
+    return `${how} after ${sent}${pauses ? "" : ", with a wait of no length"}`;
   }
 
   function asItShould(ways: string, look: Look) {
     const canLook = look === "others answered" || look === "nobody answered";
     const last = PATIENCE_MS.length;
+    const half = PATIENCE_MS.reduce((sum, ms) => sum + ms, 0) / 2;
     let spent = 0;
+    // For how long Google has asked for a pause at every try, since the
+    // first of them. A stop is for a limit when that is half the patience.
+    let paused: number | null = null;
     for (let n = 0; ; n++) {
       const timeIsUp = spent > 6 * 60_000;
       // The others are looked at before a try. Not while it is asked to
@@ -451,19 +505,24 @@ describe("whatever the answers", () => {
       const leftOut = canLook && n > 0 && way(ways, n - 1).pause && n !== last && !timeIsUp;
       const looked = canLook && n > 0 && !leftOut && (n >= 3 || spent >= 10_000);
       spent += way(ways, n).counts;
+      if (way(ways, n).pause !== "Google") paused = null;
+      else paused = paused === null ? 0 : paused + way(ways, n).counts;
       const outOfTime = n > 0 && spent > 6 * 60_000;
       // Told to wait at this very try, with tries and time left: it waits.
       const toWait = way(ways, n).pause && n !== last && !outOfTime;
       if (looked && look === "others answered" && !toWait) return `given up after ${n + 1}`;
-      if (n === last) return `unreachable after ${n + 1}`;
+      const stopped = `unreachable${paused !== null && paused >= half ? " for a limit" : ""} after ${n + 1}`;
+      if (n === last) return stopped;
       // Out of time: that is the job, unless nobody has been looked at yet.
-      if (outOfTime && !leftOut) return `unreachable after ${n + 1}`;
+      if (outOfTime && !leftOut) return stopped;
+      if (paused !== null) paused += PATIENCE_MS[n];
     }
   }
 
+  /** Every way of `length` tries. The server's own "busy" in those of up to three: it is told from Google's by then. */
   function* every(length: number, begun = ""): Generator<string> {
     if (begun.length === length) return void (yield begun);
-    for (const one of Object.keys(WAYS)) yield* every(length, begun + one);
+    for (const one of Object.keys(WAYS)) if (one !== "b" || length < 4) yield* every(length, begun + one);
   }
 
   for (const look of ["nobody to ask", "others answered", "nobody answered", "too many given up"] as Look[]) {

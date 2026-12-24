@@ -10,6 +10,7 @@ import {
   subscribeTenantsChanged,
   switchTenant,
   useCurrentTenant,
+  useSwitchFailure,
   useSwitchingTo,
   useTenantList,
 } from "@/lib/tenant-client";
@@ -22,7 +23,11 @@ export function TenantSwitcher() {
   const [open, setOpen] = useState(false);
   // One switch at a time for the whole tab, whichever control began it.
   const switching = useSwitchingTo() !== null;
-  const [switchError, setSwitchError] = useState<string | null>(null);
+  // And the one that did not go through, whichever control began it: this is
+  // the one place that is there on every page. A silent failure is dangerous:
+  // the operator assumes the switch happened and fires the next action
+  // against the OLD tenant.
+  const failure = useSwitchFailure();
 
   // The sidebar appears once signed in; if the list hasn't loaded by then
   // (the first try was on the sign-in page), ask now.
@@ -41,20 +46,14 @@ export function TenantSwitcher() {
 
   async function choose(id: string) {
     if (id === activeTenantId || switching) return;
-    setSwitchError(null);
     setOpen(false);
     // The pages take it from there: each asks again for the tenant it is on
     // now. Nothing the server renders depends on the tenant, so there is no
     // refresh of the route. One made the page jump to the top, and would now
     // write an address with the old `tenant=` back (see clearAddressTenant).
     const result = await switchTenant(id, tenants.find((t) => t.id === id) ?? null);
-    if (!result || result.ok) return;
-    // A silent failure is dangerous here: the dropdown already closed, so
-    // without feedback the operator assumes the switch happened and fires the
-    // next action against the OLD tenant.
-    setSwitchError("Switch failed — still on the previous tenant");
     // A refusal can mean that our list is stale (the tenant deleted elsewhere).
-    if (result.answered) void loadTenantList();
+    if (result && !result.ok && result.answered) void loadTenantList();
   }
 
   // Close the menu on a click outside it, or on Escape.
@@ -148,9 +147,11 @@ export function TenantSwitcher() {
         <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />
       </button>
 
-      {switchError && (
-        <p className="mt-1 px-1 text-[11px] leading-snug text-danger">
-          {switchError}
+      {failure && (
+        <p role="alert" className="mt-1 px-1 text-[11px] leading-snug text-danger">
+          {failure.answered
+            ? "Switch failed — still on the previous tenant"
+            : "No answer from the server — still on the previous tenant here. Try again."}
         </p>
       )}
 

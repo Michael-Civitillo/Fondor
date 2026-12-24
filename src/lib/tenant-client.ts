@@ -57,7 +57,12 @@ function tenantInAddress(): string | null {
 function clearAddressTenant() {
   const url = new URL(window.location.href);
   url.searchParams.delete(TENANT_PARAM);
-  window.history.replaceState(window.history.state, "", url);
+  try {
+    window.history.replaceState(window.history.state, "", url);
+  } catch {
+    // A browser may refuse a change of address (some count them). The tab
+    // moves all the same: what is lost is that a reload stays on its tenant.
+  }
 }
 
 /**
@@ -89,6 +94,8 @@ export function setCurrentTenantState(
   // tab is still on the tenant its address names, and a reload stays on it.
   const named = tenantInAddress();
   if (named && named !== id) clearAddressTenant();
+  // "Still on the tenant from before" is over once the tab is on another.
+  if (id !== _currentTenantId) setSwitchFailure(null);
   _currentTenantId = id;
   _currentTenant = tenant;
   _generation++;
@@ -101,33 +108,94 @@ export function setCurrentTenantState(
 
 /** For a request that only writes a line of settings: after this, it is not coming. */
 const SWITCH_TIMEOUT_MS = 20_000;
+/** For asking the server afterwards which tenant it has. */
+const ASK_TIMEOUT_MS = 5_000;
 
-let _switchingTo: string | null = null;
+/** The switch under way: where to, and a promise that is kept when it has ended. */
+let _switching: { to: string; ended: Promise<void> } | null = null;
 const switchingListeners = new Set<() => void>();
 
-function setSwitchingTo(id: string | null) {
-  _switchingTo = id;
+function tellSwitching() {
   for (const fn of switchingListeners) fn();
 }
 
 /** The tenant a switch chosen by hand is going to, until the server has answered. */
+/** Told when a switch begins and when it has ended: a control is off in between. */
+export function subscribeSwitching(fn: () => void): () => void {
+  switchingListeners.add(fn);
+  return () => {
+    switchingListeners.delete(fn);
+  };
+}
+
+/** Where the switch under way is going. Null with none. */
+export function switchingTo(): string | null {
+  return _switching?.to ?? null;
+}
+
 export function useSwitchingTo(): string | null {
-  return useSyncExternalStore(
-    (fn) => {
-      switchingListeners.add(fn);
-      return () => {
-        switchingListeners.delete(fn);
-      };
-    },
-    () => _switchingTo,
-    () => null
-  );
+  return useSyncExternalStore(subscribeSwitching, switchingTo, () => null);
 }
 
 export type SwitchResult =
   | { ok: true }
-  /** `answered`: the server refused. Otherwise it could not be reached. */
+  /**
+   * `answered`: something answered, and with `error` it was the app itself,
+   * saying why it refused. Otherwise no answer came. The tab is where it was
+   * either way, and so was the server when it was last asked; whether a
+   * request that got no answer is still going to arrive is not known.
+   */
   | { ok: false; answered: boolean; error: string | null };
+export type SwitchFailure = Extract<SwitchResult, { ok: false }>;
+
+let _switchFailure: SwitchFailure | null = null;
+const failureListeners = new Set<() => void>();
+
+function setSwitchFailure(failure: SwitchFailure | null) {
+  if (_switchFailure === failure) return;
+  _switchFailure = failure;
+  for (const fn of failureListeners) fn();
+}
+
+/**
+ * The last switch, when it did not go through: until the next one begins or
+ * the tab is on another tenant. For the sidebar, which is always there. The
+ * control that asked may be gone by the time the answer comes: a switch begun
+ * in the list of tenants and refused after a link was followed said nothing
+ * anywhere, and the admin carried on in the tenant from before.
+ */
+export function useSwitchFailure(): SwitchFailure | null {
+  return useSyncExternalStore(subscribeSwitchFailure, switchFailure, () => null);
+}
+
+/** Told when there is such a switch, and when there no longer is. */
+export function subscribeSwitchFailure(fn: () => void): () => void {
+  failureListeners.add(fn);
+  return () => {
+    failureListeners.delete(fn);
+  };
+}
+
+/** The same for code outside components. */
+export function switchFailure(): SwitchFailure | null {
+  return _switchFailure;
+}
+
+/** Which tenant the server has active: null for none, undefined when it does not say. */
+async function askActiveTenant(): Promise<string | null | undefined> {
+  const limit = new AbortController();
+  const timer = setTimeout(() => limit.abort(), ASK_TIMEOUT_MS);
+  try {
+    const res = await fetch("/api/tenants", { cache: "no-store", signal: limit.signal });
+    if (!res.ok) return undefined;
+    const data = await res.json();
+    return typeof data?.activeTenantId === "string" ? data.activeTenantId : null;
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Make `id` the server's active tenant and move this tab to it. Resolves with
@@ -138,35 +206,73 @@ export type SwitchResult =
  * with one from each under way, the server ended on the one it handled last
  * and the tab on the one answered last, which need not be the same one.
  */
-export async function switchTenant(
-  id: string,
-  tenant: Tenant | null
-): Promise<SwitchResult | null> {
-  if (_switchingTo !== null) return null;
-  setSwitchingTo(id);
+export function switchTenant(id: string, tenant: Tenant | null): Promise<SwitchResult | null> {
+  return _switching ? Promise.resolve(null) : makeSwitch(id, tenant);
+}
+
+/**
+ * The same for a caller that is not a control and cannot be asked again, such
+ * as the setup guide having saved a tenant: in its turn, after whatever
+ * switch is under way. (The guide used to ask the server by itself. With a
+ * switch from the sidebar under way, the server ended on the guide's tenant
+ * and the tab on the sidebar's.)
+ */
+export async function switchTenantInTurn(id: string, tenant: Tenant | null): Promise<SwitchResult> {
+  // Looked at again after each: somebody else in turn may have begun first.
+  while (_switching) await _switching.ended;
+  return makeSwitch(id, tenant);
+}
+
+/** The switch itself. Only with none under way: it is under way from the first line on. */
+async function makeSwitch(id: string, tenant: Tenant | null): Promise<SwitchResult> {
+  let end = () => {};
+  _switching = { to: id, ended: new Promise<void>((resolve) => (end = resolve)) };
+  tellSwitching();
   // Both controls are off until this ends, so it has to end.
   const limit = new AbortController();
   const timer = setTimeout(() => limit.abort(), SWITCH_TIMEOUT_MS);
+  let failure: SwitchFailure | null = null;
   try {
-    const res = await fetch(`/api/tenants/${id}/activate`, {
-      method: "POST",
-      signal: limit.signal,
-    });
-    if (!res.ok) {
+    setSwitchFailure(null);
+    let res: Response | null = null;
+    try {
+      res = await fetch(`/api/tenants/${id}/activate`, {
+        method: "POST",
+        signal: limit.signal,
+      });
+    } catch {
+      // No answer: it never came, or not within the limit.
+    }
+    if (res && !res.ok) {
+      // The app's own refusal says why, as JSON: the tenant is gone, the
+      // session ended. Anything else is from something in between, whatever
+      // it is written in (a gateway's `{"message": …}` as much as a page).
       const data = await res.json().catch(() => null);
-      return {
-        ok: false,
-        answered: true,
-        error: typeof data?.error === "string" ? data.error : null,
-      };
+      if (typeof data?.error === "string") {
+        failure = { ok: false, answered: true, error: data.error };
+        return failure;
+      }
+    }
+    clearTimeout(timer);
+    // No answer is not a refusal, and neither is the error page of something
+    // in between. The request may have arrived all the same, and the server
+    // switched: the tab then said that the switch had failed, and was on the
+    // other tenant after its next reload. So the server is asked which one
+    // it has.
+    if (!res?.ok && (await askActiveTenant()) !== id) {
+      failure = { ok: false, answered: res !== null, error: null };
+      return failure;
     }
     setCurrentTenantState(id, tenant);
     return { ok: true };
-  } catch {
-    return { ok: false, answered: false, error: null };
   } finally {
     clearTimeout(timer);
-    setSwitchingTo(null);
+    // Over before anybody waiting for the end is told so.
+    _switching = null;
+    end();
+    tellSwitching();
+    // After the controls are back, so that the line appears with them.
+    if (failure) setSwitchFailure(failure);
   }
 }
 

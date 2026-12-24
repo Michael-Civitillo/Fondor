@@ -61,9 +61,13 @@ await build({
 const bundles = tests.map((file) =>
   path.join(outDir, path.relative(srcDir, file).replace(/\.tsx?$/, ".cjs"))
 );
+// A limit for each test file, many times what the slowest takes: a test that
+// never ends (one that waits for something that does not come, or goes round
+// without a pause) is then a failure with its name on it, and not a run that
+// hangs until whoever started it gives up.
 const result = spawnSync(
   process.execPath,
-  ["--enable-source-maps", "--test", ...bundles],
+  ["--enable-source-maps", "--test", "--test-timeout=180000", ...bundles],
   { stdio: "inherit", cwd: root }
 );
 process.exit(result.status ?? 1);

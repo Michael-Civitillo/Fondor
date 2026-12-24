@@ -313,6 +313,15 @@ const BEGUN_IS_ENOUGH = { limitOnSilence: true, begunIsEnough: true } as const;
 type GoogleRequest = NonNullable<Parameters<JWT["transporter"]["request"]>[0]>;
 
 /**
+ * The body of an answer. The client fetches with `window.fetch` where there
+ * is a window and with the node-fetch it bundles where there is none, which
+ * is every server: a web stream from the one, a Node stream from the other.
+ */
+type AnswerBody =
+  | (AsyncIterable<Uint8Array> & { cancel?: () => Promise<void>; destroy?: () => void })
+  | null;
+
+/**
  * Send a request and read its answer as it comes in, calling `heard` at every
  * piece. With `begunIsEnough`, an answer that is not a refusal is left as soon
  * as it has begun.
@@ -337,11 +346,30 @@ function readAsItComes<R>(
     // What was asked for, by whoever asked: not a stream.
     res.config = prepared;
     heard();
-    const body = res.data as unknown as
-      | (AsyncIterable<Uint8Array> & { cancel?: () => Promise<void> })
-      | null;
-    if (begunIsEnough && res.ok) {
-      await body?.cancel?.().catch(() => {});
+    if (!res.ok) {
+      // A refusal is short, and is read whole by the answer's own means. That
+      // is what marks it as read, and the client keeps what Google said only
+      // of an answer that is: node-fetch does not count a body that was read
+      // piece by piece. On a server every refusal then came out with its
+      // status and nothing else, so that a limit known by its reason was
+      // taken for a mailbox that can't be read.
+      const text = await res.text();
+      let said: unknown = text;
+      try {
+        said = JSON.parse(text);
+      } catch {
+        // Not JSON (a proxy's page, or nothing): as it is.
+      }
+      res.data = said as typeof res.data;
+      return res;
+    }
+    const body = res.data as unknown as AnswerBody;
+    if (begunIsEnough) {
+      // Given back unread, by whichever means the stream has. Left alone, a
+      // Node stream kept its connection open, with Google still writing the
+      // message into it.
+      if (typeof body?.cancel === "function") await body.cancel().catch(() => {});
+      else body?.destroy?.();
       res.data = {} as typeof res.data;
       return res;
     }
@@ -353,22 +381,17 @@ function readAsItComes<R>(
     // Tens of megabytes for one message: each copy is let go before the next.
     const whole = Buffer.concat(pieces);
     pieces = [];
-    const text = whole.toString("utf-8");
-    let data: unknown = text;
     try {
-      data = JSON.parse(text);
+      res.data = JSON.parse(whole.toString("utf-8")) as typeof res.data;
     } catch {
-      // A refusal may be anything. What Google served has to be whole: one
-      // that is not was cut short on the way, and is asked for again like any
-      // other answer that got lost. (It used to count against the message,
-      // which was left out of the export at the first such answer.)
-      if (res.ok) {
-        throw Object.assign(new Error("Google's answer was cut short on the way."), {
-          code: "ERR_STREAM_PREMATURE_CLOSE",
-        });
-      }
+      // What Google served has to be whole: one that is not was cut short on
+      // the way, and is asked for again like any other answer that got lost.
+      // (It used to count against the message, which was left out of the
+      // export at the first such answer.)
+      throw Object.assign(new Error("Google's answer was cut short on the way."), {
+        code: "ERR_STREAM_PREMATURE_CLOSE",
+      });
     }
-    res.data = data as typeof res.data;
     return res;
   };
   return send({ ...opts, adapter });

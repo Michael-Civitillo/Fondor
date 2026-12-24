@@ -8,16 +8,21 @@ import { waitedOutALimit, type JobReply } from "./job-request";
 export class ExportCarryOn {
   private served: string | null = null;
   private impatient = false;
+  /** This export has carried on past a limit, at some point. */
+  private pastALimit = false;
 
   /**
    * Whether "Carry on" is worth offering after `reply` stopped an export
    * with `exported` messages in its file. With mail in the file, ending is
    * for the operator to decide. With none there is nothing to lose by
-   * starting again, except when it stopped for a limit: starting again
-   * would only meet that again, and carrying on can get past it.
+   * starting again, except the wait for a limit. So it is offered when the
+   * export stopped for one: starting again would only meet that again, and
+   * carrying on can get past it. And at whatever stops an export that has
+   * carried on past one: a session that ended at the very next request left
+   * only "Start export", which waited the same minutes for the same limit.
    */
   mayCarryOn(reply: JobReply<unknown>, exported: number): boolean {
-    return exported > 0 || waitedOutALimit(reply);
+    return exported > 0 || this.pastALimit || waitedOutALimit(reply);
   }
 
   /**
@@ -26,7 +31,7 @@ export class ExportCarryOn {
    * between, or a server that could not be reached, does not undo it.
    */
   carriedOn(reply: JobReply<unknown>): void {
-    if (waitedOutALimit(reply)) this.impatient = true;
+    if (waitedOutALimit(reply)) this.impatient = this.pastALimit = true;
   }
 
   /** A request was answered, with these messages. */

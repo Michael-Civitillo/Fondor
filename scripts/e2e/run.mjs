@@ -1416,6 +1416,49 @@ try {
   await page.unroute(/\/groups\?_rsc=/);
   await page.unroute("**/api/tenants/*/activate");
 
+  // A switch that gets no answer is not one that was refused: the server may
+  // have switched. And one that is refused is said by the sidebar, wherever
+  // it was begun: its own page may be gone by then.
+  console.log("\nTenants: a switch without an answer, and one refused later");
+  const tenantButton = page.getByRole("button", { name: /^Active tenant/ });
+  const switchLine = page.locator("[data-tenant-switcher] [role=alert]");
+  const chooseTenant = async (name) => {
+    await tenantButton.click();
+    await page.getByRole("menuitem", { name }).click();
+  };
+  const serverIsOn = async () => (await api("GET", "/api/tenants")).body?.activeTenantId;
+  // The server switches, and its answer is lost on the way back.
+  await page.route("**/api/tenants/*/activate", async (route) => { await route.fetch(); await route.abort(); });
+  await chooseTenant("Ordinary");
+  await page.getByRole("button", { name: /^Active tenant: Ordinary/ }).waitFor({ timeout: 15_000 }).catch(() => {});
+  eq("a switch whose answer was lost moves the tab to where the server is", [await tenantButton.getAttribute("aria-label"), await switchLine.count(), await serverIsOn()], ["Active tenant: Ordinary. Click to switch.", 0, ordinaryId]);
+  await page.unroute("**/api/tenants/*/activate");
+  // The request never arrives.
+  await page.route("**/api/tenants/*/activate", (route) => route.abort());
+  await chooseTenant("Example Corp");
+  await switchLine.waitFor({ timeout: 15_000 }).catch(() => {});
+  eq("one that never arrived says so, and the tab is where it was", [await switchLine.innerText().catch(() => null), await tenantButton.getAttribute("aria-label"), await serverIsOn()], ["No answer from the server — still on the previous tenant here. Try again.", "Active tenant: Ordinary. Click to switch.", ordinaryId]);
+  await page.unroute("**/api/tenants/*/activate");
+  // Begun in the list of tenants, and refused once a link has been followed.
+  await page.goto(`${BASE}/tenants`);
+  await page.getByRole("button", { name: "Switch to Example Corp" }).waitFor();
+  const refusedLater = holdBack();
+  await page.route("**/api/tenants/*/activate", async (route) => {
+    await refusedLater.held;
+    await route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "Tenant not found" }) });
+  });
+  await page.getByRole("button", { name: "Switch to Example Corp" }).click();
+  await page.locator('nav a[href="/groups"]').first().click();
+  await page.waitForURL("**/groups", { timeout: 10_000 }).catch(() => {});
+  eq("a link is followed while a switch from the list of tenants is under way", [new URL(page.url()).pathname, await switchLine.count()], ["/groups", 0]);
+  refusedLater.go();
+  await switchLine.waitFor({ timeout: 15_000 }).catch(() => {});
+  eq("and when that switch is refused, the sidebar says so on the page that is there", [await switchLine.innerText().catch(() => null), await tenantButton.getAttribute("aria-label")], ["Switch failed — still on the previous tenant", "Active tenant: Ordinary. Click to switch."]);
+  await page.unroute("**/api/tenants/*/activate");
+  await chooseTenant("Example Corp");
+  await page.getByRole("button", { name: /^Active tenant: Example Corp/ }).waitFor({ timeout: 15_000 }).catch(() => {});
+  eq("the line is gone with the next switch, which goes through", [await tenantButton.getAttribute("aria-label"), await switchLine.count(), await serverIsOn()], ["Active tenant: Example Corp. Click to switch.", 0, firstTenant.id]);
+
   await api("DELETE", `/api/tenants/${ordinaryId}`);
   await api("POST", `/api/tenants/${firstTenant.id}/activate`);
 

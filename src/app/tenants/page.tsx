@@ -302,7 +302,9 @@ export default function TenantsPage() {
     if (!result) return;
     if (result.ok) setState((prev) => ({ ...prev, activeTenantId: id }));
     else if (result.answered) setError(result.error ?? "Failed to switch tenant");
-    else setError("Could not reach the server.");
+    // Not "could not reach the server": it may have been reached. It is not
+    // on that tenant as far as it could be asked, and this tab certainly not.
+    else setError("No answer came back from the server, so this tab is still on the tenant it was on. Try again.");
   }
 
   // Always a real check: this runs when a tenant was just saved or when the

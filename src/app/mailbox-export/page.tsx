@@ -489,7 +489,8 @@ export default function MailboxExport() {
         if (!reply.ok) {
           // With mail in the file already, hours of it perhaps, ending here
           // is for the operator to decide. So it is for a limit that outlasted
-          // the wait, with or without mail in the file.
+          // the wait, with or without mail in the file, and for whatever
+          // stops an export that has carried on past one.
           if (carry.mayCarryOn(reply, exported) && (await askWhetherToCarryOn(reply.error))) {
             carry.carriedOn(reply);
             continue;

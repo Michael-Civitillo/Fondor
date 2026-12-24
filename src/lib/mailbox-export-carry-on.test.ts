@@ -181,4 +181,26 @@ describe("what the page keeps of an export from one request to the next", () => 
     assert.equal(carry.mayCarryOn(LIMIT, 0), true);
     for (const reply of [AWAY, SIGNED_OUT, REFUSED]) assert.equal(carry.mayCarryOn(reply, 0), false);
   });
+
+  it("keeps offering it to an export that has carried on past a limit, whatever stops it next", () => {
+    // Stopped by a limit before anything was exported, and carried on. The
+    // session ends at that request: without the offer there was "Start
+    // export" alone, to wait out the same limit for the same minutes.
+    const carry = new ExportCarryOn();
+    carry.carriedOn(LIMIT);
+    for (const reply of [AWAY, SIGNED_OUT, REFUSED]) assert.equal(carry.mayCarryOn(reply, 0), true);
+    // Carried on with after signing in again, the word is still said.
+    carry.carriedOn(SIGNED_OUT);
+    assert.equal(carry.query(), "&impatient=true");
+    // And so once that request was answered, with every message left out:
+    // nothing is in the file, and the wait is still there to lose.
+    carry.answered([]);
+    for (const reply of [AWAY, SIGNED_OUT, REFUSED]) assert.equal(carry.mayCarryOn(reply, 0), true);
+    assert.equal(carry.query(), "");
+    // Not for an export that carried on past something else.
+    const other = new ExportCarryOn();
+    other.carriedOn(AWAY);
+    other.carriedOn(SIGNED_OUT);
+    for (const reply of [AWAY, SIGNED_OUT, REFUSED]) assert.equal(other.mayCarryOn(reply, 0), false);
+  });
 });

@@ -45,7 +45,7 @@ import {
   TENANT_COLOR_CLASSES,
   type TenantColor,
 } from "@/lib/tenants";
-import { notifyTenantsChanged, setCurrentTenantState } from "@/lib/tenant-client";
+import { notifyTenantsChanged, switchTenantInTurn } from "@/lib/tenant-client";
 import type { Tenant } from "@/lib/tenant-types";
 import { ScopePreflightPanel, type PreflightState } from "@/components/scope-preflight-panel";
 import { connectionIsHealthy } from "@/lib/connection-diagnosis";
@@ -312,11 +312,11 @@ export default function SetupPage() {
       if (!created) {
         // The first tenant is activated by the server on add. Activate
         // explicitly anyway, and move this tab to it, so the check and what
-        // follows use this one.
-        const activated = await fetch(`/api/tenants/${id}/activate`, { method: "POST" }).catch(
-          () => null
-        );
-        if (activated?.ok) setCurrentTenantState(id, data.tenant as Tenant);
+        // follows use this one. As every switch of this tab is made, in its
+        // turn: asked for by itself while one from the sidebar was under
+        // way, it left the server on this tenant and the tab on that one.
+        // The sidebar says so when it does not go through.
+        await switchTenantInTurn(id, data.tenant as Tenant);
       }
       setCreated({ id, name });
       // Saved with the tenant: neither secret stays in page state. The key

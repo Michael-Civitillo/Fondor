@@ -76,8 +76,9 @@ export type JobReply<T> =
        */
       stop: null | "signed-out" | "unreachable";
       /**
-       * With "unreachable": Google itself asked for a pause, to the last try.
-       * A limit has then been waited for as long as it makes sense to.
+       * With "unreachable": Google itself asked for a pause, at every try
+       * to the last one and for at least half of all the time there is to
+       * wait. A limit has then been waited for as long as it makes sense to.
        */
       limited?: true;
     };
@@ -85,7 +86,9 @@ export type JobReply<T> =
 /**
  * Whether a job stopped because Google asked it to wait for longer than it
  * waits. Not for a server that could not be reached, a session that ended,
- * or the server's own "busy": nothing was waited out then.
+ * or the server's own "busy": nothing was waited out then. And not for a
+ * pause that Google asked for at the last try alone, after minutes of
+ * something else: nobody has waited for that one yet.
  */
 export const waitedOutALimit = (reply: JobReply<unknown>): boolean =>
   !reply.ok && reply.stop === "unreachable" && reply.limited === true;
@@ -163,6 +166,11 @@ export async function askForStep<T>(
   let limited = false;
   // And it was Google that asked, not the server for itself (see errorResponse).
   let byGoogle = false;
+  // For how long Google has asked at every try, from the first of them: the
+  // waits and the tries themselves, counted as `spent` counts them. Null
+  // when the last try was told something else, or nothing.
+  let pausedFor: number | null = null;
+  const waitedOutAfter = patience.reduce((sum, ms) => sum + ms, 0) / 2;
   // The look at the others was left out before this try, as it was asked to wait.
   let unlooked = false;
   // The time is up with that look still left out: one more try, after it.
@@ -229,7 +237,9 @@ export async function askForStep<T>(
       error = "Could not reach the server.";
     }
     failedAt = Date.now();
-    spent += Math.min(failedAt - sentAt, ONE_TRY_MS);
+    const took = Math.min(failedAt - sentAt, ONE_TRY_MS);
+    spent += took;
+    pausedFor = !byGoogle ? null : pausedFor === null ? 0 : pausedFor + took;
     const tooLong = tries > 0 && spent > GIVE_UP_AFTER_MS;
     // Told to wait just now: then it waits, while there is patience and time
     // for it. What the look before this try found was about the tries before.
@@ -247,11 +257,20 @@ export async function askForStep<T>(
     // before it, and that one decides between giving up the step and the job.
     if (tooLong && unlooked && tries < patience.length) closing = true;
     else if (tries >= patience.length || tooLong) {
-      return { ok: false, error, stop: "unreachable", ...(byGoogle ? { limited: true as const } : {}) };
+      // A limit that was waited out, and not one that was only the last
+      // word: after four minutes of a server that could not be reached, a
+      // single "slow down" from Google has been waited for by nobody. Taken
+      // for waited out, it had the export carry on at once and leave out
+      // what Google refused for it.
+      const waitedOut = pausedFor !== null && pausedFor >= waitedOutAfter;
+      return { ok: false, error, stop: "unreachable", ...(waitedOut ? { limited: true as const } : {}) };
     }
     const ms = patience[tries];
     opts.onWait?.(`${sentence(error)} Trying again in ${Math.round(ms / 1000)} s…`);
+    const from = Date.now();
     await wait(ms, opts.signal);
+    // As long as it really was: a wait ends early when the connection is back.
+    if (pausedFor !== null) pausedFor += Math.max(0, Math.min(Date.now() - from, ms));
     opts.onWait?.(null);
   }
 }
