@@ -114,7 +114,13 @@ Linux, `lsof` on macOS; Windows doesn't let such a folder be moved).
 the version and the computer, and is written again every minute. A launch that
 finds a lock from another computer, less than three and a half minutes old,
 stops and names that computer: on a shared drive, two servers would write over
-each other's settings. The lock is looked at once more when the server is up,
+each other's settings. Two computers with the same name are told apart by
+the id the system keeps for its installation (`/etc/machine-id`, macOS's
+`IOPlatformUUID`, Windows's `MachineGuid`) and by their network hardware: the
+lock holds a hash of the id and of each address built into the computer, never
+the id or an address. Copies of one disk image that also show no network
+hardware of their own are told apart by name alone, so give those different
+names. The lock is looked at once more when the server is up,
 for two computers starting at once, and at every rewrite: a server that finds
 another one's lock there (it was asleep, or cut off from the drive) stops and
 says so. One whose server holds its port but gives no answer is waited for (20

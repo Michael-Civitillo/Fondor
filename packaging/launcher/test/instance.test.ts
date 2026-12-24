@@ -18,6 +18,10 @@ import {
   INSTANCE_PROOF_LABEL,
   isAddressTaken,
   isOlderVersion,
+  machineId,
+  machineMarks,
+  parseMachineId,
+  thisMachine,
   isPortAvailable,
   isPortFree,
   LOCK_REFRESH_MS,
@@ -107,6 +111,8 @@ describe("launcher.lock", () => {
     startedAt: "2026-01-01T00:00:00.000Z",
     token: generateInstanceToken(),
     computer: "front-desk",
+    machine: "fedcba9876543210",
+    marks: ["0123456789abcdef"],
     version: "1.2.3",
     ...overrides,
   });
@@ -116,6 +122,17 @@ describe("launcher.lock", () => {
     const written = record();
     writeLock(file, written);
     assert.deepEqual(readLock(file), written);
+  });
+
+  it("reads the marks of the computer, and nothing else in their place", () => {
+    const file = path.join(tmpRoot, "marks.lock");
+    writeLock(file, { ...record(), marks: ["0123456789abcdef", "AB:CD:EF:00:11:22", 7, "fedcba9876543210"] as string[] });
+    assert.deepEqual(readLock(file)?.marks, ["0123456789abcdef", "fedcba9876543210"]);
+    writeLock(file, { ...record(), machine: "3C:22:FB:12:34:56" });
+    assert.equal(readLock(file)?.machine, null);
+    // A lock from before there were any.
+    fs.writeFileSync(file, JSON.stringify({ pid: 1, port: 3000 }));
+    assert.deepEqual([readLock(file)?.marks, readLock(file)?.machine], [null, null]);
   });
 
   it("is readable by its owner only", { skip: process.platform === "win32" }, () => {
@@ -353,6 +370,50 @@ describe("findRunningInstance", () => {
       assert.equal(found.kind, "elsewhere");
     });
 
+    it("knows another computer of the same name by its hardware", async () => {
+      const twin = { computer: "back-office", marks: ["cccccccccccccccc"] };
+      const mine = { ...here, machine: { id: null, marks: ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"] } };
+      const file = lockAt("twin.lock", twin);
+      assert.deepEqual(await findRunningInstance(file, mine), { kind: "elsewhere", computer: "back-office" });
+      // Whatever a process of that number is doing here.
+      assert.equal((await findRunningInstance(file, { ...mine, ...finds("other") })).kind, "elsewhere");
+      // Some hardware in common says nothing: every computer with the same
+      // software for a private network shows the same made-up card.
+      const shared = lockAt("shared-card.lock", { ...twin, marks: ["bbbbbbbbbbbbbbbb", "dddddddddddddddd"] });
+      assert.equal((await findRunningInstance(shared, mine)).kind, "elsewhere");
+      // More of the same hardware, or less of it: this computer, in or out of
+      // its dock, where that process is gone.
+      for (const marks of [["bbbbbbbbbbbbbbbb"], ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "dddddddddddddddd"]]) {
+        assert.equal((await findRunningInstance(lockAt("docked.lock", { ...twin, marks }), mine)).kind, "none");
+      }
+      // No hardware to go by on either side: by name, as before.
+      assert.equal((await findRunningInstance(file, { ...here, machine: { id: null, marks: [] } })).kind, "none");
+      assert.equal((await findRunningInstance(lockAt("bare.lock", { computer: "back-office" }), mine)).kind, "none");
+    });
+
+    it("knows another computer of the same name by the id its system keeps", async () => {
+      // Two laptops on Wi-Fi, which show no hardware of their own.
+      const mine = { ...here, machine: { id: "1111111111111111", marks: [] } };
+      const file = lockAt("other-id.lock", { computer: "back-office", machine: "2222222222222222" });
+      assert.deepEqual(await findRunningInstance(file, mine), { kind: "elsewhere", computer: "back-office" });
+      // The same id, or none on one side: nothing says it is another one.
+      assert.equal((await findRunningInstance(lockAt("same-id.lock", { computer: "back-office", machine: "1111111111111111" }), mine)).kind, "none");
+      assert.equal((await findRunningInstance(file, { ...here, machine: { id: null, marks: [] } })).kind, "none");
+      // Copies of one disk image have one id: there the hardware tells.
+      const copy = lockAt("copy.lock", { computer: "back-office", machine: "1111111111111111", marks: ["cccccccccccccccc"] });
+      assert.equal((await findRunningInstance(copy, { ...here, machine: { id: "1111111111111111", marks: ["aaaaaaaaaaaaaaaa"] } })).kind, "elsewhere");
+    });
+
+    it("knows its own when all its network hardware has changed, if the server answers here", async () => {
+      const file = lockAt("moved.lock", { computer: "back-office", marks: ["cccccccccccccccc"], version: "1.0.0" });
+      const found = await findRunningInstance(file, {
+        ...finds("ours"),
+        computer: "back-office",
+        machine: { id: null, marks: ["aaaaaaaaaaaaaaaa"] },
+      });
+      assert.deepEqual(found, { kind: "ours", ...where, version: "1.0.0" });
+    });
+
     it("knows its own when the computer has only been renamed", async () => {
       const file = lockAt("renamed.lock", { computer: "laptop.home", version: "1.0.0" });
       const found = await findRunningInstance(file, { ...finds("silent", "ours"), patienceMs: 5000, computer: "laptop.office" });
@@ -371,6 +432,68 @@ describe("isOlderVersion", () => {
   });
 });
 
+describe("machineMarks", () => {
+  const nic = (mac: string, internal = false) => ({ address: "192.0.2.1", netmask: "255.255.255.0", family: "IPv4" as const, mac, internal, cidr: null });
+
+  it("goes by the hardware a computer was built with, and never writes it down as it is", () => {
+    const marks = machineMarks({
+      lo: [nic("00:00:00:00:00:00", true)],
+      eth0: [nic("3C:22:FB:12:34:56"), nic("3c:22:fb:12:34:56")],
+      wlan0: [nic("a4:83:e7:00:00:01")],
+      // Made up by software: the same wherever that is installed, or new with every network.
+      vboxnet0: [nic("0a:00:27:00:00:00")],
+      docker0: [nic("02:42:ac:11:00:02")],
+      private: [nic("f2:9a:10:00:00:01")],
+      tun0: [nic("00:00:00:00:00:00")],
+      odd: [nic("")],
+    });
+    assert.equal(marks.length, 2);
+    assert.ok(marks.every((m) => /^[0-9a-f]{16}$/.test(m)), marks.join());
+    assert.deepEqual(marks, machineMarks({ a: [nic("a4:83:e7:00:00:01")], b: [nic("3c:22:fb:12:34:56")] }));
+    assert.deepEqual(machineMarks({ lo: [nic("00:00:00:00:00:00", true)], docker0: [nic("02:42:ac:11:00:02")] }), []);
+    // And whatever this computer has, it can be read back from a lock.
+    const file = path.join(tmpRoot, "own-marks.lock");
+    writeLock(file, { pid: 1, port: 1, host: "127.0.0.1", startedAt: "", token: null, ...thisMachine(), machine: machineId(), marks: machineMarks() });
+    assert.deepEqual([readLock(file)?.machine, readLock(file)?.marks], [machineId(), machineMarks()]);
+    assert.deepEqual(thisMachine(), { id: machineId(), marks: machineMarks() });
+  });
+
+  it("finds the id each system keeps, in the words that system says it in", () => {
+    const id = "9f2c1e7ab4d04c6e8a31f05d7b62c9e4";
+    assert.equal(parseMachineId("linux", `${id}\n`), id);
+    const mac = [
+      '+-o J314sAP  <class IOPlatformExpertDevice, id 0x100000254, registered, matched, active, busy 0 (0 ms), retain 40>',
+      "    {",
+      '      "IOPlatformSerialNumber" = "C02XXXXXXXXX"',
+      '      "IOPlatformUUID" = "9F2C1E7A-B4D0-4C6E-8A31-F05D7B62C9E4"',
+      '      "manufacturer" = <"Apple Inc.">',
+      "    }",
+    ].join("\n");
+    assert.equal(parseMachineId("darwin", mac), id);
+    const windows = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    9f2c1e7a-b4d0-4c6e-8a31-f05d7b62c9e4\r\n\r\n";
+    assert.equal(parseMachineId("win32", windows), id);
+    // None there, cut short, in another system's words, or never given one.
+    for (const [platform, text] of [
+      ["linux", ""],
+      ["linux", "uninitialized\n"],
+      ["linux", id.slice(0, 31)],
+      ["linux", mac],
+      ["darwin", `${id}\n`],
+      ["darwin", '"IOPlatformUUID" = "9F2C1E7A-B4D0"'],
+      ["win32", "ERROR: The system was unable to find the specified registry key or value.\r\n"],
+      ["win32", "    MachineGuid    REG_SZ    \r\n"],
+      ["linux", "0".repeat(32)],
+      ["darwin", '"IOPlatformUUID" = "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF"'],
+      ["win32", "    MachineGuid    REG_SZ    00000000-0000-0000-0000-000000000000\r\n"],
+    ] as const) {
+      assert.equal(parseMachineId(platform, text), null, `${platform}: ${text.slice(0, 40)}`);
+    }
+    // This computer's own, hashed, or none: and the same each time it is asked.
+    assert.ok(machineId() === null || /^[0-9a-f]{16}$/.test(machineId()!));
+    assert.equal(machineId(), machineId());
+  });
+});
+
 describe("refreshLock", () => {
   const mine: LockRecord = {
     pid: process.pid,
@@ -379,6 +502,8 @@ describe("refreshLock", () => {
     startedAt: new Date().toISOString(),
     token: generateInstanceToken(),
     computer: "here",
+    machine: "1111111111111111",
+    marks: ["aaaaaaaaaaaaaaaa"],
     version: "1.0.0",
   };
   const other: LockRecord = { ...mine, pid: 4242, port: 2, token: generateInstanceToken() };
@@ -389,6 +514,7 @@ describe("refreshLock", () => {
   };
   const deps = (found: AtPort, alive = true): FindDeps => ({
     computer: "here",
+    machine: { id: "1111111111111111", marks: ["aaaaaaaaaaaaaaaa"] },
     isAlive: () => alive,
     ask: async () => found,
     patienceMs: 0,
@@ -397,9 +523,11 @@ describe("refreshLock", () => {
   it("keeps its own lock fresh, under the name the computer has now", async () => {
     const file = setUp("own", mine);
     fs.utimesSync(file, new Date(0), new Date(0));
-    assert.equal(await refreshLock(file, mine, { computer: "here.office" }), null);
+    // In a dock, with other network hardware than before.
+    const now = { computer: "here.office", machine: { id: "1111111111111111", marks: ["bbbbbbbbbbbbbbbb"] } };
+    assert.equal(await refreshLock(file, mine, now), null);
     assert.ok(Date.now() - fs.statSync(file).mtimeMs < 60_000);
-    assert.deepEqual(readLock(file), { ...mine, computer: "here.office" });
+    assert.deepEqual(readLock(file), { ...mine, computer: "here.office", marks: ["bbbbbbbbbbbbbbbb"] });
     assert.deepEqual(fs.readdirSync(tmpRoot).filter((n) => n.startsWith("refresh-own.lock.")), []);
   });
 
@@ -420,6 +548,28 @@ describe("refreshLock", () => {
     const busy = setUp("busy", other);
     assert.equal(await refreshLock(busy, mine, deps("silent")), null);
     assert.equal(readLock(busy)?.pid, 4242);
+  });
+
+  it("is not taken in by another computer of the same name, at the same port", async () => {
+    // Two laptops out of the same box, one folder on a shared drive.
+    for (const [name, sign] of [
+      ["hardware", { marks: ["cccccccccccccccc"] }],
+      ["id", { machine: "2222222222222222", marks: [] }],
+    ] as const) {
+      const twin: LockRecord = { ...mine, pid: 4242, token: generateInstanceToken(), ...sign, marks: [...sign.marks] };
+      const file = setUp(`twin-${name}`, twin);
+      assert.deepEqual(await refreshLock(file, mine, deps("nobody", false)), { kind: "elsewhere", computer: "here" }, name);
+      assert.deepEqual(readLock(file), twin, name);
+      // Its lock no longer written: that server is gone, and this one stays.
+      fs.utimesSync(file, new Date(Date.now() - 600_000), new Date(Date.now() - 600_000));
+      assert.equal(await refreshLock(file, mine, deps("nobody", false)), null, name);
+      assert.equal(readLock(file)?.token, mine.token, name);
+    }
+    // One with nothing to tell it by is told apart by name alone, as before.
+    const bare: LockRecord = { ...mine, pid: 4242, token: generateInstanceToken(), machine: null, marks: null };
+    const unmarked = setUp("unmarked", bare);
+    assert.equal(await refreshLock(unmarked, mine, deps("nobody", false)), null);
+    assert.equal(readLock(unmarked)?.token, mine.token);
   });
 
   it("takes back the lock of a server that is gone, and one that was deleted", async () => {

@@ -37,6 +37,8 @@ import {
   isPortAvailable,
   isPortSetAside,
   LOCK_REFRESH_MS,
+  machineId,
+  machineMarks,
   PORT_FALLBACK_SPAN,
   refreshLock,
   removeOwnLock,
@@ -314,7 +316,7 @@ async function handOver(
   }
   if (running.kind === "elsewhere") {
     error(
-      `Open Admin is running on another computer, ${running.computer}, with this same ` +
+      `Open Admin is running on ${otherComputer(running.computer)} with this same ` +
         `data folder (${dataDir}). Two at once would write over each other's settings.`
     );
     plain(
@@ -381,12 +383,17 @@ async function stepAside(rival: Rival, dataDir: string): Promise<never> {
   stopServing();
   error(
     rival.kind === "elsewhere"
-      ? `Open Admin was started on another computer, ${rival.computer}, and that one has ` +
+      ? `Open Admin was started on ${otherComputer(rival.computer)} and that one has ` +
           `this data folder now (${dataDir}).`
       : `Another copy of Open Admin (process ${rival.pid}) has this data folder now (${dataDir}).`
   );
   plain("This one has stopped, because two at once would write over each other's settings.");
   return finish(EXIT_STARTING_ELSEWHERE, userArgs.length, "has stopped");
+}
+
+/** Another computer by name, which may be the name this one has too. */
+function otherComputer(name: string): string {
+  return name === os.hostname() ? `another computer that is also called ${name},` : `another computer, ${name},`;
 }
 
 /** The lock file as it is, to see whether anybody has written it since. */
@@ -665,6 +672,8 @@ async function startUnderLock(
     startedAt: new Date().toISOString(),
     token: instanceToken,
     computer: os.hostname(),
+    machine: machineId(),
+    marks: machineMarks(),
     version: __APP_VERSION__,
   };
   writeLock(lockFile, lock);
