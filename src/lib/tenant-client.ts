@@ -68,8 +68,10 @@ export function leaveAddressTenant(nextId: string): () => void {
   const path = window.location.pathname;
   setAddressTenant(null);
   return () => {
-    // Only on the page it was taken from: the tab may have moved on since.
-    if (window.location.pathname === path && !tenantInAddress()) setAddressTenant(named);
+    // Only for a tab that is where it was, on that page and on that tenant:
+    // another switch may have been answered since, or a link followed.
+    const stayed = window.location.pathname === path && _currentTenantId === named;
+    if (stayed && !tenantInAddress()) setAddressTenant(named);
   };
 }
 

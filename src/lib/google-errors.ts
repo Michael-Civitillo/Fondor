@@ -394,6 +394,9 @@ async function answerTo(ask: () => Promise<unknown>): Promise<"answered" | "refu
  */
 const OUTAGE_AT = 3;
 
+/** Times that a limit has to be met by one thing alone: see readSurely. */
+const LIMIT_OF_ITS_OWN = 4;
+
 /**
  * Read one of many things, telling a fault of its own from Google being away.
  *
@@ -407,24 +410,36 @@ const OUTAGE_AT = 3;
  * A limit on how fast Google may be asked is not the fault of the one thing:
  * that is thrown as it is, for the caller to wait out. Unless that has been
  * done (`impatient`): the wait ran out, and somebody carries on by hand. A
- * limit still met then, while `other` is answered, is told like any other
- * fault, or a job could never get past the one thing that Google answers that
+ * job could otherwise never get past the one thing that Google answers that
  * way every time.
+ *
+ * It takes more to be taken for that than for a fault, though. A limit on
+ * everything lets some calls through, and with `other` asked until it is
+ * answered, one request in a mailbox that was refused nine times in ten left
+ * out several messages that had nothing wrong with them. So `other` is then
+ * asked `atOnce`, a single time with nothing tried again, and it has to be
+ * answered like that LIMIT_OF_ITS_OWN times, each after this was refused
+ * through all its tries. Faults are counted apart from that: one of them
+ * after a few limits is still a single fault.
  */
 export async function readSurely<T>(
   read: () => Promise<T>,
-  other: () => Promise<unknown>,
+  other: (atOnce: boolean) => Promise<unknown>,
   opts: { impatient?: boolean } = {}
 ): Promise<T> {
-  for (let again = false; ; again = true) {
+  let faults = 0;
+  let limits = 0;
+  for (;;) {
     try {
       return await read();
     } catch (e) {
       if (isAbortError(e) || !isPassingFailure(e)) throw e;
-      if (isQuotaRefusal(e) && !opts.impatient) throw e;
-      if (!(await isAnswered(other))) throw e;
+      const limit = isQuotaRefusal(e);
+      if (limit && !opts.impatient) throw e;
+      if (!(await isAnswered(() => other(limit)))) throw e;
       // One that sat out its time limit has done so twice by now.
-      if (again || e instanceof GoogleTimeoutError) throw new OwnFaultError(e);
+      if (e instanceof GoogleTimeoutError) throw new OwnFaultError(e);
+      if (limit ? ++limits >= LIMIT_OF_ITS_OWN : ++faults >= 2) throw new OwnFaultError(e);
     }
   }
 }

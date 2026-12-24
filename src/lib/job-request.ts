@@ -218,11 +218,12 @@ export async function askForStep<T>(
       return { ok: false, error, stop: null, givenUp: true };
     }
     const tooLong = tries > 0 && spent > GIVE_UP_AFTER_MS;
-    // Out of time while it was only ever asked to wait: whether that is this
-    // step alone or everybody has not been looked at. How long a try is going
-    // to take is not known beforehand, so it gets one more, with the look
+    // Out of time, with the look at the others left out before this try: it
+    // had been asked to wait. Whether this is the one step or everybody is
+    // not known, then, whatever this try was told. How long a try is going to
+    // take is not known beforehand either, so it gets one more, with the look
     // before it, and that one decides between giving up the step and the job.
-    if (tooLong && limited && unlooked && tries < patience.length) closing = true;
+    if (tooLong && unlooked && tries < patience.length) closing = true;
     else if (tries >= patience.length || tooLong) return { ok: false, error, stop: "unreachable" };
     const ms = patience[tries];
     opts.onWait?.(`${sentence(error)} Trying again in ${Math.round(ms / 1000)} s…`);

@@ -5418,7 +5418,7 @@ export async function transferDriveFoldersOwnership(
     const q = `'${escapedParent}' in parents and trashed = false`;
     const pageSize = Math.min(TRANSFER_LIST_PAGE, Math.max(1, budget));
 
-    const listPage = (query: string, size: number, pageToken?: string) =>
+    const listPage = (query: string, size: number, pageToken?: string, atOnce = false) =>
       withGoogleRetry(
         () =>
           drive.files.list(
@@ -5438,13 +5438,14 @@ export async function transferDriveFoldersOwnership(
             },
             { timeout: ADMIN_API_TIMEOUT_MS, signal: opts.signal }
           ),
-        { retryServerErrors: true, signal: opts.signal }
+        // `atOnce`: a single time, with nothing tried again (see readSurely).
+        { retryServerErrors: true, signal: opts.signal, ...(atOnce ? { retries: 0 } : {}) }
       );
     let listRes;
     try {
       listRes = await readSurely(
         () => listPage(q, pageSize, local.current!.pageToken ?? undefined),
-        () => listPage("'root' in parents and trashed = false", 1),
+        (atOnce) => listPage("'root' in parents and trashed = false", 1, undefined, atOnce),
         { impatient: opts.impatient }
       );
     } catch (e) {
@@ -6162,21 +6163,29 @@ export async function exportMailboxPage(
   let aborted = false;
   let failure: unknown = null;
 
-  const fetchRaw = (id: string, fields?: string) =>
+  /** `atOnce`: asked a single time, with nothing tried again. */
+  const retry = (atOnce = false) => ({
+    retryServerErrors: true,
+    signal: opts.signal,
+    ...(atOnce ? { retries: 0 } : {}),
+  });
+  const fetchRaw = (id: string, fields?: string, atOnce = false) =>
     withGoogleRetry(
       () =>
         gmail.users.messages.get(
           { userId: "me", id, format: "raw", ...(fields ? { fields } : {}) },
           { timeout: MAILBOX_SILENCE_MS, signal: opts.signal, ...LIMIT_ON_SILENCE }
         ),
-      { retryServerErrors: true, signal: opts.signal }
+      retry(atOnce)
     );
   const inTrouble = new Set<string>();
   /**
    * The same question about other messages, without having them sent. In a
    * mailbox with no other message, about `id` itself, without what is in it.
+   * `atOnce`: about one message, a single time (see readSurely). Which
+   * messages there are is not part of the question, and is asked as usual.
    */
-  const askForOthers = async (id: string) => {
+  const askForOthers = async (id: string, atOnce = false) => {
     let others = ids.filter((_, i) => messages[i]);
     if (others.length === 0) {
       const list = await withGoogleRetry(
@@ -6185,7 +6194,7 @@ export async function exportMailboxPage(
             { userId: "me", maxResults: 10, includeSpamTrash: opts.includeSpamTrash ?? false },
             { timeout: MAILBOX_API_TIMEOUT_MS, signal: opts.signal }
           ),
-        { retryServerErrors: true, signal: opts.signal }
+        retry()
       );
       others = (list.data.messages || []).flatMap((m) => (m.id && !inTrouble.has(m.id) ? [m.id] : []));
     }
@@ -6197,13 +6206,13 @@ export async function exportMailboxPage(
             { userId: "me", id, format: "minimal", fields: "id" },
             { timeout: MAILBOX_API_TIMEOUT_MS, signal: opts.signal }
           ),
-        { retryServerErrors: true, signal: opts.signal }
+        retry(atOnce)
       );
     }
     let fault: unknown = null;
-    for (const other of others.slice(0, 3)) {
+    for (const other of others.slice(0, atOnce ? 1 : 3)) {
       try {
-        return await fetchRaw(other, "id");
+        return await fetchRaw(other, "id", atOnce);
       } catch (e) {
         fault = e;
       }
@@ -6232,9 +6241,9 @@ export async function exportMailboxPage(
       try {
         const r = await readSurely(
           () => fetchRaw(id),
-          () => {
+          (atOnce) => {
             inTrouble.add(id);
-            return askForOthers(id);
+            return askForOthers(id, atOnce);
           },
           { impatient: opts.impatient }
         );

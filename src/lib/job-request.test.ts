@@ -212,6 +212,26 @@ describe("a step that is never answered, among others that have nothing to do wi
     assert.deepEqual(none.reply, LIMITED_ALL);
   });
 
+  it("looks at the others before it stops the job, also when the try that used up the time was told nothing", async () => {
+    // Told to wait three times, then no answer worth the name: each after a
+    // hundred seconds, so the time is up with the others never looked at.
+    const pauses = toldToWaitAfter(100_000);
+    const lost: Step = () => new Promise((resolve) => setTimeout(() => resolve(faulty() as Response), 100_000));
+    const step = (): Step => {
+      let n = 0;
+      return () => (++n <= 3 ? pauses() : lost());
+    };
+    const others = new Others();
+    const one = await run([step()], { others, each: () => answered(others) });
+    assert.deepEqual([one.reply, one.sent()], [GIVEN_UP, 5]);
+    // With nobody answered that is the job, after the same one more try.
+    const all = await run([step()], { others: new Others(), askOther: async () => faulty() });
+    assert.deepEqual([all.reply, all.sent()], [{ ok: false, error: "Backend Error", stop: "unreachable" }, 5]);
+    // And with nobody to ask there is nothing to look at: no more tries.
+    const none = await run([step()]);
+    assert.deepEqual([none.reply, none.sent()], [{ ok: false, error: "Backend Error", stop: "unreachable" }, 4]);
+  });
+
   it("does not take one long try for the last of the patience", async () => {
     // Two quick ones, one the laptop slept through, then quick ones again.
     const quick = toldToWaitAfter(10_000);
@@ -291,4 +311,91 @@ describe("a step that is never answered, among others that have nothing to do wi
     assert.deepEqual(away.reply, { ok: false, error: "Backend Error", stop: "unreachable" });
     assert.ok(away.seconds < 9 * 60, `${away.seconds} s`);
   });
+});
+
+describe("whatever the answers", () => {
+  /**
+   * The rules of a step among others, written down a second time, and held
+   * against askForStep for every way that four tries can fail: told to wait
+   * or not, at once, after a while, or with the laptop asleep in between.
+   */
+  type Look = "nobody to ask" | "others answered" | "nobody answered" | "too many given up";
+  const PAUSE = { success: false, error: "Rate Limit Exceeded", retry: true, limited: true };
+  const FAULT = { success: false, error: "Backend Error", retry: true };
+  const answer = (body: unknown, status = 502) => ({ status, json: async () => body }) as unknown as Response;
+  const after = (ms: number, body: unknown) => new Promise<Response>((resolve) => setTimeout(() => resolve(answer(body)), ms));
+  const asleep = (body: unknown) => (mock.timers.setTime(Date.now() + 8 * 3_600_000), answer(body));
+  /** `counts`: what the try adds to the time spent. One slept through counts for three minutes. */
+  const WAYS: Record<string, { pause: boolean; counts: number; send: () => Promise<Response> }> = {
+    l: { pause: true, counts: 1_000, send: () => after(1_000, PAUSE) },
+    L: { pause: true, counts: 100_000, send: () => after(100_000, PAUSE) },
+    f: { pause: false, counts: 1_000, send: () => after(1_000, FAULT) },
+    F: { pause: false, counts: 100_000, send: () => after(100_000, FAULT) },
+    x: { pause: false, counts: 0, send: () => Promise.reject(new TypeError("Failed to fetch")) },
+    s: { pause: true, counts: 180_000, send: async () => asleep(PAUSE) },
+    z: { pause: false, counts: 180_000, send: async () => asleep(FAULT) },
+  };
+  const way = (ways: string, n: number) => WAYS[ways[Math.min(n, ways.length - 1)]];
+  const soon = async () => {
+    for (let i = 0; i < 40; i++) await null;
+  };
+
+  async function asItDoes(ways: string, look: Look) {
+    let sent = 0;
+    let done = false;
+    const notes: string[] = [];
+    const others = look === "nobody to ask" ? undefined : new Others();
+    if (others && look === "too many given up") others.givenUp = others.inARow;
+    const reply = askForStep<string>(() => way(ways, sent++).send(), {
+      signal: new AbortController().signal,
+      onWait: (note) => note && notes.push(note),
+      others,
+      askOther: others && (async () => answer(look === "nobody answered" ? FAULT : { success: true }, 200)),
+    }).finally(() => (done = true));
+    for (let i = 0; !done && i < 200; i++) {
+      await soon();
+      if (!done) mock.timers.runAll();
+    }
+    if (!done) return "never ends";
+    const r = await reply;
+    const pauses = notes.every((note) => /Trying again in \d+ s…$/.test(note));
+    return `${r.ok ? "answered" : r.givenUp ? "given up" : r.stop} after ${sent}${pauses ? "" : ", with a wait of no length"}`;
+  }
+
+  function asItShould(ways: string, look: Look) {
+    const canLook = look === "others answered" || look === "nobody answered";
+    const last = PATIENCE_MS.length;
+    let spent = 0;
+    for (let n = 0; ; n++) {
+      const timeIsUp = spent > 6 * 60_000;
+      // The others are looked at before a try. Not while it is asked to
+      // wait, unless this is the last try there is going to be; and not
+      // before the server has had a few tries, or ten seconds, itself.
+      const leftOut = canLook && n > 0 && way(ways, n - 1).pause && n !== last && !timeIsUp;
+      const looked = canLook && n > 0 && !leftOut && (n >= 3 || spent >= 10_000);
+      spent += way(ways, n).counts;
+      if (looked && look === "others answered") return `given up after ${n + 1}`;
+      if (n === last) return `unreachable after ${n + 1}`;
+      // Out of time: that is the job, unless nobody has been looked at yet.
+      if (n > 0 && spent > 6 * 60_000 && !leftOut) return `unreachable after ${n + 1}`;
+    }
+  }
+
+  function* every(length: number, begun = ""): Generator<string> {
+    if (begun.length === length) return void (yield begun);
+    for (const one of Object.keys(WAYS)) yield* every(length, begun + one);
+  }
+
+  for (const look of ["nobody to ask", "others answered", "nobody answered", "too many given up"] as Look[]) {
+    it(`a step does what its rules say: ${look}`, async () => {
+      const differ: string[] = [];
+      for (let length = 1; length <= 4; length++) {
+        for (const ways of every(length)) {
+          const [does, should] = [await asItDoes(ways, look), asItShould(ways, look)];
+          if (does !== should && differ.length < 10) differ.push(`${ways}: ${does}, not ${should}`);
+        }
+      }
+      assert.deepEqual(differ, []);
+    });
+  }
 });

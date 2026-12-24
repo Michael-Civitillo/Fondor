@@ -453,6 +453,43 @@ describe("Drive folder transfer", () => {
     assert.deepEqual((await runAll(limited.cursor)).cursor, null);
   });
 
+  it("names no folder for a limit on everything that lets a call through now and then", async () => {
+    const owners: Record<string, string> = {};
+    const times = { folder: 0, other: 0 };
+    const refusal = () => googleError(403, "User Rate Limit Exceeded.", "userRateLimitExceeded");
+    // First the subfolder is not listed at all. Then Drive refuses most of
+    // what it is asked: the subfolder is listed the thirteenth time it is
+    // asked for, anything else the second time.
+    let drive: "shut" | "leaky" = "shut";
+    google.reset(
+      withDirectory((call, path) => {
+        const q = call.url.searchParams.get("q") ?? "";
+        const what = path !== "/drive/v3/files" ? null : q.includes("folderSub001") ? "folder" : q.includes("'root'") ? "other" : null;
+        if (!what) return tree(call, path, owners);
+        if (drive === "shut") return what === "folder" ? refusal() : tree(call, path, owners);
+        return ++times[what] < (what === "folder" ? 13 : 2) ? refusal() : tree(call, path, owners);
+      })
+    );
+    const stopped = await runAll(buildInitialTransferCursor(["folderTop001"]));
+    assert.deepEqual([stopped.stalled?.limited, stopped.cursor?.current?.folderId], [true, "folderSub001"]);
+    const carriedOn = () =>
+      transferDriveFoldersOwnership(
+        tenant,
+        "alice@example.com",
+        "bob@example.com",
+        sanitizeTransferCursor(JSON.parse(JSON.stringify(stopped.cursor))),
+        { impatient: true }
+      );
+    // The operator has waited and carries on. Another folder is asked about a
+    // single time, and is not listed at once: this is the limit still.
+    drive = "leaky";
+    const waiting = await carriedOn();
+    assert.deepEqual([waiting.errors, waiting.stalled?.limited, times], [[], true, { folder: 6, other: 1 }]);
+    // The next time round both are listed, and nothing is left behind.
+    const rest = await carriedOn();
+    assert.deepEqual([rest.errors, rest.stalled, owners.fileDoc00001], [[], undefined, "bob@example.com"]);
+  });
+
   /** As the page does: chunk after chunk, asking again after a stall, `patience` times without progress. */
   const runOn = async (cursor: DriveTransferCursor | null, patience = 8, carriedOn = false) => {
     const done = { moved: 0, errors: [] as DriveTransferProgress["errors"], waits: 0, stalled: undefined as DriveTransferProgress["stalled"] };
@@ -833,6 +870,10 @@ describe("mailbox export", () => {
       return path.startsWith(`${LIST}/`) ? get(path.split("/").pop()!) : undefined;
     });
   const mail = (id: string) => json({ id, raw: "UmF3" });
+  /** How often a message is asked for before that is given up (withGoogleRetry). */
+  const TRIES = 6;
+  /** A refused fetch of a whole message is sent again, to be read the usual way. */
+  const SENT_WHEN_REFUSED = 2;
 
   it("leaves out only a message Google refuses, by name", async () => {
     mailbox((id) => (id === "c" ? googleError(404, "Requested entity was not found.", "notFound") : mail(id)));
@@ -861,6 +902,23 @@ describe("mailbox export", () => {
     few(1, true);
     const page = await exportMailboxPage(tenant, "alice@example.com");
     assert.deepEqual([page.messages, page.skipped, page.pendingIds], [[], [{ id: "m0", error: "Backend Error" }], null]);
+    // For a pause that has been waited out it is asked that a single time,
+    // like any other message would be: one that is told the second time is
+    // under the limit as well.
+    const limit = () => googleError(429, "Rate Limit Exceeded", "rateLimitExceeded");
+    let known = 0;
+    google.reset((call) => {
+      const path = call.url.pathname;
+      if (path === LIST) return json({ messages: [{ id: "m0" }] });
+      if (path === "/gmail/v1/users/me/labels") return json({ labels: [] });
+      if (!path.startsWith(`${LIST}/`)) return undefined;
+      return call.url.searchParams.get("format") === "minimal" && ++known > 1 ? json({ id: "m0" }) : limit();
+    });
+    await assert.rejects(
+      exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["m0"], impatient: true }),
+      isPassingFailure
+    );
+    assert.equal(known, 1);
   });
 
   it("asks again for what a passing fault kept it from reading", async () => {
@@ -906,12 +964,40 @@ describe("mailbox export", () => {
       [insisted.messages, insisted.skipped, insisted.pendingIds],
       [[], [{ id: "c", error: "Too many concurrent requests for user." }], null]
     );
+    // Not lightly: it was refused through all its tries four times, with
+    // another message served at the first asking each time.
+    const gets = google.calls.filter((c) => c.url.pathname.startsWith(`${LIST}/`)).map((c) => c.url.pathname.split("/").pop());
+    assert.deepEqual(
+      [gets.filter((id) => id === "c").length, gets.filter((id) => id !== "c")],
+      [4 * TRIES * SENT_WHEN_REFUSED, ["a", "a", "a", "a"]]
+    );
     // Nothing is served: that is the limit still, and nothing is left out for it.
     mailbox(() => limit());
     await assert.rejects(
       exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true }),
       isPassingFailure
     );
+  });
+
+  it("leaves out nothing for a limit on everything that lets a call through now and then", async () => {
+    // Gmail refuses most of what it is asked: "c" through all the tries of
+    // two requests for it, any other message through its first try.
+    const limit = () => googleError(429, "Too many concurrent requests for user.", "rateLimitExceeded");
+    const asked: Record<string, number> = {};
+    mailbox((id) => {
+      asked[id] = (asked[id] ?? 0) + 1;
+      return asked[id] <= (id === "c" ? 2 * TRIES : 1) * SENT_WHEN_REFUSED ? limit() : mail(id);
+    });
+    // The operator has waited and carries on. Another message is asked about
+    // a single time, and is not served at once: this is the limit still.
+    await assert.rejects(
+      exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true }),
+      isPassingFailure
+    );
+    assert.deepEqual(asked, { c: TRIES * SENT_WHEN_REFUSED, a: SENT_WHEN_REFUSED });
+    // The next time round both are served, and "c" is in the export.
+    const rest = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true });
+    assert.deepEqual([rest.messages.map((m) => m.id), rest.skipped, rest.pendingIds], [["c"], [], null]);
   });
 
   it("leaves out messages Gmail can't serve, however many are together, and gets the others", async () => {

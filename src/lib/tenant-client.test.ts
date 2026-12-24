@@ -49,10 +49,34 @@ describe("the tenant in the address", () => {
 
   it("is put back when the switch is refused", () => {
     const t = tab("http://localhost/offboarding?user=a%40b.c&tenant=A");
+    setCurrentTenantState("A", null);
     const putBack = leaveAddressTenant("B");
     putBack();
     assert.equal(t.at(), "/offboarding?user=a%40b.c&tenant=A");
     assert.deepEqual(t.changes, [null, null]);
+  });
+
+  it("is not put back for a tab that has gone on to another tenant since", () => {
+    // Two switches under way at once, from the sidebar and from the list of
+    // tenants: the second is answered first, and then the first is refused.
+    const t = tab("http://localhost/tenants?tenant=A");
+    setCurrentTenantState("A", null);
+    const firstBack = leaveAddressTenant("B");
+    const secondBack = leaveAddressTenant("C");
+    setCurrentTenantState("C", null);
+    firstBack();
+    assert.equal(t.at(), "/tenants");
+    // The other way round it is back until the second one is answered.
+    const u = tab("http://localhost/tenants?tenant=A");
+    setCurrentTenantState("A", null);
+    const refused = leaveAddressTenant("B");
+    leaveAddressTenant("C");
+    refused();
+    assert.equal(u.at(), "/tenants?tenant=A");
+    setCurrentTenantState("C", null);
+    assert.equal(u.at(), "/tenants");
+    secondBack();
+    assert.equal(u.at(), "/tenants");
   });
 
   it("is left alone when the address names none, or the one that was chosen", () => {
@@ -66,6 +90,7 @@ describe("the tenant in the address", () => {
 
   it("is not put back on another page, or over a tenant named since", () => {
     const moved = tab("http://localhost/offboarding?tenant=A");
+    setCurrentTenantState("A", null);
     const putBack = leaveAddressTenant("B");
     moved.go("/groups");
     putBack();
