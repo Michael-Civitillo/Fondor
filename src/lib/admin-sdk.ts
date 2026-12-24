@@ -5158,7 +5158,9 @@ export async function transferDriveFoldersOwnership(
     /**
      * The operator has seen the transfer stop, and carries on: what is still
      * set aside is tried once more, and what has had its tries is reported,
-     * however many there are. See TRANSFER_ASIDE_ALONE.
+     * however many there are. See TRANSFER_ASIDE_ALONE. A folder whose
+     * listing is still refused for a limit, while others are listed, is
+     * reported as one Drive won't open.
      */
     impatient?: boolean;
   } = {}
@@ -5442,7 +5444,8 @@ export async function transferDriveFoldersOwnership(
     try {
       listRes = await readSurely(
         () => listPage(q, pageSize, local.current!.pageToken ?? undefined),
-        () => listPage("'root' in parents and trashed = false", 1)
+        () => listPage("'root' in parents and trashed = false", 1),
+        { impatient: opts.impatient }
       );
     } catch (e) {
       // A listing dropped by the cancellation is not a bad branch: leave
@@ -6089,6 +6092,12 @@ export async function exportMailboxPage(
     pendingIds?: string[];
     /** The route's `request.signal`: stop fetching once the caller is gone. */
     signal?: AbortSignal;
+    /**
+     * The export stopped after waiting for as long as it waits, and the
+     * operator carries on. A message that is still refused for a limit, while
+     * others are served, is left out and named: see readSurely.
+     */
+    impatient?: boolean;
   } = {}
 ): Promise<MailboxExportPage> {
   if (!isValidEmail(userEmail)) {
@@ -6226,7 +6235,8 @@ export async function exportMailboxPage(
           () => {
             inTrouble.add(id);
             return askForOthers(id);
-          }
+          },
+          { impatient: opts.impatient }
         );
         // A message with no raw body (e.g. a Chat / structured item) can't be
         // re-imported, so record it as skipped rather than writing an empty,

@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback } from "react";
 import { MAY_BE_DONE } from "@/lib/job-request";
 import {
+  leaveAddressTenant,
   setCurrentTenantState,
   syncCurrentTenant,
   notifyTenantsChanged,
@@ -294,6 +295,7 @@ export default function TenantsPage() {
     // Clear a stale banner (matching handleAdd/handleUpdate) so a message from
     // an earlier failed attempt can't outlive a retry that succeeds.
     setError(null);
+    const putBack = leaveAddressTenant(id);
     try {
       const res = await fetch(`/api/tenants/${id}/activate`, { method: "POST" });
       if (res.ok) {
@@ -306,10 +308,12 @@ export default function TenantsPage() {
           state.tenants.find((t) => t.id === id) ?? null
         );
       } else {
+        putBack();
         const data = await res.json().catch(() => ({}));
         setError(data.error ?? "Failed to switch tenant");
       }
     } catch {
+      putBack();
       setError("Could not reach the server.");
     } finally {
       setSwitching(null);

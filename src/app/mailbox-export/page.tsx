@@ -460,15 +460,21 @@ export default function MailboxExport() {
     try {
       let pageToken: string | undefined;
       let pendingIds: string[] | undefined;
+      // The wait ran out, and the operator carried on: said once, with the
+      // request that follows. What Google still refuses then for a limit,
+      // while it serves the rest, is left out and named, so that one message
+      // cannot hold up a mailbox for good.
+      let impatient = false;
       while (true) {
         if (cancelRef.current || !alive.current) break;
-        const url =
+        const url: string =
           `/api/admin/mailbox-export?user=${encodeURIComponent(target)}` +
           `&includeSpamTrash=${includeSpamTrash ? "true" : "false"}` +
           (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "") +
           (pendingIds && pendingIds.length
             ? `&pendingIds=${encodeURIComponent(pendingIds.join(","))}`
-            : "");
+            : "") +
+          (impatient ? "&impatient=true" : "");
         const reply = await askForStep<ExportPage>(
           () => tfetch(url, { signal: ac.signal }, pinnedTenantId),
           {
@@ -481,10 +487,14 @@ export default function MailboxExport() {
         if (!reply.ok) {
           // With mail in the file already, hours of it perhaps, ending here
           // is for the operator to decide.
-          if (exported > 0 && (await askWhetherToCarryOn(reply.error))) continue;
+          if (exported > 0 && (await askWhetherToCarryOn(reply.error))) {
+            impatient = reply.stop === "unreachable";
+            continue;
+          }
           if (!cancelRef.current || exported === 0) failure = reply.error;
           break;
         }
+        impatient = false;
         const page = reply.data;
         exportUser = page.user;
 

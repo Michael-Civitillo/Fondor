@@ -144,20 +144,25 @@ export async function askForStep<T>(
   const { others } = opts;
   let failedAt = 0;
   // How long the tries themselves took: not the waits between them, and not
-  // the hours a laptop was asleep. And how long the last one did.
+  // the hours a laptop was asleep.
   let spent = 0;
-  let lastTry = 0;
   // The last answer asked for a pause.
   let limited = false;
+  // The look at the others was left out before this try, as it was asked to wait.
+  let unlooked = false;
+  // The time is up with that look still left out: one more try, after it.
+  let closing = false;
 
   /** Whether others are being answered while this one is not. */
   const othersAreFine = async (tries: number): Promise<boolean> => {
+    unlooked = false;
     if (!others || others.givenUp >= others.inARow) return false;
     // Asked to wait: then that is what there is to do, for as long as there
-    // is patience. Only at the end of it does it matter who else is answered:
-    // before the last try, or the one that is going to use up the time.
-    const isLast = tries >= patience.length || spent + lastTry > GIVE_UP_AFTER_MS;
-    if (limited && !isLast) return false;
+    // is patience. Only before the last try does it matter who else is answered.
+    if (limited && !closing && tries < patience.length) {
+      unlooked = true;
+      return false;
+    }
     if (tries < LOOK_AFTER_TRIES && spent < LOOK_AFTER_MS) return false;
     if (others.answeredAt > failedAt) return true;
     try {
@@ -207,14 +212,18 @@ export async function askForStep<T>(
       error = "Could not reach the server.";
     }
     failedAt = Date.now();
-    lastTry = Math.min(failedAt - sentAt, ONE_TRY_MS);
-    spent += lastTry;
+    spent += Math.min(failedAt - sentAt, ONE_TRY_MS);
     if (alone && others) {
       others.givenUp++;
       return { ok: false, error, stop: null, givenUp: true };
     }
     const tooLong = tries > 0 && spent > GIVE_UP_AFTER_MS;
-    if (tries >= patience.length || tooLong) return { ok: false, error, stop: "unreachable" };
+    // Out of time while it was only ever asked to wait: whether that is this
+    // step alone or everybody has not been looked at. How long a try is going
+    // to take is not known beforehand, so it gets one more, with the look
+    // before it, and that one decides between giving up the step and the job.
+    if (tooLong && limited && unlooked && tries < patience.length) closing = true;
+    else if (tries >= patience.length || tooLong) return { ok: false, error, stop: "unreachable" };
     const ms = patience[tries];
     opts.onWait?.(`${sentence(error)} Trying again in ${Math.round(ms / 1000)} s…`);
     await wait(ms, opts.signal);

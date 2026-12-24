@@ -171,20 +171,70 @@ describe("a step that is never answered, among others that have nothing to do wi
     assert.deepEqual(all.reply, { ok: false, error: "Rate Limit Exceeded", stop: "unreachable" });
   });
 
+  /** Told to wait, after `ms` each time; the last entry stays. */
+  const toldToWaitAfter = (...ms: number[]): Step => {
+    let n = 0;
+    return () =>
+      new Promise((resolve) =>
+        setTimeout(
+          () => resolve(json({ success: false, error: "Rate Limit Exceeded", retry: true, limited: true }, 502)),
+          ms[Math.min(n++, ms.length - 1)]
+        )
+      );
+  };
+  const LIMITED_ALONE = { ok: false, error: "Rate Limit Exceeded", stop: null, givenUp: true };
+  const LIMITED_ALL = { ok: false, error: "Rate Limit Exceeded", stop: "unreachable" };
+
   it("gives up on one step, not on the job, when a pause for it outlasts the time and not the tries", async () => {
     // Every try takes most of a minute to be told to wait: the time is up
-    // before the tries are. Who else is answered is looked at before the last.
-    const slowly: Step = () =>
-      new Promise((resolve) =>
-        setTimeout(() => resolve(json({ success: false, error: "Rate Limit Exceeded", retry: true, limited: true }, 502)), 50_000)
-      );
+    // before the tries are. Who else is answered is looked at before one more.
     const others = new Others();
-    const one = await run([slowly], { others, each: () => answered(others) });
-    assert.deepEqual(one.reply, { ok: false, error: "Rate Limit Exceeded", stop: null, givenUp: true });
-    assert.ok(one.sent() <= PATIENCE_MS.length, `${one.sent()} tries`);
+    const one = await run([toldToWaitAfter(50_000)], { others, each: () => answered(others) });
+    assert.deepEqual(one.reply, LIMITED_ALONE);
+    assert.ok(one.sent() <= PATIENCE_MS.length + 1, `${one.sent()} tries`);
+    // The same when the try that uses up the time is longer than the ones before it.
+    const uneven = new Others();
+    const longer = await run([toldToWaitAfter(50_000, 50_000, 50_000, 50_000, 50_000, 50_000, 61_000)], {
+      others: uneven,
+      each: () => answered(uneven),
+    });
+    assert.deepEqual([longer.reply, longer.sent()], [LIMITED_ALONE, 8]);
+    // One more try once the time is up, and no more than that.
+    const slow = new Others();
+    const few = await run([toldToWaitAfter(100_000)], { others: slow, each: () => answered(slow) });
+    assert.deepEqual([few.reply, few.sent()], [LIMITED_ALONE, 5]);
     // With nobody answered it stops the job, as it did.
-    const all = await run([slowly], { others: new Others(), askOther: async () => slowly() });
-    assert.deepEqual(all.reply, { ok: false, error: "Rate Limit Exceeded", stop: "unreachable" });
+    const all = await run([toldToWaitAfter(50_000)], { others: new Others(), askOther: async () => toldToWaitAfter(0)() });
+    assert.deepEqual(all.reply, LIMITED_ALL);
+    assert.ok(all.sent() <= PATIENCE_MS.length + 1, `${all.sent()} tries`);
+    // And with nobody to ask.
+    const none = await run([toldToWaitAfter(50_000)]);
+    assert.deepEqual(none.reply, LIMITED_ALL);
+  });
+
+  it("does not take one long try for the last of the patience", async () => {
+    // Two quick ones, one the laptop slept through, then quick ones again.
+    const quick = toldToWaitAfter(10_000);
+    const sleptThrough: Step = () => {
+      mock.timers.setTime(Date.now() + 8 * 3_600_000);
+      return json({ success: false, error: "Rate Limit Exceeded", retry: true, limited: true }, 502);
+    };
+    // The limit lifts at the sixth, with most of the patience still there.
+    let sent = 0;
+    const others = new Others();
+    const r = await run([() => (++sent === 3 ? sleptThrough() : sent >= 6 ? fine() : quick())], {
+      others,
+      each: () => answered(others),
+    });
+    assert.deepEqual([r.reply, r.sent()], [{ ok: true, data: "x" }, 6]);
+    // Never lifted: given up on at the end of the patience, not after the long one.
+    sent = 0;
+    const never = new Others();
+    const all = await run([() => (++sent === 3 ? sleptThrough() : quick())], {
+      others: never,
+      each: () => answered(never),
+    });
+    assert.deepEqual([all.reply, all.sent()], [LIMITED_ALONE, PATIENCE_MS.length + 1]);
   });
 
   it("leaves nothing listening once a wait is over", async () => {

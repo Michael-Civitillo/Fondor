@@ -41,6 +41,38 @@ function tenantInAddress(): string | null {
   return new URLSearchParams(window.location.search).get(TENANT_PARAM);
 }
 
+/** Name `id` in this tab's address, or no tenant at all. The router is told. */
+function setAddressTenant(id: string | null) {
+  const url = new URL(window.location.href);
+  if (id) url.searchParams.set(TENANT_PARAM, id);
+  else url.searchParams.delete(TENANT_PARAM);
+  // With null, and not the entry's own state: that carries the router's
+  // mark, and a change marked as the router's own is one it never hears of.
+  // Its next refresh then put the old address back, tenant and all.
+  window.history.replaceState(null, "", url);
+}
+
+/**
+ * Ahead of a switch to `nextId` that somebody chose by hand: take the tenant
+ * the address names out of it now, and return how to put it back, for when
+ * the switch is refused.
+ *
+ * Now, and not when the server has answered: the router takes a change of
+ * address for a move of its own, and drops one that is under way. Somebody
+ * who chose a tenant and then clicked a link, before the answer was there,
+ * stayed on the page they were on.
+ */
+export function leaveAddressTenant(nextId: string): () => void {
+  const named = tenantInAddress();
+  if (!named || named === nextId) return () => {};
+  const path = window.location.pathname;
+  setAddressTenant(null);
+  return () => {
+    // Only on the page it was taken from: the tab may have moved on since.
+    if (window.location.pathname === path && !tenantInAddress()) setAddressTenant(named);
+  };
+}
+
 /**
  * `path` with the tenant it is about, for a link that opens a new tab. A new
  * tab has no tenant yet and takes the one the server has active, which need
@@ -66,14 +98,8 @@ export function setCurrentTenantState(
   tenant: Tenant | null
 ) {
   // Moved on from the tenant the address names: a reload must not go back.
-  if (tenantInAddress() && tenantInAddress() !== id) {
-    const url = new URL(window.location.href);
-    url.searchParams.delete(TENANT_PARAM);
-    // With null, and not the entry's own state: that carries the router's
-    // mark, and a change marked as the router's own is one it never hears of.
-    // Its next refresh then put the old address back, tenant and all.
-    window.history.replaceState(null, "", url);
-  }
+  // (A switch chosen by hand has taken it out already: leaveAddressTenant.)
+  if (tenantInAddress() && tenantInAddress() !== id) setAddressTenant(null);
   _currentTenantId = id;
   _currentTenant = tenant;
   _generation++;

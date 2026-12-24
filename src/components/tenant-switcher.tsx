@@ -6,6 +6,7 @@ import { Check, ChevronsUpDown, Building2, PlusCircle, Loader2 } from "lucide-re
 import { cn } from "@/lib/utils";
 import { tenantColorClasses } from "@/lib/tenants";
 import {
+  leaveAddressTenant,
   loadTenantList,
   setCurrentTenantState,
   subscribeTenantsChanged,
@@ -42,6 +43,7 @@ export function TenantSwitcher() {
     setSwitching(true);
     setSwitchError(null);
     setOpen(false);
+    const putBack = leaveAddressTenant(id);
     try {
       const res = await fetch(`/api/tenants/${id}/activate`, { method: "POST" });
       if (res.ok) {
@@ -56,12 +58,14 @@ export function TenantSwitcher() {
         // without feedback the operator assumes the switch happened and fires
         // the next action against the OLD tenant. A 404 also means our list is
         // stale (tenant deleted elsewhere) — reload it.
+        putBack();
         setSwitchError("Switch failed — still on the previous tenant");
         void loadTenantList();
       }
     } catch {
       // Without this catch a network failure became an unhandled rejection —
       // no feedback at all.
+      putBack();
       setSwitchError("Switch failed — still on the previous tenant");
     } finally {
       setSwitching(false);

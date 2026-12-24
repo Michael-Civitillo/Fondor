@@ -404,18 +404,24 @@ const OUTAGE_AT = 3;
  * about something else, is asked as well: when that is answered, and this one
  * fails again, and that is answered again, it is thrown as an OwnFaultError.
  *
- * A limit on how fast Google may be asked is never the fault of the one thing:
- * that is thrown as it is, for the caller to wait out.
+ * A limit on how fast Google may be asked is not the fault of the one thing:
+ * that is thrown as it is, for the caller to wait out. Unless that has been
+ * done (`impatient`): the wait ran out, and somebody carries on by hand. A
+ * limit still met then, while `other` is answered, is told like any other
+ * fault, or a job could never get past the one thing that Google answers that
+ * way every time.
  */
 export async function readSurely<T>(
   read: () => Promise<T>,
-  other: () => Promise<unknown>
+  other: () => Promise<unknown>,
+  opts: { impatient?: boolean } = {}
 ): Promise<T> {
   for (let again = false; ; again = true) {
     try {
       return await read();
     } catch (e) {
-      if (isAbortError(e) || !isPassingFailure(e) || isQuotaRefusal(e)) throw e;
+      if (isAbortError(e) || !isPassingFailure(e)) throw e;
+      if (isQuotaRefusal(e) && !opts.impatient) throw e;
       if (!(await isAnswered(other))) throw e;
       // One that sat out its time limit has done so twice by now.
       if (again || e instanceof GoogleTimeoutError) throw new OwnFaultError(e);

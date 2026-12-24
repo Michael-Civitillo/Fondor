@@ -117,8 +117,8 @@ stops and names that computer: on a shared drive, two servers would write over
 each other's settings. Two computers with the same name are told apart by
 the id the system keeps for its installation (`/etc/machine-id`, macOS's
 `IOPlatformUUID`, Windows's `MachineGuid`): the lock holds a hash of it, never
-the id. Copies of one disk image that kept that id are told apart by name
-alone, so give those different names. The lock is looked at once more when the server is up,
+the id. Copies of one disk image that kept that id, and computers whose id
+cannot be read, are told apart by name alone, so give those different names. The lock is looked at once more when the server is up,
 for two computers starting at once, and at every rewrite: a server that finds
 another one's lock there (it was asleep, or cut off from the drive) stops and
 says so. One whose server holds its port but gives no answer is waited for (20

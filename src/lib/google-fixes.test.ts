@@ -430,6 +430,25 @@ describe("Drive folder transfer", () => {
       [limited.totals.unopened, limited.stalled?.limited, limited.cursor?.current?.folderId],
       [0, true, "folderSub001"]
     );
+    // The operator has waited, and carries on. Drive still says so of this
+    // folder and lists the others: it is named, and the rest is not held up.
+    const carriedOn = (cursor: DriveTransferCursor | null) =>
+      transferDriveFoldersOwnership(
+        tenant,
+        "alice@example.com",
+        "bob@example.com",
+        sanitizeTransferCursor(JSON.parse(JSON.stringify(cursor))),
+        { impatient: true }
+      );
+    const insisted = await carriedOn(limited.cursor);
+    assert.deepEqual(
+      [insisted.errors.map((e) => [e.id, e.unopened, e.message]), insisted.stalled],
+      [[["folderSub001", true, "User Rate Limit Exceeded."]], undefined]
+    );
+    // Drive says so of everything: that is the limit still, and no folder's fault.
+    onlyThere = false;
+    const stillLimited = await carriedOn(limited.cursor);
+    assert.deepEqual([stillLimited.errors, stillLimited.stalled?.limited], [[], true]);
     answer = null;
     assert.deepEqual((await runAll(limited.cursor)).cursor, null);
   });
@@ -876,6 +895,23 @@ describe("mailbox export", () => {
     limited = false;
     const rest = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: first.pendingIds! });
     assert.deepEqual([rest.messages.some((m) => m.id === "c"), rest.skipped], [true, []]);
+  });
+
+  it("gets past a message that is refused for a limit every time, once the operator has waited and carries on", async () => {
+    const limit = () => googleError(429, "Too many concurrent requests for user.", "rateLimitExceeded");
+    mailbox((id) => (id === "c" ? limit() : mail(id)));
+    // The others are served: this one is left out, with what Google said of it.
+    const insisted = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true });
+    assert.deepEqual(
+      [insisted.messages, insisted.skipped, insisted.pendingIds],
+      [[], [{ id: "c", error: "Too many concurrent requests for user." }], null]
+    );
+    // Nothing is served: that is the limit still, and nothing is left out for it.
+    mailbox(() => limit());
+    await assert.rejects(
+      exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"], impatient: true }),
+      isPassingFailure
+    );
   });
 
   it("leaves out messages Gmail can't serve, however many are together, and gets the others", async () => {

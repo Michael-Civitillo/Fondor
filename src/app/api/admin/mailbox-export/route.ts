@@ -59,6 +59,10 @@ function claimExportAudit(key: string, startsExport: boolean, now = Date.now()):
  * Defaults to 25 messages per request and is capped server-side at 50 so a
  * page of large messages can't blow the response size. The client chains
  * `nextPageToken` to walk the rest of the mailbox.
+ *
+ * `impatient=true` on a continuation says that the export stopped after
+ * waiting, and that the operator carries on: a message that is still refused
+ * for a limit, while others are served, is then left out and named.
  */
 async function exportPage(request: NextRequest) {
   const noSession = await sessionRefusal(request);
@@ -123,11 +127,17 @@ async function exportPage(request: NextRequest) {
       if (parts.length > 0) pendingIds = parts;
     }
 
+    // Only of an export that is under way: see exportMailboxPage.
+    const impatient =
+      (pageToken !== undefined || pendingIds !== undefined) &&
+      request.nextUrl.searchParams.get("impatient") === "true";
+
     const result = await exportMailboxPage(tenant, user, {
       pageToken,
       pageSize,
       includeSpamTrash,
       pendingIds,
+      impatient,
       // Without this the page keeps fetching up to 50 raw messages after the
       // operator cancels (or a proxy hangs up), spending Gmail quota and heap
       // on a response nobody will read.
