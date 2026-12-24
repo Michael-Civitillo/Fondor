@@ -94,6 +94,26 @@ describe("the way to the sign-in page", () => {
   });
 });
 
+describe("the page to go on to after signing in", () => {
+  it("is never the sign-in page itself, or an API route, however it is spelt", () => {
+    // With a fragment or a slash after it, the sign-in page got past, and
+    // somebody who had just signed in was shown the form again.
+    for (const next of ["/login", "/login?x=1", "/login#x", "/login/", "/login/?a=1", "/login//#x", "/api/tenants", "/api", "/api/"]) {
+      assert.equal(safeNextPath(next), "/", next);
+    }
+    // Written in percent signs, they are the same pages to a server. And a
+    // path that cannot be made out is no page.
+    for (const next of ["/%6Cogin", "/%6cogin/#x", "/login%2F", "/%61pi/tenants", "/a%zz"]) {
+      assert.equal(safeNextPath(next), "/", next);
+    }
+    assert.equal(safeNextPath("/users?q=100%25&next=%2Flogin"), "/users?q=100%25&next=%2Flogin");
+    // Pages of their own, whatever they begin or end with.
+    for (const next of ["/login-help", "/apiary", "/users/login", "/groups#x", "/groups/?a=1", "/"]) {
+      assert.equal(safeNextPath(next), next, next);
+    }
+  });
+});
+
 describe("crossOriginRefusal", () => {
   const status = (headers: Record<string, string>, method = "POST") =>
     crossOriginRefusal(new NextRequest(`${BASE}/api/x`, { method, headers }))?.status ?? null;

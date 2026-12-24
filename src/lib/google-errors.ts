@@ -103,10 +103,14 @@ export class RequestAbortedError extends Error {
 export class GoogleTimeoutError extends Error {
   readonly code = "ETIMEDOUT";
   /**
-   * How many tries of the call sat out the limit, this one included. The
-   * retry layer says (withGoogleRetry): it gives up on a call at its second
-   * silence, and also at its first when the tries before that failed in
-   * another way. One, for a call made without it.
+   * How many tries of the call sat out the limit at the call itself, this
+   * one included. The retry layer says (withGoogleRetry): it gives up on a
+   * call at its second silence, and also at its first when the tries before
+   * that failed in another way. One, for a call made without it. None, for
+   * the request for an access token: the call it was for was never made, and
+   * its silence says nothing of the thing the call was about. (Counted, two
+   * silences of that request left messages out of an export, as ones Gmail
+   * would not serve, that Gmail had never been asked for.)
    */
   times = 1;
   constructor(ms: number, cause?: unknown) {
@@ -452,9 +456,13 @@ const SAT_OUT_ENOUGH = 2;
  * is then judged as any other fault is.
  *
  * A call that has sat out its time limit twice would take as long each time
- * again: two such silences are enough, in whichever rounds they were. Not
- * one: a read whose connection dropped twice and that then met a single
- * silence was named at once, though Gmail served it at the next asking.
+ * again: two silences are enough, of those that a call was given up at, in
+ * whichever rounds they were. (A silence after which the call failed in
+ * another way, and was given up for that, is not among them: such a thing
+ * has its four rounds.) Not one: a read whose connection dropped twice and
+ * that then met a single silence was named at once, though Gmail served it at
+ * the next asking. And not those of the request for an access token, which
+ * are no silences of the thing (see GoogleTimeoutError.times).
  */
 export async function readSurely<T>(
   read: () => Promise<T>,

@@ -35,6 +35,7 @@ import {
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { TenantSwitcher } from "./tenant-switcher";
+import { useSwitchFailure } from "@/lib/tenant-client";
 import { SidebarFooter } from "./sidebar-footer";
 
 interface NavItem {
@@ -166,6 +167,8 @@ export function Sidebar() {
   // Once left, a page doesn't have it open again when Back returns to it.
   if (openOn !== null && !drawerOpen) setOpenOn(null);
   const setDrawerOpen = (open: boolean) => setOpenOn(open ? pathname : null);
+  // A switch of tenant that did not go through: said in the top bar as well.
+  const switchFailed = useSwitchFailure();
 
   useEffect(() => {
     if (!drawerOpen) return;
@@ -215,6 +218,20 @@ export function Sidebar() {
         >
           <Brand />
         </Link>
+        {/* What the sidebar says under its tenant control, which is out of
+            view here until the menu is opened: without it, a switch that did
+            not go through was said nowhere on a narrow screen. */}
+        {switchFailed && !drawerOpen && (
+          <p
+            role="alert"
+            data-testid="switch-failed-bar"
+            className="ml-auto max-w-[45%] shrink-0 text-right text-[11px] leading-snug text-danger"
+          >
+            {switchFailed.answered
+              ? "Switch failed: still on the previous tenant"
+              : "No answer: still on the previous tenant"}
+          </p>
+        )}
       </div>
 
       {drawerOpen && (

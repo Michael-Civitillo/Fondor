@@ -12,7 +12,8 @@
  * slashes, which the parser strips before parsing, turning the "path" into an
  * external origin. Control characters are refused outright for the same
  * reason, as are backslashes (treated as "/"), API routes, the login page
- * itself, and absurdly long values.
+ * itself (with a query, a fragment or a slash after it as well), and absurdly
+ * long values.
  */
 const BASE = "http://next.invalid";
 // C0 controls and DEL. Written as a range so the source stays free of
@@ -36,13 +37,18 @@ export function safeNextPath(raw: string | null | undefined): string {
 
   const canonical = `${url.pathname}${url.search}${url.hash}`;
   if (!canonical.startsWith("/") || canonical.startsWith("//")) return "/";
-  if (
-    canonical.startsWith("/api/") ||
-    canonical === "/login" ||
-    canonical.startsWith("/login?")
-  ) {
+  // By the path, and not by how the whole is spelt: "/login#x" and "/login/"
+  // are the sign-in page as much as "/login?x" is, and led somebody who had
+  // just signed in to the sign-in form again. What is written in percent
+  // signs is made out first: this server answers "/%6Cogin" with "not
+  // found", and one that stands in front of it may read it as the page.
+  let page: string;
+  try {
+    page = decodeURIComponent(url.pathname).replace(/\/+$/, "");
+  } catch {
     return "/";
   }
+  if (page === "/login" || page === "/api" || page.startsWith("/api/")) return "/";
   if (canonical.length > 2048) return "/";
   return canonical;
 }

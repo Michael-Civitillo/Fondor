@@ -10,7 +10,7 @@ import fs from "node:fs";
 import { after, before, beforeEach, describe, it, mock } from "node:test";
 import { exportMailboxPage, listExternallySharedFiles, listUsers, withGoogleRetry } from "./admin-sdk";
 import { errorStatusFor } from "./api-errors";
-import { GoogleTimeoutError, isAbortError } from "./google-errors";
+import { GoogleTimeoutError, isAbortError, judgeFailure, TOKEN_ENDPOINT } from "./google-errors";
 import type { Tenant } from "./tenant-types";
 import { installFakeGoogle, json } from "./test-support/fake-google";
 
@@ -179,7 +179,8 @@ describe("a call that got no answer in time", () => {
     mock.timers.enable({ apis: ["setTimeout"] });
     try {
       const reads = { retryServerErrors: true };
-      const shared = [new GoogleTimeoutError(15_000), new GoogleTimeoutError(15_000)];
+      const why = new Error("The operation was aborted.");
+      const shared = [new GoogleTimeoutError(15_000), new GoogleTimeoutError(15_000, why)];
       const lost = () => Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
       const ended: unknown[] = [];
       let a = 0;
@@ -202,11 +203,30 @@ describe("a call that got no answer in time", () => {
       const [one, other, nested] = ended as GoogleTimeoutError[];
       assert.deepEqual([a, b, one.times, other.times, shared.map((e) => e.times)], [2, 3, 2, 1, [1, 1]]);
       assert.deepEqual(
-        [one.message, one.code, one instanceof GoogleTimeoutError, one === shared[1]],
-        [shared[1].message, "ETIMEDOUT", true, false]
+        [one.message, one.code, one instanceof GoogleTimeoutError, one === shared[1], one.cause],
+        [shared[1].message, "ETIMEDOUT", true, false, why]
       );
       assert.equal(other, shared[1]);
       assert.deepEqual([c, nested.times], [4, 4]);
+
+      // What is thrown says everything the error it was made from did: where
+      // it failed, and that a try before it may have been carried out. A
+      // silence of the call, and then one of the request for a token, which
+      // by itself would say that nothing was done.
+      const at = (url: string) => Object.assign(new Error("The operation was aborted."), { config: { url } });
+      const atCall = new GoogleTimeoutError(30_000, at("https://admin.googleapis.com/admin/directory/v1/users"));
+      const atToken = Object.assign(new GoogleTimeoutError(15_000, at(TOKEN_ENDPOINT)), { times: 0 });
+      let n = 0;
+      void withGoogleRetry(async () => Promise.reject(n++ === 0 ? atCall : atToken), reads).catch((e: unknown) => (ended[3] = e));
+      for (let i = 0; i < 20 && !(3 in ended); i++) {
+        await settle();
+        mock.timers.tick(10_000);
+      }
+      const last = ended[3] as GoogleTimeoutError;
+      assert.deepEqual(
+        [last.times, last === atToken, last.cause === atToken.cause, judgeFailure(atToken).applied, judgeFailure(last).applied],
+        [1, false, true, "no", "unknown"]
+      );
     } finally {
       mock.timers.reset();
     }
@@ -256,6 +276,40 @@ describe("the timeout on the request for an access token", () => {
       assert.deepEqual([await first, await second], ["answered", "answered"]);
       assert.equal((await listUsers(fresh)).users.length, 1);
       assert.equal(tokenSignals.length, 2);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it("is no silence of the message that the call was for", async () => {
+    // Two silences of a call name its message as one Gmail won't serve. Those
+    // of the request for a token were counted as such, though the call was
+    // never made: a token asked for twice in vain and given at the third
+    // asking left the message out of the export, with Gmail never asked.
+    const fresh = unused();
+    const asked: string[] = [];
+    fake.google.reset((call) => {
+      const path = call.url.pathname;
+      if (path.endsWith("/labels")) return json({ labels: [] });
+      const id = /\/messages\/([ac])$/.exec(path)?.[1];
+      if (!id) return undefined;
+      asked.push(`${id} ${call.url.searchParams.get("format")}`);
+      return json({ id, threadId: id, internalDate: "1700000000000", labelIds: ["INBOX"], raw: "RnJvbTogYUBiLmMNCg0KaGk" });
+    });
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      tokensUnanswered = 2;
+      let page: Awaited<ReturnType<typeof exportMailboxPage>> | null = null;
+      const exported = exportMailboxPage(fresh, "alice@example.com", { pendingIds: ["c"], served: "a" }).then((p) => (page = p));
+      for (let i = 0; i < 80 && page === null; i++) {
+        await settle();
+        mock.timers.tick(5_000);
+      }
+      await exported;
+      assert.deepEqual(
+        [page!.messages.map((m) => m.id), page!.skipped, tokenSignals.length, asked.filter((a) => a.startsWith("c")).length],
+        [["c"], [], 3, 1]
+      );
     } finally {
       mock.timers.reset();
     }

@@ -12,6 +12,7 @@ import { Loader2, KeyRound, XCircle } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { SSO_ERROR_MESSAGES, type SsoLoginStatus } from "@/lib/sso-types";
 import { safeNextPath } from "@/lib/safe-next";
+import { pathKeepingTenant } from "@/lib/tenant-client";
 
 const logoGlow = {
   "--rgb-glow-spread": "4px",
@@ -34,8 +35,9 @@ const PASSWORD_ONLY: SsoLoginStatus = {
  * the sign-in page". Asked to move there after signing in, it answered from
  * that: no request was made and the sign-in page stayed, however often the
  * password was given. That is the usual way back in: a tab left open over
- * lunch, a click, the password. Loading the page forgets all of it, and what
- * the tab knew of the tenants from before as well.
+ * lunch, a click, the password. Loading the page forgets all of it. It would
+ * forget the tenant the tab was on as well, and take the server's: the caller
+ * asks for the path that keeps it (pathKeepingTenant).
  *
  * In the place of this page, as the router's move was: Back from there leads
  * to where the link was followed, and not to a sign-in form for somebody who
@@ -44,6 +46,9 @@ const PASSWORD_ONLY: SsoLoginStatus = {
 function leaveFor(next: string) {
   window.location.replace(next);
 }
+
+/** For how long the button stays off once the tab is on its way to the next page. */
+const STOPPED_LOAD_MS = 10_000;
 
 function LoginInner() {
   const params = useSearchParams();
@@ -102,7 +107,12 @@ function LoginInner() {
         return;
       }
       leaving = true;
-      leaveFor(next);
+      // Should the load be stopped by hand, the form is still here, and its
+      // button comes back.
+      window.setTimeout(() => setSubmitting(false), STOPPED_LOAD_MS);
+      // Checked again: the tenant is added to a path that was checked before.
+      // Signed in, the tab goes on, whatever becomes of that.
+      leaveFor(safeNextPath(await pathKeepingTenant(next).catch(() => next)));
     } catch {
       setError("Could not reach the server.");
     } finally {

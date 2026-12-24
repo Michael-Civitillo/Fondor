@@ -269,7 +269,10 @@ export async function askForStep<T>(
       // the last word: after four minutes of a server that could not be
       // reached, a single "slow down" from Google has been waited for by
       // nobody. Taken for waited out, it had the export carry on at once and
-      // leave out what Google refused for it.
+      // leave out what Google refused for it. And only with the last word:
+      // a stop whose last try was told something else, or nothing, is a stop
+      // for that, however long Google had asked before it. The price is one
+      // more wait for an export that has nothing in its file yet.
       const waitedOut = byGoogle && pausedFor !== null && pausedFor >= waitedOutAfter;
       return { ok: false, error, stop: "unreachable", ...(waitedOut ? { limited: true as const } : {}) };
     }

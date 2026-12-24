@@ -77,6 +77,27 @@ export function forTenant(path: string, tenantId: string | null): string {
 }
 
 /**
+ * `path` as this tab has to load it to be on its own tenant afterwards.
+ *
+ * A page that is loaded takes the tenant the server has active, unless its
+ * address names one. That is another tenant when a colleague, or another tab,
+ * has switched since: the sign-in page, loading the page that was asked for,
+ * put the tab on that one without a word, and the next thing done there was
+ * for the wrong tenant. So the path names this tab's tenant when the server
+ * is not on it, or does not say. When it is, the address has nothing to add.
+ * A path that names a tenant itself is left as it is.
+ */
+export async function pathKeepingTenant(path: string): Promise<string> {
+  const mine = _currentTenantId;
+  if (!mine) return path;
+  const url = new URL(path, "http://tab.invalid");
+  if (url.searchParams.has(TENANT_PARAM)) return path;
+  if ((await askActiveTenant()) === mine) return path;
+  url.searchParams.set(TENANT_PARAM, mine);
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
+/**
  * Set the current tenant id and full object together, then notify subscribers.
  *
  * Setting BOTH before notifying is deliberate: `useCurrentTenant`'s subscriber

@@ -9,6 +9,7 @@ import path from "node:path";
 import { afterEach, describe, it, mock } from "node:test";
 import {
   forTenant,
+  pathKeepingTenant,
   setCurrentTenantState,
   subscribeSwitchFailure,
   subscribeSwitching,
@@ -253,6 +254,62 @@ describe("the tenant in the address", () => {
     const to = moves();
     setCurrentTenantState("B", null);
     assert.deepEqual(to, ["B"]);
+  });
+});
+
+describe("the page that a tab loads to go on, after signing in again", () => {
+  it("names the tab's tenant when the server is on another one, or does not say", async () => {
+    // Loaded as it is, the page takes the server's tenant: a colleague had
+    // switched, and the tab that signed in again was on their tenant without
+    // a word.
+    tab("http://localhost/login?next=%2Fgroups");
+    setCurrentTenantState("A", null);
+    const s = server();
+    const kept = async (path: string, answer: Answer) => {
+      const to = pathKeepingTenant(path);
+      await s.answers(answer);
+      return to;
+    };
+    assert.equal(await kept("/groups", activeIs("B")), "/groups?tenant=A");
+    assert.equal(await kept("/groups", activeIs(null)), "/groups?tenant=A");
+    // No answer, or a refusal, is not "the same one".
+    assert.equal(await kept("/groups", new TypeError("fetch failed")), "/groups?tenant=A");
+    assert.equal(await kept("/groups", refusal("Unauthorized", 401)), "/groups?tenant=A");
+    // Among what the path asks for already, and before what it points at.
+    assert.equal(await kept("/offboarding?user=u1%40example.com#drive", activeIs("B")), "/offboarding?user=u1%40example.com&tenant=A#drive");
+    assert.equal(await kept("/", activeIs("B")), "/?tenant=A");
+    assert.equal(s.asked.every((asked) => asked === "GET /api/tenants"), true);
+  });
+
+  it("is left as it is when the server is on the tab's tenant, when the path names one, and for a tab with none", async () => {
+    tab("http://localhost/login?next=%2Fgroups");
+    setCurrentTenantState("A", null);
+    const s = server();
+    // The address has nothing to add: a reload goes on following the server.
+    const same = pathKeepingTenant("/groups?q=x#top");
+    await s.answers(activeIs("A"));
+    assert.equal(await same, "/groups?q=x#top");
+    // A link that names a tenant lands on that one: the server is not asked.
+    assert.equal(await pathKeepingTenant("/offboarding?tenant=B&user=u1"), "/offboarding?tenant=B&user=u1");
+    // A sign-in page that was opened by itself has no tenant to keep.
+    setCurrentTenantState(null, null);
+    assert.equal(await pathKeepingTenant("/groups"), "/groups");
+    assert.deepEqual(s.asked, ["GET /api/tenants"]);
+  });
+
+  it("does not wait for a server that does not answer", async () => {
+    tab("http://localhost/login");
+    setCurrentTenantState("A", null);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const s = server();
+    let to: string | null = null;
+    void pathKeepingTenant("/groups").then((path) => (to = path));
+    mock.timers.tick(4_999);
+    await soon();
+    assert.deepEqual([to, s.signals[0]?.aborted], [null, false]);
+    mock.timers.tick(1);
+    await soon();
+    assert.deepEqual([to, s.signals[0]?.aborted], ["/groups?tenant=A", true]);
   });
 });
 
@@ -518,6 +575,8 @@ describe("what the pages do", () => {
     const page = code(path.join(src, "app/login/page.tsx"));
     // In this page's place: Back from there is not the sign-in form again.
     assert.deepEqual([/\buseRouter\b/.test(page), /window\.location\.replace\(next\)/.test(page)], [false, true]);
+    // On the tab's own tenant, and through the check of the path once more.
+    assert.match(page, /leaveFor\(safeNextPath\(await pathKeepingTenant\(next\)\.catch\(\(\) => next\)\)\)/);
   });
 
   it("no page makes a tenant active, or moves the tab, by itself", () => {

@@ -916,6 +916,11 @@ try {
 
   await control("/__settings?refuseLicensing=true&licensePageSize=40");
   await page.goto(`${BASE}/licenses`);
+  // Not before the page knows its tenant. A check asked for in the instant
+  // before that is refused ("the tenant list is still loading"), and the page
+  // starts clean when the list has come: this run then waited for a box that
+  // was never going to be shown, about one time in five.
+  await page.getByRole("button", { name: /^Active tenant: Licences/ }).waitFor({ timeout: 15_000 });
   await page.getByRole("button", { name: "Check licences" }).click();
   const setupBox = page.getByTestId("licenses-setup");
   await setupBox.waitFor({ timeout: 30_000 });
@@ -1448,6 +1453,17 @@ try {
   const noAnswerBanner = page.locator("main [data-slot=alert]").filter({ hasText: "No answer came back from the server" });
   await noAnswerBanner.waitFor({ timeout: 15_000 }).catch(() => {});
   eq("begun in the list of tenants, the page says so as well", [await noAnswerBanner.count(), await switchLine.count()], [1, 1]);
+  // In a narrow window the sidebar is a drawer, and closed: the top bar says it.
+  const wideWindow = page.viewportSize();
+  const barLine = page.getByTestId("switch-failed-bar");
+  await page.setViewportSize({ width: 390, height: 800 });
+  await barLine.waitFor({ timeout: 5_000 }).catch(() => {});
+  // The drawer slides away, and is hidden once it has.
+  await switchLine.waitFor({ state: "hidden", timeout: 5_000 }).catch(() => {});
+  eq("in a narrow window the top bar says it, with the sidebar's line out of view", [await barLine.innerText().catch(() => null), await switchLine.isVisible()], ["No answer: still on the previous tenant", false]);
+  await page.setViewportSize(wideWindow);
+  await switchLine.waitFor({ state: "visible", timeout: 5_000 }).catch(() => {});
+  eq("and in a wide one only the sidebar does", [await barLine.isVisible(), await switchLine.isVisible()], [false, true]);
   await page.unroute("**/api/tenants/*/activate");
   await chooseTenant("Example Corp");
   await page.getByRole("button", { name: /^Active tenant: Example Corp/ }).waitFor({ timeout: 15_000 }).catch(() => {});
@@ -1469,6 +1485,21 @@ try {
   refusedLater.go();
   await switchLine.waitFor({ timeout: 15_000 }).catch(() => {});
   eq("and when that switch is refused, the sidebar says so on the page that is there", [await switchLine.innerText().catch(() => null), await tenantButton.getAttribute("aria-label")], ["Switch failed — still on the previous tenant", "Active tenant: Ordinary. Click to switch."]);
+  await page.unroute("**/api/tenants/*/activate");
+  // The list of tenants, opened afterwards: that switch is not its news. Its
+  // own refused switch is, until the page begins something else.
+  const refusedBanner = page.locator("main [data-slot=alert]").filter({ hasText: "Tenant not found" });
+  await tenantButton.click();
+  await page.getByRole("menuitem", { name: "Manage tenants" }).click();
+  await page.waitForURL("**/tenants", { timeout: 10_000 }).catch(() => {});
+  await page.getByRole("button", { name: "Switch to Example Corp" }).waitFor();
+  eq("the list of tenants, opened afterwards, does not give that as its own news", [await refusedBanner.count(), await switchLine.count()], [0, 1]);
+  await page.route("**/api/tenants/*/activate", (route) => route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "Tenant not found" }) }));
+  await page.getByRole("button", { name: "Switch to Example Corp" }).click();
+  await refusedBanner.waitFor({ timeout: 15_000 }).catch(() => {});
+  eq("a switch that the list itself began and that was refused is said there, in the words it was refused with", [await refusedBanner.count(), await switchLine.count()], [1, 1]);
+  await page.getByRole("button", { name: "Add tenant" }).first().click();
+  eq("until the page begins something else: the sidebar keeps it", [await refusedBanner.count(), await switchLine.count()], [0, 1]);
   await page.unroute("**/api/tenants/*/activate");
   await chooseTenant("Example Corp");
   await page.getByRole("button", { name: /^Active tenant: Example Corp/ }).waitFor({ timeout: 15_000 }).catch(() => {});
@@ -1530,8 +1561,12 @@ try {
   // goes to the sign-in page, and answered the move after signing in from
   // that: the sign-in page stayed, however often the password was given.
   console.log("\nSigning in again after the session has ended");
+  const secondId = (await api("POST", "/api/tenants", { name: "Second Corp", color: "emerald", adminEmail: activePeople[0], keyFile: { name: "k2.json", content: fs.readFileSync(newKey, "utf-8") } })).body?.tenant?.id;
+  await api("POST", `/api/tenants/${firstTenant.id}/activate`);
   await page.goto(`${BASE}/tenants`);
   await page.waitForLoadState("networkidle");
+  // Meanwhile a colleague switches: the server is on another tenant than this tab.
+  await api("POST", `/api/tenants/${secondId}/activate`);
   await page.context().clearCookies();
   await page.locator('nav a[href="/groups"]').first().click();
   await page.waitForURL(/\/login\?/, { timeout: 15_000 }).catch(() => {});
@@ -1539,13 +1574,27 @@ try {
   eq("a link followed after the session has ended leads to the sign-in page, for that link", whereNow(), "/login?next=%2Fgroups");
   await page.locator("#password").fill(PASSWORD);
   await page.getByRole("button", { name: "Sign in" }).click();
-  await page.waitForURL(`${BASE}/groups`, { timeout: 15_000 }).catch(() => {});
-  eq("and signing in there goes on to the page that was asked for", whereNow(), "/groups");
-  await page.getByRole("button", { name: /^Active tenant/ }).waitFor({ timeout: 15_000 }).catch(() => {});
-  eq("with the tenant the server has", await page.getByRole("button", { name: /^Active tenant/ }).getAttribute("aria-label").catch(() => null), "Active tenant: Example Corp. Click to switch.");
+  await page.waitForURL((url) => url.pathname === "/groups", { timeout: 15_000 }).catch(() => {});
+  eq("and signing in there goes on to the page that was asked for, on the tenant the tab was on", whereNow(), `/groups?tenant=${firstTenant.id}`);
+  await tenantButton.waitFor({ timeout: 15_000 }).catch(() => {});
+  eq("which is not the one the server has by now", [await tenantButton.getAttribute("aria-label").catch(() => null), await serverIsOn()], ["Active tenant: Example Corp. Click to switch.", secondId]);
   await page.goBack();
   await page.waitForURL(`${BASE}/tenants`, { timeout: 15_000 }).catch(() => {});
   eq("and Back from there leads to where the link was followed, not to the sign-in form", whereNow(), "/tenants");
+  // Loaded anew, that page is on the server's tenant, as any new tab is. With
+  // the two the same, signing in again adds nothing to the address.
+  await page.getByRole("button", { name: /^Active tenant: Second Corp/ }).waitFor({ timeout: 15_000 }).catch(() => {});
+  await page.waitForLoadState("networkidle");
+  await page.context().clearCookies();
+  await page.locator('nav a[href="/audit-log"]').first().click();
+  await page.waitForURL(/\/login\?/, { timeout: 15_000 }).catch(() => {});
+  await page.locator("#password").fill(PASSWORD);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.waitForURL((url) => url.pathname === "/audit-log", { timeout: 15_000 }).catch(() => {});
+  await tenantButton.waitFor({ timeout: 15_000 }).catch(() => {});
+  eq("with the server on the tab's own tenant, the address names none", [whereNow(), await tenantButton.getAttribute("aria-label").catch(() => null)], ["/audit-log", "Active tenant: Second Corp. Click to switch."]);
+  await api("POST", `/api/tenants/${firstTenant.id}/activate`);
+  await api("DELETE", `/api/tenants/${secondId}`);
 
   console.log("\nBrowser console");
   eq("no errors logged by the page", consoleErrors.filter((e) => !/502|499|Failed to load resource/.test(e)), []);

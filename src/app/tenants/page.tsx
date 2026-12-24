@@ -10,6 +10,7 @@ import {
   useCurrentTenant,
   useSwitchFailure,
   useSwitchingTo,
+  type SwitchFailure,
 } from "@/lib/tenant-client";
 import Link from "next/link";
 import {
@@ -114,20 +115,30 @@ export default function TenantsPage() {
   const [saving, setSaving] = useState(false);
   // The tenant a switch is going to, begun here or in the sidebar.
   const switchingTo = useSwitchingTo();
-  // A switch that did not go through, whichever control began it: said for as
-  // long as the tab keeps it, which is until the next one begins or the tab
-  // has moved. Kept by this page, the sentence stayed after a second try
-  // from the sidebar had gone through, and said that the tab was still on
-  // the tenant from before.
+  // A switch begun on this page that did not go through, in the words it was
+  // refused with. Said for as long as it is this page's news: until the page
+  // does something else (clearBanner), and for as long as the tab keeps the
+  // failure, which is until the next switch begins, from either control, or
+  // the tab has moved. (Kept by the page alone, the sentence stayed after a
+  // second try from the sidebar had gone through. Read from what the tab
+  // keeps alone, a switch refused on another page long before was this
+  // page's news when it was opened, and stayed over its own later successes.)
+  const [ownFailure, setOwnFailure] = useState<SwitchFailure | null>(null);
   const switchFailed = useSwitchFailure();
-  const switchMessage = !switchFailed
-    ? null
-    : switchFailed.error ||
-      (switchFailed.answered
-        ? "Failed to switch tenant"
-        : // Not "could not reach the server": it may have been reached. It was
-          // not on that tenant when it was asked, and this tab is certainly not.
-          "No answer came back from the server, so this tab is still on the tenant it was on. Try again.");
+  const switchMessage =
+    ownFailure === null || ownFailure !== switchFailed
+      ? null
+      : ownFailure.error ||
+        (ownFailure.answered
+          ? "Failed to switch tenant"
+          : // Not "could not reach the server": it may have been reached. It was
+            // not on that tenant when it was asked, and this tab is certainly not.
+            "No answer came back from the server, so this tab is still on the tenant it was on. Try again.");
+  /** Empty the banner: what it said is over once the page begins something else. */
+  const clearBanner = () => {
+    setError(null);
+    setOwnFailure(null);
+  };
   const [deleteTarget, setDeleteTarget] = useState<Tenant | null>(null);
   // A failed delete is shown in the dialog that started it.
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -178,7 +189,7 @@ export default function TenantsPage() {
   }, [fetchTenants]);
 
   async function handleAdd() {
-    setError(null);
+    clearBanner();
     if (!form.name.trim()) return setError("Give the tenant a name.");
     const problem = keyProblem(form.key);
     if (problem) return setError(problem);
@@ -216,7 +227,7 @@ export default function TenantsPage() {
   }
 
   async function handleUpdate(id: string) {
-    setError(null);
+    clearBanner();
     if (!editForm.name.trim()) return setError("Give the tenant a name.");
     const problem = keyProblem(editForm.key);
     if (problem) return setError(problem);
@@ -260,7 +271,7 @@ export default function TenantsPage() {
 
   /** Google has authorised the other permission list: make the tenant match. */
   async function switchPermissionSet(id: string, set: PermissionSet) {
-    setError(null);
+    clearBanner();
     try {
       const res = await fetch(`/api/tenants/${id}`, {
         method: "PUT",
@@ -283,7 +294,7 @@ export default function TenantsPage() {
     setSaving(true);
     // Clear a stale banner (matching handleAdd/handleUpdate) so a message from
     // an earlier failed attempt can't outlive a retry that succeeds.
-    setError(null);
+    clearBanner();
     setDeleteError(null);
     try {
       const res = await fetch(`/api/tenants/${id}`, { method: "DELETE" });
@@ -309,13 +320,14 @@ export default function TenantsPage() {
     if (switchingTo !== null) return;
     // Clear a stale banner (matching handleAdd/handleUpdate) so a message from
     // an earlier failed attempt can't outlive a retry that succeeds.
-    setError(null);
+    clearBanner();
     // Moves the module-scoped current tenant too, so that what follows (and
     // the tfetch x-tenant-id header) is for the tenant just activated, and not
     // the one before it, without waiting for a reload.
     const result = await switchTenant(id, state.tenants.find((t) => t.id === id) ?? null);
-    // One that did not go through is said below, from what the tab keeps of it.
     if (result?.ok) setState((prev) => ({ ...prev, activeTenantId: id }));
+    // The very failure that the tab keeps: the banner goes when that does.
+    else if (result) setOwnFailure(result);
   }
 
   // Always a real check: this runs when a tenant was just saved or when the
@@ -354,7 +366,7 @@ export default function TenantsPage() {
       geminiApiKey: "",
       permissionSet: tenant.permissionSet === "audit" ? "audit" : "full",
     });
-    setError(null);
+    clearBanner();
   }
 
   return (
@@ -385,7 +397,7 @@ export default function TenantsPage() {
                   size="sm"
                   onClick={() => {
                     setAdding(true);
-                    setError(null);
+                    clearBanner();
                   }}
                 >
                   <Plus />
@@ -442,7 +454,7 @@ export default function TenantsPage() {
                         onCancel={() => {
                           setEditingId(null);
                           setEditForm(defaultForm());
-                          setError(null);
+                          clearBanner();
                         }}
                         saving={saving}
                         saveLabel="Save changes"
@@ -572,7 +584,7 @@ export default function TenantsPage() {
                     onCancel={() => {
                       setAdding(false);
                       setForm(defaultForm());
-                      setError(null);
+                      clearBanner();
                     }}
                     saving={saving}
                     saveLabel="Add tenant"

@@ -430,7 +430,14 @@ function withPromptTimeouts(auth: JWT): JWT {
     } catch (e) {
       // The client's own error for this is the one it gives for a cancelled
       // call. Which of the two it was is only known here.
-      if (timedOut && !upstream?.aborted) throw new GoogleTimeoutError(timeout, e);
+      if (timedOut && !upstream?.aborted) {
+        const silence = new GoogleTimeoutError(timeout, e);
+        // The request for a token says nothing of the call it was for, which
+        // was never made: it is no silence of the message or the folder that
+        // the call was about (see GoogleTimeoutError.times).
+        if (String(opts.url) === TOKEN_ENDPOINT) silence.times = 0;
+        throw silence;
+      }
       throw e;
     } finally {
       clearTimeout(timer);
