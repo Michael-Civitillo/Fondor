@@ -38,7 +38,6 @@ import {
   isPortSetAside,
   LOCK_REFRESH_MS,
   machineId,
-  machineMarks,
   PORT_FALLBACK_SPAN,
   refreshLock,
   removeOwnLock,
@@ -673,7 +672,6 @@ async function startUnderLock(
     token: instanceToken,
     computer: os.hostname(),
     machine: machineId(),
-    marks: machineMarks(),
     version: __APP_VERSION__,
   };
   writeLock(lockFile, lock);

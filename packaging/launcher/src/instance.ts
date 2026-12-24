@@ -34,18 +34,11 @@ export interface LockRecord {
   computer?: string | null;
   /**
    * What tells that computer from another one of the same name: the id its
-   * system keeps for it, and marks of its network hardware. See thisMachine.
-   * Absent in older locks, and where there is nothing to go by.
+   * system keeps for it, hashed. See machineId. Absent in older locks, and
+   * where the system keeps none.
    */
   machine?: string | null;
-  marks?: string[] | null;
   version?: string | null;
-}
-
-/** A computer as it can be told from another: see thisMachine. */
-export interface Machine {
-  id: string | null;
-  marks: readonly string[];
 }
 
 /**
@@ -57,25 +50,7 @@ export const LOCK_REFRESH_MS = 60_000;
 const LOCK_FRESH_MS = 3.5 * LOCK_REFRESH_MS;
 
 const TOKEN_RE = /^[0-9a-f]{64}$/;
-const MARK_RE = /^[0-9a-f]{16}$/;
-const MARKS_KEPT = 16;
-
-/**
- * What tells this computer from another one of the same name. Two laptops
- * fresh out of the box, or two copies of one virtual machine, are called the
- * same, and on a shared drive each would take the other's lock for its own.
- *
- * Neither sign is enough alone. The id is the same in every copy of a disk
- * image. Network hardware comes and goes with a dock, and a laptop on Wi-Fi
- * often shows none of its own. So each counts only as a reason to take two
- * computers for two, never as proof that they are one: see isAnotherMachine.
- * Both are kept as hashes. Neither says anything about the computer.
- */
-export function thisMachine(): Machine {
-  return { id: machineId(), marks: machineMarks() };
-}
-
-const mark = (of: string) => createHash("sha256").update(`open-admin computer ${of}`).digest("hex").slice(0, 16);
+const MACHINE_RE = /^[0-9a-f]{16}$/;
 
 /**
  * The id the system keeps for this installation, as the text it is found in:
@@ -115,12 +90,22 @@ export function parseMachineId(platform: NodeJS.Platform, text: string): string 
 
 let ownId: string | null | undefined;
 
-/** This computer's id as a hash, or null. Read once: it stays what it is. */
+/**
+ * What tells this computer from another one of the same name: the id its
+ * system keeps for the installation, as a hash that says nothing about it. Two
+ * laptops fresh out of the box are called the same, and on a shared drive each
+ * would take the other's lock for its own.
+ *
+ * Null where the system keeps none, or does not let it be read. Read once: it
+ * stays what it is. It does not change with the network, a dock or a restart,
+ * so one computer is never taken for two by it. Copies of one disk image have
+ * the same one: those are told apart by name alone, as before.
+ */
 export function machineId(): string | null {
   if (ownId === undefined) {
     try {
       const id = parseMachineId(process.platform, machineIdText(process.platform));
-      ownId = id ? mark(`id ${id}`) : null;
+      ownId = id ? createHash("sha256").update(`open-admin computer id ${id}`).digest("hex").slice(0, 16) : null;
     } catch {
       ownId = null;
     }
@@ -128,44 +113,9 @@ export function machineId(): string | null {
   return ownId;
 }
 
-/**
- * Marks of the network hardware this computer shows right now: the addresses
- * built into it, hashed.
- *
- * Only addresses given by a maker count. One made up by software changes with
- * the network, or is not there the next time. Some that look built in are the
- * same on every computer with the same software or the same chip: that is why
- * a mark in common says nothing.
- */
-export function machineMarks(
-  interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces()
-): string[] {
-  const marks = new Set<string>();
-  for (const list of Object.values(interfaces)) {
-    for (const { internal, mac } of list ?? []) {
-      const first = Number.parseInt(mac.slice(0, 2), 16);
-      // The second bit of the first byte: set for an address somebody made up.
-      if (internal || !/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(mac) || (first & 2) !== 0) continue;
-      if (/^(00:){5}00$/.test(mac)) continue;
-      marks.add(mark(mac.toLowerCase()));
-    }
-  }
-  return [...marks].sort().slice(0, MARKS_KEPT);
-}
-
-/**
- * Is the computer that wrote this lock another one than `me`, whatever both
- * are called? Yes when both have an id and the ids differ, and yes when both
- * show network hardware and neither shows all that the other does. (A laptop
- * in and out of its dock shows more, or less, of the same.)
- *
- * No is not "the same computer": it is "nothing says otherwise".
- */
-function isAnotherMachine(lock: Pick<LockRecord, "machine" | "marks">, me: Machine): boolean {
-  if (lock.machine && me.id && lock.machine !== me.id) return true;
-  const theirs = lock.marks ?? [];
-  const within = (few: readonly string[], many: readonly string[]) => few.every((m) => many.includes(m));
-  return theirs.length > 0 && me.marks.length > 0 && !within(theirs, me.marks) && !within(me.marks, theirs);
+/** Both have an id, and not the same one: two computers, whatever they are called. */
+function isAnotherMachine(lock: Pick<LockRecord, "machine">, mine: string | null): boolean {
+  return Boolean(lock.machine && mine && lock.machine !== mine);
 }
 
 /** A fresh secret for one server start: 32 random bytes, as lower-case hex. */
@@ -186,10 +136,7 @@ export function readLock(file: string): LockRecord | null {
       startedAt: typeof rec.startedAt === "string" ? rec.startedAt : "",
       token: typeof rec.token === "string" && TOKEN_RE.test(rec.token) ? rec.token : null,
       computer: typeof rec.computer === "string" && rec.computer ? rec.computer : null,
-      machine: typeof rec.machine === "string" && MARK_RE.test(rec.machine) ? rec.machine : null,
-      marks: Array.isArray(rec.marks)
-        ? rec.marks.filter((m): m is string => typeof m === "string" && MARK_RE.test(m)).slice(0, MARKS_KEPT)
-        : null,
+      machine: typeof rec.machine === "string" && MACHINE_RE.test(rec.machine) ? rec.machine : null,
       version: typeof rec.version === "string" && rec.version ? rec.version : null,
     };
   } catch {
@@ -251,27 +198,21 @@ export async function refreshLock(
 ): Promise<Rival | null> {
   const current = readLock(file);
   const isOwn = current?.token === record.token && current?.pid === record.pid;
-  const me = deps.machine ?? thisMachine();
+  const machine = deps.machine === undefined ? machineId() : deps.machine;
   // At this server's own port there can't be another, whatever the lock says.
   const samePlace =
     current?.port === record.port &&
     current.host === record.host &&
     (current.computer ?? record.computer) === record.computer &&
-    !isAnotherMachine(current, me);
+    !isAnotherMachine(current, machine);
   if (current && !isOwn && !samePlace) {
     const other = await findRunningInstance(file, deps);
     if (other.kind === "silent") return null; // Busy: asked again next time.
     if (other.kind !== "none" && other.kind !== "unverified") return other;
   }
-  // The computer's name is taken anew, and what its hardware shows: a laptop
-  // is given another name with another network, and would later look like
-  // another computer.
-  const text = lockText({
-    ...record,
-    computer: deps.computer ?? os.hostname(),
-    machine: me.id,
-    marks: [...me.marks],
-  });
+  // The computer's name is taken anew: a laptop is given another one with
+  // another network, and would later look like another computer.
+  const text = lockText({ ...record, computer: deps.computer ?? os.hostname(), machine });
   const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
   try {
     await fs.promises.writeFile(tmp, text, { flag: "wx", mode: 0o600 });
@@ -478,8 +419,8 @@ export interface FindDeps {
   /** Where to reach a server bound to `host` (see address.ts). */
   reach?: (host: string) => string;
   computer?: string;
-  /** This computer, as it can be told from another of the same name. */
-  machine?: Machine;
+  /** This computer's id (see machineId), or null for one that has none. */
+  machine?: string | null;
   /** Called once when the server is there but takes its time. */
   onSilent?: () => void;
   /** How long ago the lock was last written. */
@@ -566,11 +507,10 @@ export async function findRunningInstance(
     );
   const isElsewhere =
     lock.computer !== (deps.computer ?? os.hostname()) ||
-    isAnotherMachine(lock, deps.machine ?? thisMachine());
+    isAnotherMachine(lock, deps.machine === undefined ? machineId() : deps.machine);
   if (lock.computer && isElsewhere) {
-    // A laptop can be named after the network it is on, and shows other
-    // hardware in another dock: what counts is whether the server itself
-    // answers here.
+    // A laptop can be named after the network it is on: what counts is
+    // whether the server itself answers here.
     if (lock.token && isAlive(lock.pid) && (await found()) === "ours") {
       return { kind: "ours", ...where, version: lock.version ?? null };
     }
