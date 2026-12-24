@@ -403,6 +403,9 @@ const OUTAGE_AT = 3;
  * a better answer never got past them. So `other`, the same kind of question
  * about something else, is asked as well: when that is answered, and this one
  * fails again, and that is answered again, it is thrown as an OwnFaultError.
+ *
+ * A limit on how fast Google may be asked is never the fault of the one thing:
+ * that is thrown as it is, for the caller to wait out.
  */
 export async function readSurely<T>(
   read: () => Promise<T>,
@@ -412,7 +415,8 @@ export async function readSurely<T>(
     try {
       return await read();
     } catch (e) {
-      if (isAbortError(e) || !isPassingFailure(e) || !(await isAnswered(other))) throw e;
+      if (isAbortError(e) || !isPassingFailure(e) || isQuotaRefusal(e)) throw e;
+      if (!(await isAnswered(other))) throw e;
       // One that sat out its time limit has done so twice by now.
       if (again || e instanceof GoogleTimeoutError) throw new OwnFaultError(e);
     }

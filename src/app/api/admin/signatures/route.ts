@@ -8,6 +8,7 @@ import { errorResponse } from "@/lib/api-errors";
 import { actorFromRequest } from "@/lib/session";
 import { readCappedJson, BODY_TOO_LARGE } from "@/lib/request-body";
 import { answersInTime } from "@/lib/slow-answer";
+import { SIGNATURE_RUNS_KEPT } from "@/lib/signatures";
 
 /**
  * Set one person's email signature from a template.
@@ -26,7 +27,6 @@ import { answersInTime } from "@/lib/slow-answer";
  * signature found there, as `original`.
  */
 const MAX_BODY_BYTES = 32 * 1024;
-const MAX_EARLIER_RUNS = 8;
 
 async function setSignature(request: NextRequest) {
   const noSession = await sessionRefusal(request);
@@ -60,7 +60,7 @@ async function setSignature(request: NextRequest) {
       typeof value === "string" && value.length > 0 && value.length <= 100 ? value : undefined;
 
     const earlier = (Array.isArray(body.earlier) ? body.earlier : [body.earlier])
-      .slice(0, MAX_EARLIER_RUNS)
+      .slice(0, SIGNATURE_RUNS_KEPT)
       .flatMap((value: unknown) => name(value) ?? []);
 
     const result = await applySignature(tenant, user, body.template, name(body.run), earlier);

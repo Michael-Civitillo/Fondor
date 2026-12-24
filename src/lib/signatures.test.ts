@@ -8,8 +8,10 @@ import {
   renderSignature,
   SIGNATURE_FIELDS,
   SIGNATURE_TEMPLATE_MAX,
+  SIGNATURE_RUNS_KEPT,
   signatureToText,
   templateProblem,
+  withOpenRun,
   type SignatureProfile,
 } from "./signatures";
 
@@ -173,5 +175,20 @@ describe("signatureToText", () => {
     assert.equal(signatureToText(""), "");
     assert.equal(signatureToText(null), "");
     assert.equal(signatureToText("<div><br></div>"), "");
+  });
+});
+
+describe("withOpenRun", () => {
+  it("adds a run after the ones before it", () => {
+    assert.deepEqual(withOpenRun([], "r1"), ["r1"]);
+    assert.deepEqual(withOpenRun(["r1", "r2"], "r3"), ["r1", "r2", "r3"]);
+  });
+
+  it("keeps the oldest run, which saw the first signature, however many follow", () => {
+    let runs: string[] = [];
+    for (let n = 1; n <= 20; n++) runs = withOpenRun(runs, `r${n}`);
+    assert.equal(runs.length, SIGNATURE_RUNS_KEPT);
+    assert.equal(runs[0], "r1");
+    assert.deepEqual(runs.slice(1), ["r14", "r15", "r16", "r17", "r18", "r19", "r20"]);
   });
 });

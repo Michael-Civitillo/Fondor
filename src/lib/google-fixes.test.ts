@@ -422,6 +422,16 @@ describe("Drive folder transfer", () => {
     answer = () => networkError("ECONNRESET");
     const faulty = await runAll(buildInitialTransferCursor(["folderTop001"]));
     assert.deepEqual([faulty.totals.unopened, faulty.stalled, faulty.cursor], [1, undefined, null]);
+    // A limit on how fast Drive may be asked is no fault of the folder: it is
+    // still to be opened, once Drive lets it.
+    answer = () => googleError(403, "User Rate Limit Exceeded.", "userRateLimitExceeded");
+    const limited = await runAll(buildInitialTransferCursor(["folderTop001"]));
+    assert.deepEqual(
+      [limited.totals.unopened, limited.stalled?.limited, limited.cursor?.current?.folderId],
+      [0, true, "folderSub001"]
+    );
+    answer = null;
+    assert.deepEqual((await runAll(limited.cursor)).cursor, null);
   });
 
   /** As the page does: chunk after chunk, asking again after a stall, `patience` times without progress. */
@@ -851,6 +861,21 @@ describe("mailbox export", () => {
     mailbox(mail);
     const rest = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: first.pendingIds! });
     assert.deepEqual(rest.messages.map((m) => m.id), ["c", "d", "e", "f"]);
+  });
+
+  it("leaves out no message for a limit on how fast the mailbox may be read", async () => {
+    // Another program is using up the mailbox's allowance: one message is
+    // refused for it time after time, while the others are handed over.
+    let limited = true;
+    const limit = () => googleError(429, "Too many concurrent requests for user.", "rateLimitExceeded");
+    mailbox((id) => (id === "c" && limited ? limit() : mail(id)));
+    const first = await exportMailboxPage(tenant, "alice@example.com");
+    assert.deepEqual([first.skipped, first.pendingIds?.includes("c")], [[], true]);
+    // With nothing else to hand over, the limit is the answer, to be waited out.
+    await assert.rejects(exportMailboxPage(tenant, "alice@example.com", { pendingIds: ["c"] }), isPassingFailure);
+    limited = false;
+    const rest = await exportMailboxPage(tenant, "alice@example.com", { pendingIds: first.pendingIds! });
+    assert.deepEqual([rest.messages.some((m) => m.id === "c"), rest.skipped], [true, []]);
   });
 
   it("leaves out messages Gmail can't serve, however many are together, and gets the others", async () => {

@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { Check, ChevronsUpDown, Building2, PlusCircle, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { tenantColorClasses } from "@/lib/tenants";
@@ -15,7 +14,6 @@ import {
 } from "@/lib/tenant-client";
 
 export function TenantSwitcher() {
-  const router = useRouter();
   // One list for the whole page, shared with the bootstrap: fetched once,
   // and never allowed to undo a switch made while it was on its way.
   const { tenants, status } = useTenantList();
@@ -47,8 +45,12 @@ export function TenantSwitcher() {
     try {
       const res = await fetch(`/api/tenants/${id}/activate`, { method: "POST" });
       if (res.ok) {
+        // The pages take it from there: each asks again for the tenant it is
+        // on now. Nothing the server renders depends on the tenant, so there
+        // is no refresh of the route. One right after the address lost its
+        // `tenant=` (see setCurrentTenantState) made the page jump to the top,
+        // and on a slow line a second switch loaded the page afresh.
         setCurrentTenantState(id, tenants.find((t) => t.id === id) ?? null);
-        router.refresh();
       } else {
         // A silent failure is dangerous here: the dropdown already closed, so
         // without feedback the operator assumes the switch happened and fires

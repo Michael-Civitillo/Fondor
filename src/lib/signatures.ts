@@ -42,6 +42,22 @@ export const DEFAULT_SIGNATURE_TEMPLATE =
 export const SIGNATURE_TEMPLATE_MAX = 2000;
 export const SIGNATURE_HTML_MAX = 10_000;
 
+/**
+ * Runs in a row, for one mailbox, whose answer never came: as many are
+ * remembered by the page, and as many the server asks about.
+ */
+export const SIGNATURE_RUNS_KEPT = 8;
+
+/**
+ * The unanswered runs for one mailbox with `run` added, oldest first. Kept
+ * short, and never without the oldest: that is the run that saw what the
+ * mailbox had before any of them.
+ */
+export function withOpenRun(earlier: readonly string[], run: string): string[] {
+  const runs = [...earlier, run];
+  return runs.length > SIGNATURE_RUNS_KEPT ? [runs[0], ...runs.slice(1 - SIGNATURE_RUNS_KEPT)] : runs;
+}
+
 const PLACEHOLDER = /\{\{\s*([A-Za-z]+)\s*\}\}/g;
 const FIELD_KEYS = new Set<string>(SIGNATURE_FIELDS.map((f) => f.key));
 

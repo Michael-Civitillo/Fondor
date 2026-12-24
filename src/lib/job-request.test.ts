@@ -171,6 +171,47 @@ describe("a step that is never answered, among others that have nothing to do wi
     assert.deepEqual(all.reply, { ok: false, error: "Rate Limit Exceeded", stop: "unreachable" });
   });
 
+  it("gives up on one step, not on the job, when a pause for it outlasts the time and not the tries", async () => {
+    // Every try takes most of a minute to be told to wait: the time is up
+    // before the tries are. Who else is answered is looked at before the last.
+    const slowly: Step = () =>
+      new Promise((resolve) =>
+        setTimeout(() => resolve(json({ success: false, error: "Rate Limit Exceeded", retry: true, limited: true }, 502)), 50_000)
+      );
+    const others = new Others();
+    const one = await run([slowly], { others, each: () => answered(others) });
+    assert.deepEqual(one.reply, { ok: false, error: "Rate Limit Exceeded", stop: null, givenUp: true });
+    assert.ok(one.sent() <= PATIENCE_MS.length, `${one.sent()} tries`);
+    // With nobody answered it stops the job, as it did.
+    const all = await run([slowly], { others: new Others(), askOther: async () => slowly() });
+    assert.deepEqual(all.reply, { ok: false, error: "Rate Limit Exceeded", stop: "unreachable" });
+  });
+
+  it("leaves nothing listening once a wait is over", async () => {
+    // A browser's window: there is none here, so these two stand in for it.
+    const page = globalThis as unknown as Record<"addEventListener" | "removeEventListener", unknown>;
+    const before = { add: page.addEventListener, remove: page.removeEventListener };
+    const listening = new Set<unknown>();
+    let added = 0;
+    page.addEventListener = (type: string, fn: unknown) => {
+      if (type !== "online") return;
+      added++;
+      listening.add(fn);
+    };
+    page.removeEventListener = (type: string, fn: unknown) => {
+      if (type === "online") listening.delete(fn);
+    };
+    try {
+      const r = await run([offline, offline, offline, fine]);
+      assert.deepEqual(r.reply, { ok: true, data: "x" });
+      assert.equal(added, 3);
+      assert.equal(listening.size, 0);
+    } finally {
+      page.addEventListener = before.add;
+      page.removeEventListener = before.remove;
+    }
+  });
+
   it("does not count the time a laptop slept through a try", async () => {
     // In flight when the lid closed; seven minutes later the request fails,
     // and so does the next, two seconds on, before the connection is back.

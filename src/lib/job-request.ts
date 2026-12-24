@@ -97,7 +97,7 @@ export function wait(ms: number, signal: AbortSignal): Promise<void> {
     const done = () => {
       clearTimeout(timer);
       signal.removeEventListener("abort", aborted);
-      globalThis.removeEventListener?.("online", done);
+      globalThis.removeEventListener?.("online", finished);
     };
     const aborted = () => {
       done();
@@ -144,8 +144,9 @@ export async function askForStep<T>(
   const { others } = opts;
   let failedAt = 0;
   // How long the tries themselves took: not the waits between them, and not
-  // the hours a laptop was asleep.
+  // the hours a laptop was asleep. And how long the last one did.
   let spent = 0;
+  let lastTry = 0;
   // The last answer asked for a pause.
   let limited = false;
 
@@ -153,8 +154,10 @@ export async function askForStep<T>(
   const othersAreFine = async (tries: number): Promise<boolean> => {
     if (!others || others.givenUp >= others.inARow) return false;
     // Asked to wait: then that is what there is to do, for as long as there
-    // is patience. Only at the end of it does it matter who else is answered.
-    if (limited && tries < patience.length) return false;
+    // is patience. Only at the end of it does it matter who else is answered:
+    // before the last try, or the one that is going to use up the time.
+    const isLast = tries >= patience.length || spent + lastTry > GIVE_UP_AFTER_MS;
+    if (limited && !isLast) return false;
     if (tries < LOOK_AFTER_TRIES && spent < LOOK_AFTER_MS) return false;
     if (others.answeredAt > failedAt) return true;
     try {
@@ -204,7 +207,8 @@ export async function askForStep<T>(
       error = "Could not reach the server.";
     }
     failedAt = Date.now();
-    spent += Math.min(failedAt - sentAt, ONE_TRY_MS);
+    lastTry = Math.min(failedAt - sentAt, ONE_TRY_MS);
+    spent += lastTry;
     if (alone && others) {
       others.givenUp++;
       return { ok: false, error, stop: null, givenUp: true };

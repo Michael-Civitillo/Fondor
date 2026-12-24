@@ -39,6 +39,7 @@ import {
   SIGNATURE_TEMPLATE_MAX,
   signatureToText,
   templateProblem,
+  withOpenRun,
   type RenderedSignature,
   type SignaturePart,
   type SignatureProfile,
@@ -76,9 +77,6 @@ interface Original {
 
 const UNKNOWN_OUTCOME =
   "No answer came back while this mailbox was being changed, so it may or may not have the new signature.";
-/** Runs in a row, for one mailbox, whose answer never came: as many are remembered. */
-const OPEN_RUNS_KEPT = 8;
-
 /** The most mailboxes one run takes. A run can be cancelled part-way. */
 const MAX_RECIPIENTS = 2000;
 
@@ -175,9 +173,9 @@ export default function Signatures() {
    */
   const [originals, setOriginals] = useState<Record<string, Original>>({});
   /**
-   * The run each mailbox was last sent a signature in without an answer, by
-   * tenant and address. It is sent under the same name the next time: that is
-   * how the server knows what the mailbox had before.
+   * The runs each mailbox was sent a signature in without an answer, by
+   * tenant and address, oldest first. The next run names them: that is how
+   * the server can say what the mailbox had before the first of them.
    */
   const openRuns = useRef(new Map<string, string[]>());
   /** Some of them have not been exported yet. */
@@ -392,7 +390,7 @@ export default function Signatures() {
       // The runs before this one that may have changed this mailbox, with no
       // answer to say what was there before them. Oldest first.
       const earlier = openRuns.current.get(key) ?? [];
-      openRuns.current.set(key, [...earlier, runName].slice(-OPEN_RUNS_KEPT));
+      openRuns.current.set(key, withOpenRun(earlier, runName));
       set(i, { status: "running" });
       let reply: JobReply<{ changed: boolean; previous?: string; original?: string; address?: string }>;
       try {

@@ -9,6 +9,7 @@
  * The stand-in lives in test-support/fake-google.ts.
  */
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { before, beforeEach, describe, it } from "node:test";
 import {
   changePrimaryDomain,
@@ -220,6 +221,27 @@ describe("scanSecurityPage", () => {
     const rest = await scan();
     assert.equal(rest.mailboxErrors.length, 11);
     assert.equal(rest.mailboxesChecked, 1);
+  });
+
+  it("names every mailbox it could not ask about at all", async () => {
+    // The key file is gone between the list of accounts and the questions
+    // about their mailboxes (replaced just then, or on a share that dropped
+    // out): nothing is read for any of them, and each is still accounted for.
+    const users = [user("alice@example.com"), user("bob@example.com"), user("carol@example.com")];
+    const key = tenant.credentialsFile!;
+    const kept = fs.readFileSync(key);
+    const answer = tenantOf(users);
+    google.reset((call) => {
+      if (call.url.pathname === "/admin/directory/v1/users") fs.rmSync(key, { force: true });
+      return answer(call);
+    });
+    try {
+      const page = await scan();
+      assert.equal(page.mailboxesChecked, 0);
+      assert.deepEqual(page.mailboxErrors.map((e) => e.user).sort(), users.map((u) => u.primaryEmail));
+    } finally {
+      fs.writeFileSync(key, kept, { mode: 0o600 });
+    }
   });
 
   it("puts nothing down twice for an account that was asked about again", async () => {
