@@ -318,15 +318,20 @@ async function readAsItComes<R extends { data: unknown }>(
   } catch (e) {
     // The client takes a refusal apart only when it is read the usual way.
     if (httpStatusOf(e) === null) throw e;
+    // A new request: the time the refusal took is not counted against it.
+    heard();
     return send(opts);
   }
   heard();
-  const pieces: Uint8Array[] = [];
+  let pieces: Uint8Array[] = [];
   for await (const piece of res.data as AsyncIterable<Uint8Array>) {
     heard();
     pieces.push(piece);
   }
-  res.data = JSON.parse(Buffer.concat(pieces).toString("utf-8"));
+  // Tens of megabytes for one message: each copy is let go before the next.
+  const whole = Buffer.concat(pieces);
+  pieces = [];
+  res.data = JSON.parse(whole.toString("utf-8"));
   return res;
 }
 
@@ -1184,18 +1189,27 @@ function rememberReplaced(key: string, previous: string) {
  *
  * `run` names the run this belongs to. Asking twice for the same person in the
  * same run gives the first request's answer.
+ *
+ * `earlier` names the runs before this one whose answer for this person never
+ * came, oldest first. One of them may have changed the signature, and what
+ * was there before it is the one to keep: that comes back as `original`,
+ * beside what this run found.
  */
 export async function applySignature(
   tenant: Tenant | null,
   userEmail: string,
   template: string,
-  run?: string
+  run?: string,
+  earlier: readonly string[] = []
 ): Promise<{
   user: string;
   /** The address the signature is on. */
   address: string;
   changed: boolean;
+  /** What was there before this run. */
   previous: string;
+  /** What the first of the `earlier` runs to change it found there, if that is still known. */
+  original?: string;
   html: string;
 }> {
   const problem = templateProblem(template);
@@ -1212,7 +1226,10 @@ export async function applySignature(
   const gmail = buildGmailClient(tenant, user, GMAIL_SIGNATURE_SCOPES);
   const { sendAsEmail, signature: previous } = await defaultSendAs(gmail, user);
   const address = sendAsEmail.toLowerCase();
-  const key = run ? `${tenant?.id ?? ""}|${user}|${run}` : null;
+  const keyOf = (name: string) => `${tenant?.id ?? ""}|${user}|${name}`;
+  const key = run ? keyOf(run) : null;
+  const found = earlier.map((name) => replacedSignatures.get(keyOf(name))).find(Boolean);
+  const original = found ? { original: found.previous } : {};
   if (previous === rendered.html) {
     const replaced = key ? replacedSignatures.get(key) : undefined;
     return {
@@ -1220,6 +1237,7 @@ export async function applySignature(
       address,
       changed: replaced !== undefined,
       previous: replaced?.previous ?? previous,
+      ...original,
       html: rendered.html,
     };
   }
@@ -1243,6 +1261,7 @@ export async function applySignature(
     address,
     changed: true,
     previous: first?.previous ?? previous,
+    ...original,
     html: rendered.html,
   };
 }
@@ -1755,9 +1774,10 @@ export async function scanSecurityPage(
       other: () => getDirectoryAccount(client, impersonatedAdmin, opts.signal),
     }),
   ]);
-  for (const { item } of mailboxes) {
+  for (const { item, error } of mailboxes) {
     const answer = lastRead.get(item.primaryEmail);
     if (answer) takeMailbox(item, answer);
+    else page.mailboxErrors.push({ user: item.primaryEmail, error: errorText(error) });
   }
   for (const { item, error } of appLists) {
     page.appErrors.push({ user: item.primaryEmail, error: errorText(error) });
@@ -4961,7 +4981,12 @@ export interface DriveTransferProgress {
    * Google could not be used for the rest of the chunk: why, and whether to
    * try again shortly. `nextCursor` carries on from there.
    */
-  stalled?: { reason: string; retry: boolean };
+  stalled?: {
+    reason: string;
+    retry: boolean;
+    /** Google asked for a pause: that is about nothing in particular. */
+    limited?: true;
+  };
   /** Cursor to pass into the next call. Null when the entire selection is done. */
   nextCursor: DriveTransferCursor | null;
   /**
@@ -4998,7 +5023,10 @@ const TRANSFER_ASIDE_CAP = 500;
 const TRANSFER_ASIDE_TRIES = 4;
 /**
  * More than this many, with nothing going through after any of them: that is
- * no longer about the items, and they are not reported one by one.
+ * no longer about the items, and they are not reported one by one. The
+ * transfer stops with the reason instead, and it is the operator who decides,
+ * by carrying on, that they are to be reported after all: with nothing else
+ * left to transfer, nothing else could ever show it.
  */
 const TRANSFER_ASIDE_ALONE = 25;
 
@@ -5127,6 +5155,12 @@ export async function transferDriveFoldersOwnership(
   opts: {
     /** The route's `request.signal`: stop walking once the caller is gone. */
     signal?: AbortSignal;
+    /**
+     * The operator has seen the transfer stop, and carries on: what is still
+     * set aside is tried once more, and what has had its tries is reported,
+     * however many there are. See TRANSFER_ASIDE_ALONE.
+     */
+    impatient?: boolean;
   } = {}
 ): Promise<DriveTransferProgress> {
   if (!isValidEmail(fromUser) || !isValidEmail(toUser)) {
@@ -5242,7 +5276,10 @@ export async function transferDriveFoldersOwnership(
       count(id, name, result);
       return true;
     }
-    if (!result.stalled.retry || aside.length >= TRANSFER_ASIDE_CAP || (await isAway())) {
+    // A limit is not set aside either: the next item would only meet it too,
+    // and each of them after a round of tries that Google has to refuse.
+    const { retry, limited } = result.stalled;
+    if (!retry || limited || aside.length >= TRANSFER_ASIDE_CAP || (await isAway())) {
       out.stalled = result.stalled;
       return false;
     }
@@ -5256,7 +5293,7 @@ export async function transferDriveFoldersOwnership(
    */
   const tryAside = async () => {
     // By what it looks like now, before any of them is taken off the list.
-    const few = aside.length <= TRANSFER_ASIDE_ALONE;
+    const few = opts.impatient || aside.length <= TRANSFER_ASIDE_ALONE;
     const batch = aside.splice(0, budget);
     let next = 0;
     let fault: DriveTransferProgress["stalled"];
@@ -5278,7 +5315,7 @@ export async function transferDriveFoldersOwnership(
         fault = result.stalled;
         const tries = item.tries + 1;
         const isLastTry = tries >= TRANSFER_ASIDE_TRIES;
-        if (!fault.retry || (await isAway()) || (isLastTry && !(await isDriveThere()))) {
+        if (!fault.retry || fault.limited || (await isAway()) || (isLastTry && !(await isDriveThere()))) {
           away = true;
           aside.push(item);
         } else if (isLastTry && (few || item.othersMoved)) {
@@ -5555,7 +5592,11 @@ function driveStall(e: unknown): DriveTransferProgress["stalled"] {
   const { about } = judgeFailure(e);
   if (about === "item") return undefined;
   if (about === "access" && httpStatusOf(e) === 403 && !isQuotaRefusal(e)) return undefined;
-  return { reason: e instanceof Error ? e.message : String(e), retry: about === "moment" };
+  return {
+    reason: e instanceof Error ? e.message : String(e),
+    retry: about === "moment",
+    ...(isQuotaRefusal(e) ? { limited: true as const } : {}),
+  };
 }
 
 /**
@@ -6122,8 +6163,11 @@ export async function exportMailboxPage(
       { retryServerErrors: true, signal: opts.signal }
     );
   const inTrouble = new Set<string>();
-  /** The same question about other messages, without having them sent. */
-  const askForOthers = async () => {
+  /**
+   * The same question about other messages, without having them sent. In a
+   * mailbox with no other message, about `id` itself, without what is in it.
+   */
+  const askForOthers = async (id: string) => {
     let others = ids.filter((_, i) => messages[i]);
     if (others.length === 0) {
       const list = await withGoogleRetry(
@@ -6136,15 +6180,26 @@ export async function exportMailboxPage(
       );
       others = (list.data.messages || []).flatMap((m) => (m.id && !inTrouble.has(m.id) ? [m.id] : []));
     }
+    if (others.length === 0) {
+      // That the list was answered says nothing about messages being served.
+      return withGoogleRetry(
+        () =>
+          gmail.users.messages.get(
+            { userId: "me", id, format: "minimal", fields: "id" },
+            { timeout: MAILBOX_API_TIMEOUT_MS, signal: opts.signal }
+          ),
+        { retryServerErrors: true, signal: opts.signal }
+      );
+    }
     let fault: unknown = null;
-    for (const id of others.slice(0, 3)) {
+    for (const other of others.slice(0, 3)) {
       try {
-        return await fetchRaw(id, "id");
+        return await fetchRaw(other, "id");
       } catch (e) {
         fault = e;
       }
     }
-    if (fault) throw fault;
+    throw fault;
   };
 
   const startedAt = Date.now();
@@ -6170,7 +6225,7 @@ export async function exportMailboxPage(
           () => fetchRaw(id),
           () => {
             inTrouble.add(id);
-            return askForOthers();
+            return askForOthers(id);
           }
         );
         // A message with no raw body (e.g. a Chat / structured item) can't be

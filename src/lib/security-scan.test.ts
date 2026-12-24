@@ -192,6 +192,36 @@ describe("scanSecurityPage", () => {
     assert.equal((await scan()).mailboxErrors.length, 5);
   });
 
+  it("takes a refusal of the admin's own mailbox for no sign that Gmail is there", async () => {
+    // An administrator without a Gmail licence is turned away at the door, also
+    // while Gmail serves nobody: that says nothing about the accounts.
+    const away = () => googleError(503, "Backend Error", "backendError");
+    const box = { forwardingResponse: away, filtersResponse: away };
+    const noMailbox = { forwardingResponse: () => googleError(400, "Mail service not enabled", "failedPrecondition") };
+    const users = Array.from({ length: 12 }, (_, i) => user(`u${i}@example.com`));
+    const boxes = Object.fromEntries(users.map((u) => [u.primaryEmail, box]));
+    google.reset(tenantOf(users, { ...boxes, [ADMIN]: noMailbox }));
+    await assert.rejects(scan(), /Backend Error/);
+    // And it is found out in the first round: nobody is asked about a second time.
+    const tries = new Map<string | null, number>();
+    for (const call of google.callsTo("/gmail/v1/users/me/settings/autoForwarding")) {
+      tries.set(call.subject, (tries.get(call.subject) ?? 0) + 1);
+    }
+    assert.ok(Math.max(...tries.values()) <= 6, JSON.stringify([...tries]));
+
+    // One or two accounts can have a fault of their own: those are named.
+    google.reset(tenantOf(users.slice(0, 2), { ...boxes, [ADMIN]: noMailbox }));
+    const page = await scan();
+    assert.deepEqual(page.mailboxErrors.map((e) => e.user), ["u0@example.com", "u1@example.com"]);
+
+    // And once one account of the page has been answered, that one is asked again.
+    const mixed = { ...boxes, "u3@example.com": {}, [ADMIN]: noMailbox };
+    google.reset(tenantOf(users, mixed));
+    const rest = await scan();
+    assert.equal(rest.mailboxErrors.length, 11);
+    assert.equal(rest.mailboxesChecked, 1);
+  });
+
   it("puts nothing down twice for an account that was asked about again", async () => {
     let first = true;
     const once = (body: unknown) => () => {

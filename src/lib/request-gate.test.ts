@@ -13,7 +13,8 @@ import { createSessionToken, SESSION_COOKIE_NAME } from "./auth";
 import { crossOriginRefusal } from "./request-gate";
 import { ownGate } from "./route-guard";
 import "../../scripts/strip-internal-headers.cjs";
-import { config as proxyConfig } from "@/proxy";
+import { config as proxyConfig, proxy } from "@/proxy";
+import { safeNextPath } from "./safe-next";
 
 const BASE = "http://localhost:3000";
 const API = path.join(process.cwd(), "src/app/api");
@@ -70,6 +71,26 @@ describe("which requests go through the gate", () => {
       "/api/auth/oidc/start",
       "/api/auth/sso/status",
     ]);
+  });
+});
+
+describe("the way to the sign-in page", () => {
+  it("remembers the whole address that was asked for, and nothing from elsewhere", async () => {
+    const sentTo = async (asked: string) => {
+      const res = await proxy(new NextRequest(`${BASE}${asked}`));
+      assert.equal(res.status, 307, asked);
+      const to = new URL(res.headers.get("location") ?? "");
+      assert.deepEqual([to.origin, to.pathname], [BASE, "/login"], asked);
+      // As the sign-in page reads it.
+      return safeNextPath(to.searchParams.get("next"));
+    };
+    // A link that names an account and its tenant lands on both.
+    assert.equal(await sentTo("/offboarding?user=u1%40example.com&tenant=abc123"), "/offboarding?user=u1%40example.com&tenant=abc123");
+    assert.equal(await sentTo("/groups"), "/groups");
+    // What the router adds to its own requests is not part of the page.
+    assert.equal(await sentTo("/users?_rsc=1a2b3&q=ann"), "/users?q=ann");
+    // And a query can't send anybody off the site.
+    assert.equal(await sentTo("/users?next=https://evil.example/"), "/users?next=https%3A%2F%2Fevil.example%2F");
   });
 });
 

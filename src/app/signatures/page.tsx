@@ -76,6 +76,8 @@ interface Original {
 
 const UNKNOWN_OUTCOME =
   "No answer came back while this mailbox was being changed, so it may or may not have the new signature.";
+/** Runs in a row, for one mailbox, whose answer never came: as many are remembered. */
+const OPEN_RUNS_KEPT = 8;
 
 /** The most mailboxes one run takes. A run can be cancelled part-way. */
 const MAX_RECIPIENTS = 2000;
@@ -177,7 +179,7 @@ export default function Signatures() {
    * tenant and address. It is sent under the same name the next time: that is
    * how the server knows what the mailbox had before.
    */
-  const openRuns = useRef(new Map<string, string>());
+  const openRuns = useRef(new Map<string, string[]>());
   /** Some of them have not been exported yet. */
   const [unsaved, setUnsaved] = useState(false);
 
@@ -387,10 +389,12 @@ export default function Signatures() {
     const applyOne = async (i: number, worker: number) => {
       const user = users[i];
       const key = `${pinnedTenantId ?? ""}|${user}`;
-      const sentIn = openRuns.current.get(key) ?? runName;
-      openRuns.current.set(key, sentIn);
+      // The runs before this one that may have changed this mailbox, with no
+      // answer to say what was there before them. Oldest first.
+      const earlier = openRuns.current.get(key) ?? [];
+      openRuns.current.set(key, [...earlier, runName].slice(-OPEN_RUNS_KEPT));
       set(i, { status: "running" });
-      let reply: JobReply<{ changed: boolean; previous?: string; address?: string }>;
+      let reply: JobReply<{ changed: boolean; previous?: string; original?: string; address?: string }>;
       try {
         reply = await askForStep(
           () =>
@@ -402,7 +406,8 @@ export default function Signatures() {
                   user,
                   template: pinnedTemplate,
                   confirm: user,
-                  run: sentIn,
+                  run: runName,
+                  ...(earlier.length > 0 ? { earlier } : {}),
                 }),
               },
               pinnedTenantId
@@ -430,8 +435,10 @@ export default function Signatures() {
         const previous = reply.data.previous ?? "";
         const address = reply.data.address ?? user;
         set(i, { status: reply.data.changed ? "changed" : "unchanged", previous, address });
-        if (reply.data.changed) {
-          const original = { user, address, signature: previous, tenant: tenantName };
+        // What the earlier run found, when it was that one that changed it.
+        const first = reply.data.original ?? (reply.data.changed ? previous : undefined);
+        if (first !== undefined) {
+          const original = { user, address, signature: first, tenant: tenantName };
           // The first signature seen for this person is the one to keep.
           setOriginals((prev) => (key in prev ? prev : { ...prev, [key]: original }));
           setUnsaved(true);
@@ -443,6 +450,9 @@ export default function Signatures() {
         return;
       }
       if (reply.stop === null) {
+        // Refused: this run changed nothing here, and leaves nothing open.
+        if (earlier.length > 0) openRuns.current.set(key, earlier);
+        else openRuns.current.delete(key);
         set(i, { status: "error", error: reply.error });
         return;
       }

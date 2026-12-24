@@ -69,7 +69,10 @@ export function setCurrentTenantState(
   if (tenantInAddress() && tenantInAddress() !== id) {
     const url = new URL(window.location.href);
     url.searchParams.delete(TENANT_PARAM);
-    window.history.replaceState(window.history.state, "", url);
+    // With null, and not the entry's own state: that carries the router's
+    // mark, and a change marked as the router's own is one it never hears of.
+    // Its next refresh then put the old address back, tenant and all.
+    window.history.replaceState(null, "", url);
   }
   _currentTenantId = id;
   _currentTenant = tenant;

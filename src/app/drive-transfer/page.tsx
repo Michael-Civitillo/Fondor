@@ -570,6 +570,9 @@ export default function DriveTransfer() {
     let stoppedBy: string | null = null;
     // Waits in a row for the same place in the walk.
     let waits = 0;
+    // Carrying on by hand: what Drive kept failing on is tried once more, and
+    // listed if it fails again, where it would otherwise stop here again.
+    let impatient = Boolean(resume);
 
     try {
       while (true) {
@@ -580,7 +583,14 @@ export default function DriveTransfer() {
         // The server re-checks the typed confirmation on every chunk, not just
         // the first, so each continuation has to carry it too. Sending a chunk
         // again is safe: an item that has changed hands is left as it is.
-        const body = { fromUser: from, toUser: to, confirm: to, ...(cursor ? { cursor } : { folderIds }) };
+        const body = {
+          fromUser: from,
+          toUser: to,
+          confirm: to,
+          ...(cursor ? { cursor } : { folderIds }),
+          ...(impatient ? { impatient: true } : {}),
+        };
+        impatient = false;
         const reply = await askForStep<TransferProgress>(
           () =>
             tfetch(

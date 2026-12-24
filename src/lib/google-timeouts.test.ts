@@ -249,12 +249,14 @@ describe("a message that takes long to arrive", () => {
     };
     return { res: new Response(body, { headers: { "content-type": "application/json" } }), next };
   };
-  const mailbox = (big: () => Response) =>
+  const mailbox = (big: () => Response | Promise<Response>) =>
     fake.google.reset((call) => {
       const path = call.url.pathname;
       if (path.endsWith("/messages")) return json({ messages: [{ id: "big" }] });
       if (path.endsWith("/labels")) return json({ labels: [] });
-      return path.endsWith("/messages/big") ? big() : undefined;
+      if (!path.endsWith("/messages/big")) return undefined;
+      // Asked about without what is in it, Gmail knows the message.
+      return call.url.searchParams.get("format") === "minimal" ? json({ id: "big" }) : big();
     });
   after(() => (cutOff = null));
   const settleAll = async () => {
@@ -300,6 +302,39 @@ describe("a message that takes long to arrive", () => {
       // Twice, and Gmail answered about the mailbox in between: it is this message.
       assert.equal(asked, 2);
       assert.deepEqual(outcome, [{ id: "big", error: "Google did not answer within 45 seconds." }]);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it("gives the second reading of a late refusal a time limit of its own", async () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const answers: Array<() => void> = [];
+      const refusal = () => json({ error: { code: 404, message: "Requested entity was not found.", errors: [{ reason: "notFound" }] } }, 404);
+      mailbox(
+        () =>
+          new Promise<Response>((resolve, reject) => {
+            answers.push(() => resolve(refusal()));
+            cutOff = reject;
+          })
+      );
+      const page = exportMailboxPage(tenant, "alice@example.com");
+      const until = async (count: number) => {
+        for (let i = 0; i < 50 && answers.length < count; i++) await settle();
+        assert.equal(answers.length, count);
+      };
+      // Refused after 40 seconds. What it said is read in a request of its own,
+      // which takes 20 more: longer in all than may pass in silence.
+      await until(1);
+      mock.timers.tick(40_000);
+      answers[0]();
+      await until(2);
+      mock.timers.tick(20_000);
+      await settleAll();
+      answers[1]();
+      const { skipped } = await page;
+      assert.deepEqual(skipped, [{ id: "big", error: "Requested entity was not found." }]);
     } finally {
       mock.timers.reset();
     }

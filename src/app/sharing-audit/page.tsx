@@ -818,10 +818,15 @@ export default function SharingAudit() {
   ) => {
     const targets = scanTargets.current;
     const todo: number[] = [];
+    // Those that got no answer the last time come last. They may get none
+    // again, and a row of them must not keep the scan from everybody else.
+    const again: number[] = [];
     list.forEach((p, i) => {
-      if (p.status === "skipped") list[i] = { ...p, status: "pending" };
-      if (list[i].status === "pending") todo.push(i);
+      const unanswered = p.status === "skipped" && p.error !== undefined;
+      if (p.status === "skipped") list[i] = { ...p, status: "pending", error: undefined };
+      if (list[i].status === "pending") (unanswered ? again : todo).push(i);
     });
+    todo.push(...again);
     flushPerUser();
 
     // Outcomes are written into the live list by index, so completions from
@@ -829,6 +834,7 @@ export default function SharingAudit() {
     // page re-renders on a timer, not per user.
     let next = 0;
     let stopped: string | null = null;
+    let unanswered = 0;
     const waits = new Map<number, string>();
     const askFor = (i: number) =>
       tfetch(
@@ -891,6 +897,15 @@ export default function SharingAudit() {
           patchPerUser(list, i, (p) => ({ ...p, status: "skipped" }));
           ac.abort();
           return;
+        } else if (reply.givenUp) {
+          // Never answered, while others were. That may pass: it is left
+          // with those still to scan, and not put down as a failure.
+          unanswered++;
+          patchPerUser(list, i, (p) => ({
+            ...p,
+            status: "skipped",
+            error: `no answer came for this user, though it did for others. ${sentence(reply.error)}`,
+          }));
         } else {
           const { error } = reply;
           patchPerUser(list, i, (p) => ({
@@ -918,7 +933,13 @@ export default function SharingAudit() {
     for (const i of todo) {
       if (list[i].status === "pending") list[i] = { ...list[i], status: "skipped" };
     }
-    setHalted(stopped);
+    setHalted(
+      stopped
+        ? `The scan stopped. ${stopped}`
+        : unanswered > 0 && !ac.signal.aborted
+          ? "Google gave no answer for some users, though it did for others."
+          : null
+    );
   };
 
   /** Around either kind of start: one scan at a time, and always tidied up. */
@@ -1649,7 +1670,7 @@ export default function SharingAudit() {
                   <AlertTriangle />
                   <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
                     <span>
-                      {halted ? `The scan stopped. ${halted}` : "The scan was cancelled."}{" "}
+                      {halted ?? "The scan was cancelled."}{" "}
                       {tenantSummary.notScanned.toLocaleString()} of{" "}
                       {plural(perUser.length, "user")} have not been scanned.
                     </span>
@@ -2127,7 +2148,7 @@ function TenantUserCardBody({
             )}
             {p.status === "skipped" && (
               <p className="text-xs text-muted-foreground">
-                Not scanned
+                Not scanned{p.error ? `: ${p.error}` : ""}
               </p>
             )}
             {p.status === "pending" && (

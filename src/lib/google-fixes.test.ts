@@ -425,10 +425,13 @@ describe("Drive folder transfer", () => {
   });
 
   /** As the page does: chunk after chunk, asking again after a stall, `patience` times without progress. */
-  const runOn = async (cursor: DriveTransferCursor | null, patience = 8) => {
+  const runOn = async (cursor: DriveTransferCursor | null, patience = 8, carriedOn = false) => {
     const done = { moved: 0, errors: [] as DriveTransferProgress["errors"], waits: 0, stalled: undefined as DriveTransferProgress["stalled"] };
+    // Carried on by hand: the first call says so, as the page's does.
+    let impatient = carriedOn;
     for (let waits = 0; cursor; ) {
-      const out: DriveTransferProgress = await transferDriveFoldersOwnership(tenant, "alice@example.com", "bob@example.com", sanitizeTransferCursor(JSON.parse(JSON.stringify(cursor))));
+      const out: DriveTransferProgress = await transferDriveFoldersOwnership(tenant, "alice@example.com", "bob@example.com", sanitizeTransferCursor(JSON.parse(JSON.stringify(cursor))), { impatient });
+      impatient = false;
       done.moved += out.transferred;
       done.errors.push(...out.errors);
       done.stalled = out.stalled;
@@ -496,6 +499,57 @@ describe("Drive folder transfer", () => {
     google.reset(manyFiles(owners, () => null));
     const rest = await runOn(run.cursor);
     assert.deepEqual([rest.moved, rest.errors, rest.cursor], [62, [], null]);
+  });
+
+  it("lists them when the operator carries on, with nothing else left that could be moved", async () => {
+    // A second run for the same folder: it and 20 files are the receiver's
+    // already, and Drive has a fault with each of the other 40.
+    const owners: Record<string, string> = { folderTop001: "bob@example.com" };
+    for (let i = 0; i < 20; i++) owners[`fileMany${String(i).padStart(4, "0")}`] = "bob@example.com";
+    google.reset(manyFiles(owners, (id) => (id.startsWith("fileMany") ? backendError() : null)));
+    const run = await runOn(buildInitialTransferCursor(["folderTop001"]));
+    assert.deepEqual([run.errors, run.stalled], [[], { reason: "Backend Error", retry: true }]);
+    assert.equal(run.cursor?.aside?.length, 40);
+    // Asking again as before ends the same way, however often.
+    const again = await runOn(run.cursor, 2);
+    assert.deepEqual([again.errors, again.cursor?.aside?.length], [[], 40]);
+    const carriedOn = await runOn(again.cursor, 8, true);
+    assert.deepEqual([carriedOn.errors.length, carriedOn.cursor, carriedOn.stalled], [40, null, undefined]);
+    assert.equal(new Set(carriedOn.errors.map((e) => e.id)).size, 40, "each named once");
+  });
+
+  it("carrying on lists nothing while Drive does not answer at all", async () => {
+    const owners: Record<string, string> = {};
+    google.reset((call) => (call.url.pathname.startsWith("/drive/") ? backendError() : manyFiles(owners, () => null)(call)));
+    const aside = Array.from({ length: 40 }, (_, i) => ({ id: `fileMany${String(i).padStart(4, "0")}`, name: null, tries: 9, othersMoved: false }));
+    const cursor = sanitizeTransferCursor({ queue: [], current: null, selected: ["folderSub001"], rootsLeft: [], aside });
+    const out = await transferDriveFoldersOwnership(tenant, "alice@example.com", "bob@example.com", cursor, { impatient: true });
+    assert.deepEqual([out.errors, out.stalled?.retry, out.nextCursor?.aside?.length], [[], true, 40]);
+  });
+
+  it("stops at a limit on how much may change hands, and sets nothing aside for it", async () => {
+    const owners: Record<string, string> = {};
+    let allowed = 30;
+    let refused = 0;
+    const limit = () => {
+      refused++;
+      return googleError(403, "Rate limit exceeded. These item(s) could not be shared because a rate limit was exceeded", "sharingRateLimitExceeded");
+    };
+    google.reset(manyFiles(owners, () => (allowed-- > 0 ? null : limit())));
+    const out = await transferDriveFoldersOwnership(tenant, "alice@example.com", "bob@example.com", buildInitialTransferCursor(["folderTop001"]));
+    assert.equal(out.transferred, 30);
+    assert.deepEqual([out.stalled?.retry, out.stalled?.limited, out.errors], [true, true, []]);
+    assert.equal(out.nextCursor?.aside?.length ?? 0, 0);
+    // Those in hand when it was met, each with its own tries: not the whole folder.
+    assert.ok(refused <= 36, `${refused} changes were sent to be refused`);
+    // Nor are the tries of what was set aside before counted against it.
+    const aside = Array.from({ length: 30 }, (_, i) => ({ id: `fileMany${String(i + 30).padStart(4, "0")}`, name: null, tries: 3, othersMoved: true }));
+    const held = await transferDriveFoldersOwnership(tenant, "alice@example.com", "bob@example.com", sanitizeTransferCursor({ queue: [], current: null, selected: ["folderSub001"], rootsLeft: [], aside }));
+    assert.deepEqual([held.errors, held.stalled?.limited, held.nextCursor?.aside?.every((a) => a.tries === 3)], [[], true, true]);
+    // Once it is lifted, the rest goes through.
+    allowed = Infinity;
+    const rest = await runOn(out.nextCursor);
+    assert.deepEqual([out.transferred + rest.moved, rest.errors, rest.cursor], [62, [], null]);
   });
 
   it("is not held up by more files Drive has a fault with than it can set aside", async () => {
@@ -757,6 +811,27 @@ describe("mailbox export", () => {
     assert.deepEqual(page.messages.map((m) => m.id), ["a", "b", "d", "e", "f"]);
     assert.deepEqual(page.skipped.map((s) => s.id), ["c"]);
     assert.equal(page.pendingIds, null);
+  });
+
+  it("in a mailbox with nothing else to ask about, asks about the message without its content", async () => {
+    const away = () => googleError(503, "Backend Error", "backendError");
+    const few = (count: number, known: boolean) =>
+      google.reset((call) => {
+        const path = call.url.pathname;
+        if (path === LIST) return json({ messages: Array.from({ length: count }, (_, i) => ({ id: `m${i}` })) });
+        if (path === "/gmail/v1/users/me/labels") return json({ labels: [] });
+        if (!path.startsWith(`${LIST}/`)) return undefined;
+        return known && call.url.searchParams.get("format") === "minimal" ? json({ id: path.split("/").pop() }) : away();
+      });
+    // Gmail serves no message at all: nothing is said about any of them.
+    for (const count of [1, 2, 3]) {
+      few(count, false);
+      await assert.rejects(exportMailboxPage(tenant, "alice@example.com"), isPassingFailure, `${count} in the mailbox`);
+    }
+    // It knows the message, and can't hand it over: that one is left out, by name.
+    few(1, true);
+    const page = await exportMailboxPage(tenant, "alice@example.com");
+    assert.deepEqual([page.messages, page.skipped, page.pendingIds], [[], [{ id: "m0", error: "Backend Error" }], null]);
   });
 
   it("asks again for what a passing fault kept it from reading", async () => {

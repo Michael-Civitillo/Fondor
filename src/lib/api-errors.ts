@@ -8,6 +8,7 @@ import {
   googleHttpStatus,
   isAbortError,
   isPassingFailure,
+  isQuotaRefusal,
   LicenseChangedError,
   NoSuchAccountError,
   SecurityFixStaleError,
@@ -48,15 +49,23 @@ export function errorStatusFor(e: unknown): number {
 /**
  * The standard `{ success: false, error }` failure body with a matching
  * status. `retry: true` is added when Google was only out of reach for the
- * moment, so a page with a long job waits and asks again (see job-request.ts).
+ * moment, so a page with a long job waits and asks again (see job-request.ts),
+ * and `limited: true` with it when Google asked for a pause: that is waited
+ * out, and never taken for a fault of the one thing asked about.
  */
 export function errorResponse(
   e: unknown,
   fallback = "Unexpected error"
 ): NextResponse {
   const message = e instanceof Error ? e.message : fallback;
+  const retry = isPassingFailure(e);
   return NextResponse.json(
-    { success: false, error: message, ...(isPassingFailure(e) ? { retry: true } : {}) },
+    {
+      success: false,
+      error: message,
+      ...(retry ? { retry: true } : {}),
+      ...(retry && isQuotaRefusal(e) ? { limited: true } : {}),
+    },
     { status: errorStatusFor(e) }
   );
 }

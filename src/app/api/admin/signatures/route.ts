@@ -20,9 +20,13 @@ import { answersInTime } from "@/lib/slow-answer";
  * the one the person has, so `confirm` must equal `user`, checked here and
  * not only in the browser. The response carries the previous signature so a
  * run can be exported and put back by hand. With `run`, any text that names
- * the run, the same request can be sent again when its answer was lost.
+ * the run, the same request can be sent again when its answer was lost. With
+ * `earlier`, the names of the runs whose answer for this person never came
+ * (oldest first), the response also says what the first of them to change the
+ * signature found there, as `original`.
  */
 const MAX_BODY_BYTES = 32 * 1024;
+const MAX_EARLIER_RUNS = 8;
 
 async function setSignature(request: NextRequest) {
   const noSession = await sessionRefusal(request);
@@ -52,9 +56,14 @@ async function setSignature(request: NextRequest) {
       );
     }
 
-    const run = typeof body.run === "string" && body.run.length <= 100 ? body.run : undefined;
+    const name = (value: unknown) =>
+      typeof value === "string" && value.length > 0 && value.length <= 100 ? value : undefined;
 
-    const result = await applySignature(tenant, user, body.template, run);
+    const earlier = (Array.isArray(body.earlier) ? body.earlier : [body.earlier])
+      .slice(0, MAX_EARLIER_RUNS)
+      .flatMap((value: unknown) => name(value) ?? []);
+
+    const result = await applySignature(tenant, user, body.template, name(body.run), earlier);
 
     audit({
       action: "signatures.apply",

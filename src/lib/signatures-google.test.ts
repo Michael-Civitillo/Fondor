@@ -218,6 +218,39 @@ describe("applySignature", () => {
     assert.equal(writes().length, 0);
   });
 
+  it("tells what a later run replaced from what an earlier one, never answered, had found", async () => {
+    // The first run's answer never came. The owner then wrote a signature of
+    // their own, and a second run, with another template, replaces that.
+    await applySignature(tenant, JANE, DEFAULT_SIGNATURE_TEMPLATE, "run-6");
+    sendAs[JANE][1].signature = "<i>My own words</i>";
+    const second = await applySignature(tenant, JANE, "{{name}}", "run-7", ["run-6"]);
+    assert.deepEqual(
+      [second.changed, second.previous, second.original],
+      [true, "<i>My own words</i>", "<div>Sent from my phone</div>"]
+    );
+    // Sent again, its answer is the same.
+    assert.deepEqual(await applySignature(tenant, JANE, "{{name}}", "run-7", ["run-6"]), second);
+    // With the template the first run had, nothing is changed, and the original is still told.
+    sendAs[JANE][1].signature = JANE_HTML;
+    const same = await applySignature(tenant, JANE, DEFAULT_SIGNATURE_TEMPLATE, "run-8", ["run-6"]);
+    assert.deepEqual([same.changed, same.previous, same.original], [false, JANE_HTML, "<div>Sent from my phone</div>"]);
+    // A run that names none, or one nobody remembers, is told none.
+    const alone = await applySignature(tenant, JANE, "{{name}} ", "run-9");
+    const unknown = await applySignature(tenant, JANE, "{{name}}  ", "run-10", ["never-ran"]);
+    assert.deepEqual(["original" in alone, "original" in unknown], [false, false]);
+  });
+
+  it("goes by the first of several unanswered runs that changed anything", async () => {
+    // Two runs in a row with no answer. The first never reached Gmail at all.
+    await applySignature(tenant, JANE, DEFAULT_SIGNATURE_TEMPLATE, "run-12");
+    const third = await applySignature(tenant, JANE, DEFAULT_SIGNATURE_TEMPLATE, "run-13", ["run-11", "run-12"]);
+    assert.deepEqual([third.changed, third.original], [false, "<div>Sent from my phone</div>"]);
+    // Both changed it: the older one saw what was there to begin with.
+    const { html } = await applySignature(tenant, JANE, "{{name}}", "run-14");
+    const fourth = await applySignature(tenant, JANE, "{{email}}", "run-15", ["run-12", "run-14"]);
+    assert.deepEqual([fourth.changed, fourth.previous, fourth.original], [true, html, "<div>Sent from my phone</div>"]);
+  });
+
   it("has it when Gmail keeps the new signature in words of its own", async () => {
     sendAs[JANE] = [{ sendAsEmail: JANE, isPrimary: true, signature: "<b>The original</b>" }];
     google.reset((call) => {

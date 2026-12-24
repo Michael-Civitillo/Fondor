@@ -10,7 +10,8 @@
  * So a step waits out what passes by itself. What does not pass by itself
  * comes back as a reason to stop, with the rest of the job still to do. And
  * when it is only this one step that never gets an answer (one person's Drive,
- * say), it is given up on and the job goes on: see Others.
+ * say), it is given up on and the job goes on: see Others. A page lets such a
+ * step be asked for again later, where it can.
  *
  * For requests that are safe to repeat only.
  */
@@ -20,8 +21,16 @@ export const PATIENCE_MS: readonly number[] = [
   2_000, 5_000, 10_000, 20_000, 30_000, 60_000, 60_000, 60_000,
 ];
 
-/** A step that itself takes minutes to fail is not asked for that many times. */
+/**
+ * A step whose tries have taken this long is not asked for again: one that
+ * itself takes minutes to fail is not tried that many times.
+ */
 const GIVE_UP_AFTER_MS = 6 * 60_000;
+/**
+ * The most that one try counts for. A laptop that slept through one has not
+ * been trying all that time.
+ */
+const ONE_TRY_MS = 3 * 60_000;
 
 /**
  * Tries after which the others are looked at, or fewer when they took this
@@ -41,11 +50,12 @@ export class Others {
   /** Steps given up on since then. */
   givenUp = 0;
   /**
-   * How many may be given up on in a row. For a job that changes things, where
-   * only reading can be tried out: reading may work when nothing can be
-   * changed, and then it is not about this one step after all.
+   * How many may be given up on in a row. That many with none answered in
+   * between is no longer about single steps, whatever the look at another one
+   * says: that asks for something small, which a fault may spare. Fewer for a
+   * job that changes things, where only reading can be tried out.
    */
-  constructor(readonly inARow = Infinity) {}
+  constructor(readonly inARow = 5) {}
 }
 
 export type JobReply<T> =
@@ -132,13 +142,20 @@ export async function askForStep<T>(
 ): Promise<JobReply<T>> {
   const patience = opts.patience ?? PATIENCE_MS;
   const { others } = opts;
-  const startedAt = Date.now();
   let failedAt = 0;
+  // How long the tries themselves took: not the waits between them, and not
+  // the hours a laptop was asleep.
+  let spent = 0;
+  // The last answer asked for a pause.
+  let limited = false;
 
   /** Whether others are being answered while this one is not. */
   const othersAreFine = async (tries: number): Promise<boolean> => {
     if (!others || others.givenUp >= others.inARow) return false;
-    if (tries < LOOK_AFTER_TRIES && Date.now() - startedAt < LOOK_AFTER_MS) return false;
+    // Asked to wait: then that is what there is to do, for as long as there
+    // is patience. Only at the end of it does it matter who else is answered.
+    if (limited && tries < patience.length) return false;
+    if (tries < LOOK_AFTER_TRIES && spent < LOOK_AFTER_MS) return false;
     if (others.answeredAt > failedAt) return true;
     try {
       const res = await opts.askOther?.(tries);
@@ -158,6 +175,8 @@ export async function askForStep<T>(
     // went, and one that comes while this is on its way from after it is back.
     const alone = tries > 0 && (await othersAreFine(tries));
     let error: string;
+    const sentAt = Date.now();
+    limited = false;
     try {
       const res = await send();
       // Only the gate in front of the server answers this: a refusal by
@@ -179,16 +198,18 @@ export async function askForStep<T>(
       }
       // No JSON at all is something in between: a proxy's error page, say.
       error = body?.error || `The server sent an unexpected answer (HTTP ${res.status}).`;
+      limited = res.status === 429 || body?.limited === true;
     } catch (e) {
       if (opts.signal.aborted) throw e;
       error = "Could not reach the server.";
     }
     failedAt = Date.now();
+    spent += Math.min(failedAt - sentAt, ONE_TRY_MS);
     if (alone && others) {
       others.givenUp++;
       return { ok: false, error, stop: null, givenUp: true };
     }
-    const tooLong = tries > 0 && failedAt - startedAt > GIVE_UP_AFTER_MS;
+    const tooLong = tries > 0 && spent > GIVE_UP_AFTER_MS;
     if (tries >= patience.length || tooLong) return { ok: false, error, stop: "unreachable" };
     const ms = patience[tries];
     opts.onWait?.(`${sentence(error)} Trying again in ${Math.round(ms / 1000)} s…`);

@@ -123,7 +123,7 @@ async function transferChunk(request: NextRequest) {
       // Without this the chunk keeps moving files after the operator cancels
       // (or a proxy hangs up), burning the tenant's Drive quota and losing the
       // resume cursor with the response nobody reads.
-      { signal: request.signal }
+      { signal: request.signal, impatient: hasCursor && body.impatient === true }
     );
 
     // Cap the error detail captured in the audit log so a pathological batch

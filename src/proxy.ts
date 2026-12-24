@@ -99,10 +99,15 @@ export async function proxy(req: NextRequest) {
         );
       }
       const url = new URL("/login", req.url);
-      // Always pass `next` as the relative pathname only — never the full
-      // request URL. The login page also re-validates this client-side.
+      // `next` is this site's own path and query, never the full request URL.
+      // The query belongs to it: a link that names a tenant or an account
+      // must land on that one after signing in, and not on whichever tenant
+      // the server has active. The login page validates it again.
+      const query = new URLSearchParams(req.nextUrl.search);
+      query.delete("_rsc");
+      const search = query.size > 0 ? `?${query}` : "";
       const safeNext = pathname.startsWith("/") && !pathname.startsWith("//")
-        ? pathname
+        ? `${pathname}${search}`
         : "/";
       url.searchParams.set("next", safeNext);
       return withSecurityHeaders(NextResponse.redirect(url));

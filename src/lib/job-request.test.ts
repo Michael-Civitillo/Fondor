@@ -142,6 +142,51 @@ describe("a step that is never answered, among others that have nothing to do wi
     assert.deepEqual((await run([faulty], { others, askOther })).reply, GIVEN_UP);
   });
 
+  it("stops any job once several in a row went that way, whatever the look at another says", async () => {
+    // The look asks for something small, which a fault may spare.
+    const others = new Others();
+    const askOther = async () => fine();
+    for (let i = 0; i < 5; i++) assert.deepEqual((await run([faulty], { others, askOther })).reply, GIVEN_UP);
+    const sixth = await run([faulty], { others, askOther });
+    assert.deepEqual(sixth.reply, { ok: false, error: "Backend Error", stop: "unreachable" });
+  });
+
+  it("waits out a pause Google asks for, and is not given up on while there is patience", async () => {
+    const limit: Step = () => json({ success: false, error: "Rate Limit Exceeded", retry: true, limited: true }, 502);
+    const busy: Step = () => json({ success: false, error: "Too many requests" }, 429);
+    for (const pause of [limit, busy]) {
+      // Lifted after a minute and a half, with everybody else answered all along.
+      const others = new Others();
+      const start = Date.now();
+      const r = await run([() => (Date.now() - start > 90_000 ? fine() : pause())], { others, each: () => answered(others) });
+      assert.deepEqual(r.reply, { ok: true, data: "x" });
+    }
+    // Never lifted for this one: given up on at the end of the patience, and the job goes on.
+    const others = new Others();
+    const never = await run([limit], { others, each: () => answered(others) });
+    assert.deepEqual(never.reply, { ok: false, error: "Rate Limit Exceeded", stop: null, givenUp: true });
+    assert.equal(never.sent(), PATIENCE_MS.length + 1);
+    // And for everybody: that stops the job.
+    const all = await run([limit], { others: new Others(), askOther: async () => limit() });
+    assert.deepEqual(all.reply, { ok: false, error: "Rate Limit Exceeded", stop: "unreachable" });
+  });
+
+  it("does not count the time a laptop slept through a try", async () => {
+    // In flight when the lid closed; seven minutes later the request fails,
+    // and so does the next, two seconds on, before the connection is back.
+    const asleep: Step = () => {
+      mock.timers.setTime(Date.now() + 7 * 60_000);
+      return offline();
+    };
+    const r = await run([asleep, offline, fine]);
+    assert.deepEqual([r.reply, r.sent()], [{ ok: true, data: "x" }, 3]);
+    // Among others, which are as unreachable until the connection is back.
+    let tries = 0;
+    const step: Step = () => (++tries === 1 ? asleep() : tries === 2 ? offline() : fine());
+    const one = await run([step], { others: new Others(), askOther: async () => (tries >= 2 ? fine() : offline()) });
+    assert.deepEqual([one.reply, tries], [{ ok: true, data: "x" }, 3]);
+  });
+
   it("is not asked for many times when it takes minutes to fail", async () => {
     // The server has tried for ten seconds each time.
     const steady: Step = () => new Promise((resolve) => setTimeout(() => resolve(faulty() as Response), 10_000));

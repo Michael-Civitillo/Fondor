@@ -368,14 +368,31 @@ export function isPassingFailure(e: unknown): boolean {
 
 /** Does Google answer this? A refusal is an answer too. */
 export async function isAnswered(ask: () => Promise<unknown>): Promise<boolean> {
+  return (await answerTo(ask)) !== "none";
+}
+
+/**
+ * What came back for a question asked only to find out whether Google is
+ * there. A refusal is an answer too, but one that may come from the door: an
+ * administrator without a mailbox is turned away there while Gmail serves
+ * nobody.
+ */
+async function answerTo(ask: () => Promise<unknown>): Promise<"answered" | "refused" | "none"> {
   try {
     await ask();
-    return true;
+    return "answered";
   } catch (e) {
     if (isAbortError(e)) throw e;
-    return !isPassingFailure(e);
+    return isPassingFailure(e) ? "none" : "refused";
   }
 }
+
+/**
+ * Accounts failing as if Google were away, with nothing to say otherwise but a
+ * refusal: from this many on it is taken for an outage. One or two can have a
+ * fault of their own.
+ */
+const OUTAGE_AT = 3;
 
 /**
  * Read one of many things, telling a fault of its own from Google being away.
@@ -411,6 +428,10 @@ export async function readSurely<T>(
  * still is, the trouble is with that account. If not, Google is away, and that
  * is thrown: nothing is said about any account, and the caller asks for all of
  * them again later.
+ *
+ * Until one of the accounts has been answered there is only `other` to go by.
+ * When that is refused, and not answered, it is the number of accounts that
+ * decides: see OUTAGE_AT.
  */
 export async function askAboutEach<T, R>(
   items: readonly T[],
@@ -425,7 +446,13 @@ export async function askAboutEach<T, R>(
 ): Promise<Array<{ item: T; error: unknown }>> {
   const unread: Array<{ item: T; error: unknown }> = [];
   let known: { item: T } | null = null;
-  const ofOther = () => (known ? ask(known.item) : opts.other());
+  /** Whether Google is there, with `failed` accounts failing as if it were not. */
+  const isThere = async (failed: number) => {
+    const answered = known;
+    if (answered) return isAnswered(() => ask(answered.item));
+    const answer = await answerTo(opts.other);
+    return answer === "answered" || (answer === "refused" && failed < OUTAGE_AT);
+  };
 
   /** Those of `list` that failed in a way that may pass. */
   const round = async (list: readonly T[]) => {
@@ -453,7 +480,7 @@ export async function askAboutEach<T, R>(
           }
           passing.push({ item, error });
           if (++inARow < opts.concurrency) continue;
-          checking ??= isAnswered(ofOther).finally(() => (checking = null));
+          checking ??= isThere(passing.length).finally(() => (checking = null));
           if (!(await checking)) {
             next = list.length;
             throw error;
@@ -472,6 +499,6 @@ export async function askAboutEach<T, R>(
   const others = once.filter((f) => !satOut.includes(f)).map((f) => f.item);
   const twice = [...satOut, ...(others.length > 0 ? await round(others) : [])];
   if (twice.length === 0) return unread;
-  if (!(await isAnswered(ofOther))) throw twice[0].error;
+  if (!(await isThere(twice.length))) throw twice[0].error;
   return [...unread, ...twice];
 }
